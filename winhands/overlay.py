@@ -12,7 +12,7 @@ are pure renderers. Nothing animated is ever re-rendered full screen: the edge i
 dot, and the cursor is a halo window (alpha breathes) over an arrow window (cached frames). A ~30 fps
 timer runs only while the overlay is visible. The timing curves are the pure functions below.
 """
-import ctypes, functools, math, os, threading, time
+import ctypes, functools, math, os, queue, threading, time
 from ctypes import wintypes as W
 
 import numpy as np
@@ -33,6 +33,13 @@ HOT = (32, 26)
 ARROW = [("M", 32, 26), ("L", 47, 33.2), ("C", 47.7, 33.5, 47.6, 34.5, 46.9, 34.7), ("L", 40.9, 36.3),
          ("L", 39.2, 42.3), ("C", 39, 43, 38, 43.1, 37.7, 42.4)]
 WM_APP, WM_TIMER = 0x8000, 0x0113
+GW_HWNDPREV, GWL_EXSTYLE, WS_EX_TOPMOST = 3, -20, 0x8
+WDA_EXCLUDEFROMCAPTURE, DWMWA_EXTENDED_FRAME_BOUNDS = 0x11, 9
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x1, 0x2, 0x4, 0x10, 0x40
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND = 0x0016, 0x0017
+EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE = 0x8001, 0x800B
+WINEVENT_OUTOFCONTEXT = 0x0000
 
 def provider_for(client_name):
     """Palette key for an MCP client name (WINHANDS_PROVIDER overrides); unknown -> claude."""
@@ -49,6 +56,10 @@ def provider_for(client_name):
 _u = ctypes.WinDLL("user32", use_last_error=True)  # private instances: argtypes never clash
 _g = ctypes.WinDLL("gdi32", use_last_error=True)
 _shc = ctypes.WinDLL("shcore")
+try:
+    _dwm = ctypes.WinDLL("dwmapi")
+except OSError:
+    _dwm = None
 
 
 class MONITORINFO(ctypes.Structure):
@@ -62,12 +73,16 @@ class BITMAPINFOHEADER(ctypes.Structure):
                 ("biClrImportant", W.DWORD)]
 
 
+WINEVENTPROC = ctypes.WINFUNCTYPE(None, W.HANDLE, W.DWORD, W.HWND, W.LONG, W.LONG, W.DWORD, W.DWORD)
 _P = ctypes.POINTER
 for _f, _res, _args in [  # typed: 64-bit handles and hwnds above 2**31 must not be truncated
     (_u.CreateWindowExW, W.HWND, (W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID)),
+    (_u.DestroyWindow, W.BOOL, (W.HWND,)),
     (_u.SetWindowDisplayAffinity, W.BOOL, (W.HWND, W.DWORD)),
+    (_u.GetWindowDisplayAffinity, W.BOOL, (W.HWND, _P(W.DWORD))),
     (_u.PostMessageW, W.BOOL, (W.HWND, W.UINT, W.WPARAM, W.LPARAM)),
+    (_u.PostQuitMessage, None, (ctypes.c_int,)),
     (_u.GetMessageW, W.BOOL, (_P(W.MSG), W.HWND, W.UINT, W.UINT)),
     (_u.DispatchMessageW, W.LPARAM, (_P(W.MSG),)),
     (_u.ShowWindow, W.BOOL, (W.HWND, ctypes.c_int)),
@@ -76,6 +91,13 @@ for _f, _res, _args in [  # typed: 64-bit handles and hwnds above 2**31 must not
     (_u.SetWindowPos, W.BOOL, (W.HWND, W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.UINT)),
     (_u.IsWindow, W.BOOL, (W.HWND,)),
     (_u.IsWindowVisible, W.BOOL, (W.HWND,)),
+    (_u.IsIconic, W.BOOL, (W.HWND,)),
+    (_u.GetWindowRect, W.BOOL, (W.HWND, _P(W.RECT))),
+    (_u.GetWindow, W.HWND, (W.HWND, W.UINT)),
+    (_u.GetWindowLongW, W.LONG, (W.HWND, ctypes.c_int)),
+    (_u.GetWindowThreadProcessId, W.DWORD, (W.HWND, _P(W.DWORD))),
+    (_u.SetWinEventHook, W.HANDLE, (W.DWORD, W.DWORD, W.HMODULE, WINEVENTPROC, W.DWORD, W.DWORD, W.DWORD)),
+    (_u.UnhookWinEvent, W.BOOL, (W.HANDLE,)),
     (_u.GetCursorPos, W.BOOL, (_P(W.POINT),)),
     (_u.MonitorFromWindow, W.HMONITOR, (W.HWND, W.DWORD)),
     (_u.MonitorFromPoint, W.HMONITOR, (W.POINT, W.DWORD)),
@@ -92,6 +114,12 @@ for _f, _res, _args in [  # typed: 64-bit handles and hwnds above 2**31 must not
                                       W.DWORD, W.LPVOID, W.DWORD)),
 ]:
     _f.restype, _f.argtypes = _res, _args
+if hasattr(_u, "SetThreadDpiAwarenessContext"):
+    _u.SetThreadDpiAwarenessContext.restype = W.HANDLE
+    _u.SetThreadDpiAwarenessContext.argtypes = (W.HANDLE,)
+if _dwm is not None:
+    _dwm.DwmGetWindowAttribute.restype = W.LONG
+    _dwm.DwmGetWindowAttribute.argtypes = (W.HWND, W.DWORD, ctypes.c_void_p, W.DWORD)
 
 
 def monitor(where=0):
@@ -168,27 +196,93 @@ def _paint(img, mask, fill, a=1.0):
     img.alpha_composite(layer, box[:2])
 
 
-def _banner(scale, status, state, palette, animated=False):
-    """(RGBA image, margin): the "winhands <status>" pill with its baked shadow, `margin` px in from every side.
-    animated=True leaves the acting/thinking dot out: _dot_layer() draws it per frame."""
+def _elide(text, font, max_len):
+    """Truncate `text` with an ellipsis so `font.getlength(...) <= max_len`."""
+    if not text or max_len <= 0:
+        return ""
+    if font.getlength(text) <= max_len:
+        return text
+    ell = "…"
+    if font.getlength(ell) > max_len:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.getlength(text[:mid].rstrip() + ell) <= max_len:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (text[:lo].rstrip() + ell) if lo else ell
+
+
+def _banner(scale, status, state, palette, animated=False, max_width=None, compact=False):
+    """(RGBA image, margin): the status pill with its baked shadow, `margin` px in from every side.
+    animated=True leaves the acting/thinking dot out: _dot_layer() draws it per frame.
+    max_width (output px) elides/clamps the pill gracefully for narrow target windows; compact=True
+    renders a compact background-mode pill without the normal-mode brand/Stop chips."""
     from PIL import Image, ImageChops, ImageFilter
     A, B = palette
     u = SS * scale                                          # supersampled px per design px
     L = lambda v: v * u
-    brand, stat = _font(600, round(L(13))), _font(400, round(L(13)))
+    brand, stat = _font(600, round(L(13))), _font(400, round(L(12 if compact else 13)))
     label, chip_f = _font(400, round(L(12))), _font(600, round(L(11)))
-    keys = state != "stopped"                               # the kill-switch hint goes away once stopped
+    keys = (not compact) and (state != "stopped")           # the kill-switch hint goes away once stopped
+    show_brand = not compact
     chips = [max(L(18), chip_f.getlength(k) + L(10)) for k in KEYS]
     group = L(9) + label.getlength("Stop") + L(6) + sum(chips) + L(3) * len(chips)  # 3px gaps + right padding
-    xb = L(34)                                              # padding 14 + dot box 10 + gap 10
-    xs = xb + brand.getlength("winhands") + L(5)
-    xd = xs + stat.getlength(status) + L(10)                # divider
-    xg = xd + L(11)                                         # shortcut group
-    end = xg + group + L(6) if keys else xd - L(10) + L(16)
-    m, ph, pw = round(32 * scale), round(36 * scale), math.ceil(end / SS)
+    status_draw = status or ""
+    if compact:
+        ph = round(28 * scale)
+        dot_x = L(16)
+        xs = L(29)                                          # padding 11 + dot box 10 + gap 8
+        right_pad = L(12)
+        end = xs + stat.getlength(status_draw) + right_pad
+        if max_width is not None:
+            cap = max(1, int(max_width)) * SS
+            if end > cap:
+                status_draw = _elide(status_draw, stat, cap - xs - right_pad)
+                end = xs + stat.getlength(status_draw) + right_pad if status_draw else min(cap, L(28))
+    else:
+        ph = round(36 * scale)
+        dot_x = L(19)                                       # padding 14 + half of 10px dot box
+        xb = L(34)                                          # padding 14 + dot box 10 + gap 10
+        xs = xb + brand.getlength("winhands") + L(5)
+        xd = xs + stat.getlength(status_draw) + L(10)       # divider
+        xg = xd + L(11)                                     # shortcut group
+        end = xg + group + L(6) if keys else xd - L(10) + L(16)
+        if max_width is not None:
+            cap = max(1, int(max_width)) * SS
+            if end > cap:
+                if keys and cap - (xs + L(10) + L(11) + group + L(6)) < stat.getlength("…") + L(12):
+                    keys = False
+                if keys:
+                    avail = cap - (xs + L(10) + L(11) + group + L(6))
+                    status_draw = _elide(status_draw, stat, avail)
+                    xd = xs + stat.getlength(status_draw) + L(10)
+                    xg = xd + L(11)
+                    end = xg + group + L(6)
+                else:
+                    avail = cap - xs - L(16)
+                    if avail >= stat.getlength("…"):
+                        status_draw = _elide(status_draw, stat, avail)
+                        end = xs + stat.getlength(status_draw) + L(16)
+                    else:
+                        show_brand = False
+                        xs = xb
+                        avail = cap - xs - L(14)
+                        if avail >= stat.getlength("…"):
+                            status_draw = _elide(status_draw, stat, avail)
+                            end = xs + stat.getlength(status_draw) + L(14)
+                        else:
+                            status_draw = ""
+                            end = min(cap, L(28))
+    m = round(32 * scale)
+    pw = max(1, math.ceil(end / SS))
+    if max_width is not None:
+        pw = min(pw, max(1, int(max_width)))
     size = ((pw + 2 * m) * SS, (ph + 2 * m) * SS)
     X0, Y0, X1, Y1 = m * SS, m * SS, (m + pw) * SS, (m + ph) * SS
-    cy, r = (Y0 + Y1) / 2, (Y1 - Y0) / 2
+    cy, r = (Y0 + Y1) / 2, min(Y1 - Y0, X1 - X0) / 2
     box = (X0, Y0, X1 - 1, Y1 - 1)
     img, white, ink = Image.new("RGBA", size), (255, 255, 255), (245, 245, 247)
     pill = _mask(size, lambda d: d.rounded_rectangle(box, r, fill=255))
@@ -196,30 +290,39 @@ def _banner(scale, status, state, palette, animated=False):
         sh = _mask(size, lambda d: d.rounded_rectangle((X0, Y0 + L(dy), X1 - 1, Y1 - 1 + L(dy)), r, fill=255))
         _paint(img, ImageChops.subtract(sh.filter(ImageFilter.GaussianBlur(blur / 2 * u)), pill), (0, 0, 0), a)
     _paint(img, pill, _grad(size, (0, Y0, 0, Y1), (0x28, 0x28, 0x2E, 240), (0x18, 0x18, 0x1C, 240)))
-    _paint(img, _mask(size, lambda d: d.rounded_rectangle(box, r, outline=255, width=round(u))), white, .09)
-    _paint(img, ImageChops.subtract(pill, ImageChops.offset(pill, 0, round(u))), white, .07)  # inset 0 1px 0
-    t = np.linspace(0, 1, max(int(X1 - X0 - 2 * L(22)), 2))
-    band = np.zeros((size[1], size[0]), np.float32)         # 1px sheen at the top: 0 -> 1 -> 0 across the pill
-    band[int(Y0):int(Y0 + u), int(X0 + L(22)):int(X0 + L(22)) + len(t)] = 1 - abs(2 * t - 1)
-    _paint(img, Image.fromarray(np.rint(band * 255).astype(np.uint8), "L"), A if keys else white, .55 if keys else .14)
+    _paint(img, _mask(size, lambda d: d.rounded_rectangle(box, r, outline=255, width=max(1, round(u)))), white, .09)
+    _paint(img, ImageChops.subtract(pill, ImageChops.offset(pill, 0, max(1, round(u)))), white, .07)  # inset 0 1px 0
+    inset = min(L(22), (X1 - X0) / 3)
+    sx0, sx1 = int(X0 + inset), int(X1 - inset)
+    if sx1 - sx0 >= 2 and int(Y0 + u) > int(Y0):
+        t = np.linspace(0, 1, sx1 - sx0)
+        band = np.zeros((size[1], size[0]), np.float32)         # 1px sheen at the top: 0 -> 1 -> 0 across the pill
+        band[int(Y0):int(Y0 + u), sx0:sx1] = 1 - abs(2 * t - 1)
+        accent_top = keys or (compact and state != "stopped")
+        _paint(img, Image.fromarray(np.rint(band * 255).astype(np.uint8), "L"),
+               A if accent_top else white, .55 if accent_top else .14)
 
     def text(x, s, font, fill, a, anchor="ls"):             # baseline of a line box centred on the pill's midline
         asc, desc = font.getmetrics()
         _paint(img, _mask(size, lambda d: d.text((x, cy + (asc - desc) / 2), s, font=font, fill=255, anchor=anchor)), fill, a)
 
-    dx, dr = X0 + L(14) + L(5), L(4)                        # status dot, in a 10x10 box
-    if state == "paused":
-        for i in (0, 1):
-            bx = dx - L(3.75) + i * L(5)
-            _paint(img, _mask(size, lambda d: d.rounded_rectangle((bx, cy - L(4.5), bx + L(2.5), cy + L(4.5)), L(1.25), fill=255)), A)
-    elif not (animated and state in ANIM_DOT):
-        if state in ANIM_DOT:                                # 2px halo at A 18% (ping ring / breathing: see _dot_layer)
-            _paint(img, _mask(size, lambda d: d.ellipse((dx - L(6), cy - L(6), dx + L(6), cy + L(6)), fill=255)), A, .18)
-        dot = (dx - dr, cy - dr, dx + dr, cy + dr)
-        _paint(img, _mask(size, lambda d: d.ellipse(dot, fill=255)),
-               (0x8B, 0x8B, 0x94) if state == "stopped" else _grad(size, dot, (*A, 255), (*B, 255), diag=True))
-    text(X0 + xb, "winhands", brand, ink, 1)
-    text(X0 + xs, status, stat, ink, .68)
+    dx = X0 + dot_x if (show_brand or status_draw) else (X0 + X1) / 2
+    dr = L(4)                                               # status dot, in a 10x10 box
+    if (X1 - X0) >= L(14):
+        if state == "paused":
+            for i in (0, 1):
+                bx = dx - L(3.75) + i * L(5)
+                _paint(img, _mask(size, lambda d: d.rounded_rectangle((bx, cy - L(4.5), bx + L(2.5), cy + L(4.5)), L(1.25), fill=255)), A)
+        elif not (animated and state in ANIM_DOT):
+            if state in ANIM_DOT:                                # 2px halo at A 18% (ping ring / breathing: see _dot_layer)
+                _paint(img, _mask(size, lambda d: d.ellipse((dx - L(6), cy - L(6), dx + L(6), cy + L(6)), fill=255)), A, .18)
+            dot = (dx - dr, cy - dr, dx + dr, cy + dr)
+            _paint(img, _mask(size, lambda d: d.ellipse(dot, fill=255)),
+                   (0x8B, 0x8B, 0x94) if state == "stopped" else _grad(size, dot, (*A, 255), (*B, 255), diag=True))
+    if show_brand:
+        text(X0 + xb, "winhands", brand, ink, 1)
+    if status_draw:
+        text(X0 + xs, status_draw, stat, ink, .88 if compact else .68)
     if keys:
         _paint(img, _mask(size, lambda d: d.rectangle((X0 + xd, cy - L(8), X0 + xd + L(1) - 1, cy + L(8) - 1), fill=255)), white, .10)
         gx, gh = X0 + xg, L(24)
@@ -238,7 +341,7 @@ def _banner(scale, status, state, palette, animated=False):
     return img.resize((pw + 2 * m, ph + 2 * m), Image.Resampling.BOX), m
 
 
-def _dot_layer(scale, state, palette, t, m):
+def _dot_layer(scale, state, palette, t, m, ph=None, pad_x=None):
     """(RGBA image, (x, y)) of the acting/thinking status dot t seconds into its animation, to alpha-composite
     onto _banner(..., animated=True) (margin m) at (x, y); None for the static states. Acting: the dot with a
     filled ping ring growing behind it. Thinking: the dot and its 2px halo breathing as one."""
@@ -247,7 +350,9 @@ def _dot_layer(scale, state, palette, t, m):
         return None
     A, B = palette
     n = math.ceil(30 * scale)                                # room for the 2.6x ping ring
-    cx, cy = m + 19 * scale, m + round(36 * scale) / 2       # dot centre in banner px: padding 14 + half the 10px box
+    pill_h = round(36 * scale) if ph is None else ph
+    dx_off = 19 * scale if pad_x is None else pad_x
+    cx, cy = m + dx_off, m + pill_h / 2                      # dot centre in banner px
     x0, y0 = int(cx - n / 2), int(cy - n / 2)
     u, c = SS * scale, ((cx - x0) * SS, (cy - y0) * SS)
     size = (n * SS, n * SS)
@@ -318,10 +423,12 @@ def line_frame(w, h, scale=1.0, palette=None):
     return out.tobytes()
 
 
-def frame(w, h, scale=1.0, text="", palette=None, state="acting"):
+def frame(w, h, scale=1.0, text="", palette=None, state="acting", compact=False):
     """Premultiplied BGRA pixels: the edge glow of `state` and, when `text` is given, the status banner.
     (The overlay itself shows bloom_frame()/line_frame()/the banner as separate windows; this is the
     one-bitmap equivalent.)"""
+    if w <= 0 or h <= 0:
+        return b""
     A, B = palette or PALETTES["claude"]
     k = STATES[state]
     lut, n = _bloom_lut(scale, A, B)                         # premultiplied colour (0..255) + alpha; last row = clipped
@@ -334,18 +441,24 @@ def frame(w, h, scale=1.0, text="", palette=None, state="acting"):
     out[..., :3] = (np.array(A, np.float32) + (np.array(B, np.float32) - A) * t) * la + bloom[..., :3] * (1 - la)
     out[..., 3:] = la + bloom[..., 3:] * (1 - la)
     if text:
-        img, m = _banner(scale, text, state, (A, B))
-        px = np.asarray(img, np.float32)
-        pa = px[..., 3:] / 255
-        left, top = (w - (img.width - 2 * m)) // 2 - m, round(12 * scale) - m
-        x0, y0, x1, y1 = max(left, 0), max(top, 0), min(left + img.width, w), min(top + img.height, h)
-        if x1 > x0 and y1 > y0:                              # the shadow may poke out of the screen: clip it
-            s, b = (slice(y0, y1), slice(x0, x1)), (slice(y0 - top, y1 - top), slice(x0 - left, x1 - left))
-            out[s] = np.concatenate([px[b][..., :3] * pa[b], pa[b]], -1) + out[s] * (1 - pa[b])
+        ph_est = round((28 if compact else 36) * scale)
+        max_pill_w = w - round(8 * scale)
+        if max_pill_w >= round(16 * scale) and h >= ph_est + round(4 * scale):
+            img, m = _banner(scale, text, state, (A, B), max_width=max_pill_w, compact=compact)
+            px = np.asarray(img, np.float32)
+            pa = px[..., 3:] / 255
+            pill_h = img.height - 2 * m
+            top_pad = round((8 if compact else 12) * scale)
+            top_off = min(top_pad, max(round(2 * scale), h - pill_h - round(2 * scale)))
+            left, top = (w - (img.width - 2 * m)) // 2 - m, top_off - m
+            x0, y0, x1, y1 = max(left, 0), max(top, 0), min(left + img.width, w), min(top + img.height, h)
+            if x1 > x0 and y1 > y0:                              # the shadow may poke out of the screen: clip it
+                s, b = (slice(y0, y1), slice(x0, x1)), (slice(y0 - top, y1 - top), slice(x0 - left, x1 - left))
+                out[s] = np.concatenate([px[b][..., :3] * pa[b], pa[b]], -1) + out[s] * (1 - pa[b])
     res = np.empty((h, w, 4), np.uint8)
-    res[..., 3] = np.rint(out[..., 3] * 255)
+    res[..., 3] = np.rint(np.clip(out[..., 3], 0.0, 1.0) * 255)
     for c in range(3):                                       # BGRA; rounding must not push a colour above alpha
-        res[..., c] = np.minimum(np.rint(out[..., 2 - c]), res[..., 3])
+        res[..., c] = np.minimum(np.rint(np.clip(out[..., 2 - c], 0.0, 255.0)), res[..., 3])
     return res.tobytes()
 
 
@@ -499,14 +612,15 @@ def _ulw(hwnd, x, y, w, h, buf, alpha=255):
         _u.ReleaseDC(None, sdc)
 
 
-def _layered():
-    """Hidden click-through, never-activated, topmost, capture-excluded popup (system Static class)."""
-    # LAYERED | TRANSPARENT (click-through) | NOACTIVATE | TOOLWINDOW (no taskbar) | TOPMOST
-    h = _u.CreateWindowExW(0x80000 | 0x20 | 0x8000000 | 0x80 | 0x8, "Static", None, 0x80000000,  # WS_POPUP
+def _layered(topmost=True):
+    """Hidden click-through, never-activated, capture-excluded popup (system Static class)."""
+    # LAYERED | TRANSPARENT (click-through) | NOACTIVATE | TOOLWINDOW (no taskbar) [| TOPMOST]
+    ex = 0x80000 | 0x20 | 0x8000000 | 0x80 | (WS_EX_TOPMOST if topmost else 0)
+    h = _u.CreateWindowExW(ex, "Static", None, 0x80000000,  # WS_POPUP
                            0, 0, 0, 0, None, None, None, None)
     if not h:
         raise ctypes.WinError(ctypes.get_last_error())
-    _u.SetWindowDisplayAffinity(h, 0x11)  # WDA_EXCLUDEFROMCAPTURE (Win10 2004+)
+    _u.SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)  # Win10 2004+
     return h
 
 
@@ -808,3 +922,407 @@ class Overlay:
                     _u.DispatchMessageW(ctypes.byref(msg))
             except Exception as e:
                 self.error = repr(e)
+
+
+def _window_bounds(hwnd):
+    """Visible frame bounds (left, top, right, bottom) of `hwnd` via DWMWA_EXTENDED_FRAME_BOUNDS
+    with GetWindowRect fallback (in physical screen coordinates)."""
+    if not hwnd or not _u.IsWindow(hwnd):
+        return None
+    r = W.RECT()
+    if _dwm is not None and _dwm.DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(r), ctypes.sizeof(r)) == 0:
+        if r.right > r.left and r.bottom > r.top:
+            return r.left, r.top, r.right, r.bottom
+    prev_dpi = _u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4)) if hasattr(_u, "SetThreadDpiAwarenessContext") else None
+    try:
+        if _u.GetWindowRect(hwnd, ctypes.byref(r)) and r.right > r.left and r.bottom > r.top:
+            return r.left, r.top, r.right, r.bottom
+    finally:
+        if prev_dpi:
+            _u.SetThreadDpiAwarenessContext(prev_dpi)
+    return None
+
+
+def _is_topmost(hwnd):
+    """True when `hwnd` currently has WS_EX_TOPMOST."""
+    return bool(hwnd and (_u.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST))
+
+
+def _prev_non_self_hwnd(target_hwnd, self_hwnd=0):
+    """Previous sibling HWND directly above `target_hwnd` in Z-order, skipping `self_hwnd`."""
+    if not target_hwnd:
+        return 0
+    seen = set()
+    prev = _u.GetWindow(target_hwnd, GW_HWNDPREV)
+    while prev and prev not in seen and len(seen) < 256:
+        if prev != self_hwnd:
+            return prev
+        seen.add(prev)
+        prev = _u.GetWindow(prev, GW_HWNDPREV)
+    return 0
+
+
+def _position_above_target(overlay_hwnd, target_hwnd, x, y, w, h):
+    """Place `overlay_hwnd` immediately above `target_hwnd` in Z-order without stealing focus
+    and without making it WS_EX_TOPMOST unless `target_hwnd` itself is topmost."""
+    target_topmost = _is_topmost(target_hwnd)
+    if _is_topmost(overlay_hwnd) != target_topmost:
+        _u.SetWindowPos(overlay_hwnd, -1 if target_topmost else -2, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+    prev = _prev_non_self_hwnd(target_hwnd, overlay_hwnd)
+    if prev:
+        insert_after = 0 if (not target_topmost and _is_topmost(prev)) else prev
+    else:
+        insert_after = -1 if target_topmost else 0
+    _u.SetWindowPos(overlay_hwnd, insert_after, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+    if insert_after == 0 and not target_topmost and _u.GetWindow(target_hwnd, GW_HWNDPREV) != overlay_hwnd:
+        # HWND_TOP + SWP_NOACTIVATE can leave a pre-existing WS_EX_NOACTIVATE window below target_hwnd;
+        # cycling TOPMOST -> NOTOPMOST places it at the top of the non-topmost band above target_hwnd.
+        _u.SetWindowPos(overlay_hwnd, -1, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        _u.SetWindowPos(overlay_hwnd, -2, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+
+class WindowOverlay:
+    """Target-HWND-scoped layered border + compact pill for background mode.
+
+    Uses a single click-through, non-activating, capture-excluded layered window positioned
+    directly above `target_hwnd` in Z-order (never WS_EX_TOPMOST unless the target itself is
+    topmost), tracking move/resize/minimize/restore/destroy via WinEventHooks + a lightweight
+    safety timer."""
+
+    _SYNC_TIMER_ID = 1
+    _SYNC_MS = 200
+
+    def __init__(self, provider: str | None = None, state: str = "acting", text: str | None = None):
+        self.provider = provider if provider in PALETTES else provider_for(provider)
+        self.state = state if state in STATES else "acting"
+        self.text = text
+        self.target_hwnd = 0
+        self.hwnd = None
+        self.windows = ()
+        self.error = None
+        self._active = False
+        self._visible = False
+        self._excluded = False
+        self._topmost = False
+        self._bounds = None
+        self._scale = 1.0
+        self._painted_key = None
+        self._hooks = []
+        self._hook_pid = 0
+        self._syncing = False
+        self._closed = False
+        self._tid = None
+        self._cmds = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._win_event_cb = WINEVENTPROC(self._on_win_event)
+        self.ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="winhands-window-overlay")
+        self._thread.start()
+        self.ready.wait(2.0)
+
+    def _pill_text(self):
+        return f"{self.provider} in background · Ctrl+P pauses" if self.text is None else self.text
+
+    def _dispatch(self, fn):
+        if self._closed:
+            return
+        if self._tid == threading.get_ident() or not self.hwnd or not self._thread.is_alive():
+            fn()
+            return
+        ev = threading.Event()
+        self._cmds.put((fn, ev))
+        if not _u.PostMessageW(self.hwnd, WM_APP, 0, 0):
+            fn()
+            return
+        ev.wait(1.0)
+
+    def show_target(self, hwnd: int, provider: str | None = None, state: str = "acting", text: str | None = None):
+        """Show (or re-target) the AI-colored border and compact pill around `hwnd`."""
+        target = int(hwnd) if hwnd else 0
+        prov = (provider if provider in PALETTES else provider_for(provider)) if provider is not None else None
+        st = state if state in STATES else self.state
+
+        def apply():
+            with self._lock:
+                self.target_hwnd = target
+                if prov is not None:
+                    self.provider = prov
+                self.state = st
+                self.text = text
+                self._active = bool(target) and st not in ("paused", "stopped")
+            if self._active:
+                self._install_tracking()
+                self._sync_target()
+            else:
+                self._stop_tracking()
+                self._hide_win()
+
+        self._dispatch(apply)
+
+    def set_provider(self, client_name: str | None):
+        """Update the palette for an MCP client name (`claude`, `antigravity`, `codex`)."""
+        prov = client_name if client_name in PALETTES else provider_for(client_name)
+
+        def apply():
+            with self._lock:
+                changed = prov != self.provider
+                self.provider = prov
+                active = self._active and self.state not in ("paused", "stopped")
+            if changed and active:
+                self._sync_target()
+
+        self._dispatch(apply)
+
+    def set_state(self, state: str, text: str | None = None):
+        """Switch overlay state (`acting` / `thinking` show; `paused` / `stopped` hide)."""
+        if state not in STATES:
+            return
+
+        def apply():
+            with self._lock:
+                self.state = state
+                if text is not None:
+                    self.text = text
+                hide_now = state in ("paused", "stopped") or not self.target_hwnd
+                self._active = not hide_now
+            if hide_now:
+                self._stop_tracking()
+                self._hide_win()
+            else:
+                self._install_tracking()
+                self._sync_target()
+
+        self._dispatch(apply)
+
+    def hide(self):
+        """Hide the target overlay without destroying its thread or layered window."""
+        def apply():
+            with self._lock:
+                self._active = False
+            self._stop_tracking()
+            self._hide_win()
+
+        self._dispatch(apply)
+
+    def close(self):
+        """Destroy the overlay window, unhook listeners, and stop the overlay thread."""
+        if self._closed:
+            return
+
+        def teardown():
+            with self._lock:
+                self._active = False
+                self._closed = True
+            self._stop_tracking()
+            self._hide_win()
+            h = self.hwnd
+            if h:
+                _u.DestroyWindow(h)
+            with self._lock:
+                self.hwnd = None
+                self.windows = ()
+            if self._tid == threading.get_ident():
+                _u.PostQuitMessage(0)
+
+        self._dispatch(teardown)
+        with self._lock:
+            self._closed = True
+        if self._thread.is_alive() and self._tid != threading.get_ident():
+            self._thread.join(1.0)
+
+    def status(self) -> dict:
+        """Return `{visible, target_hwnd, provider, state, excluded_from_capture, topmost, bounds}`."""
+        with self._lock:
+            h = self.hwnd
+            real = bool(h and _u.IsWindow(h))
+            visible = bool(self._visible and _u.IsWindowVisible(h)) if real else bool(self._visible)
+            topmost = _is_topmost(h) if real else bool(self._topmost)
+            excluded = self._excluded
+            if real:
+                aff = W.DWORD(0)
+                if _u.GetWindowDisplayAffinity(h, ctypes.byref(aff)):
+                    excluded = aff.value == WDA_EXCLUDEFROMCAPTURE
+            return {
+                "visible": visible,
+                "target_hwnd": self.target_hwnd or None,
+                "provider": self.provider,
+                "state": self.state,
+                "excluded_from_capture": excluded,
+                "topmost": topmost,
+                "bounds": self._bounds if visible else None,
+            }
+
+    # ---- overlay thread ----
+
+    def _hide_win(self):
+        h = self.hwnd
+        if h and self._visible:
+            _u.ShowWindow(h, 0)
+        with self._lock:
+            self._visible = False
+            self._bounds = None
+
+    def _unhook(self):
+        for hk in self._hooks:
+            _u.UnhookWinEvent(hk)
+        self._hooks.clear()
+        self._hook_pid = 0
+
+    def _stop_tracking(self):
+        if self.hwnd:
+            _u.KillTimer(self.hwnd, self._SYNC_TIMER_ID)
+        self._unhook()
+
+    def _install_tracking(self):
+        h, target = self.hwnd, self.target_hwnd
+        if not h or not target:
+            return
+        pid = W.DWORD(0)
+        _u.GetWindowThreadProcessId(target, ctypes.byref(pid))
+        if not self._hooks or pid.value != self._hook_pid:
+            self._unhook()
+            for ev0, ev1, proc in (
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, 0),
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, pid.value),
+            ):
+                if ev0 == EVENT_OBJECT_DESTROY and not proc:
+                    continue
+                hk = _u.SetWinEventHook(ev0, ev1, None, self._win_event_cb, proc, 0, WINEVENT_OUTOFCONTEXT)
+                if hk:
+                    self._hooks.append(hk)
+            self._hook_pid = pid.value
+        _u.SetTimer(h, self._SYNC_TIMER_ID, self._SYNC_MS, None)
+
+    def _on_win_event(self, _hook, event, hwnd, id_obj, id_child, _tid, _tms):
+        if not self._active:
+            return
+        if event == EVENT_SYSTEM_FOREGROUND:
+            self._sync_target()
+            return
+        if hwnd != self.target_hwnd or id_obj != 0 or id_child != 0:
+            return
+        if event == EVENT_OBJECT_DESTROY:
+            with self._lock:
+                self._active = False
+            self._stop_tracking()
+            self._hide_win()
+            return
+        if event == EVENT_SYSTEM_MINIMIZESTART:
+            self._hide_win()
+            return
+        if event in (EVENT_SYSTEM_MINIMIZEEND, EVENT_OBJECT_LOCATIONCHANGE, 0x8002, 0x8003):
+            self._sync_target()
+
+    def _sync_target(self):
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            h, target = self.hwnd, self.target_hwnd
+            if not h or not self._active or self.state in ("paused", "stopped") or not target:
+                self._stop_tracking()
+                self._hide_win()
+                return
+            if not _u.IsWindow(target):
+                with self._lock:
+                    self._active = False
+                self._stop_tracking()
+                self._hide_win()
+                return
+            if _u.IsIconic(target) or not _u.IsWindowVisible(target):
+                self._hide_win()
+                return
+            bounds = _window_bounds(target)
+            if bounds is None:
+                self._hide_win()
+                return
+            x, y, x1, y1 = bounds
+            w, h_px = x1 - x, y1 - y
+            _, scale = monitor(target)
+            pill_text = self._pill_text()
+            paint_key = (w, h_px, scale, self.provider, self.state, pill_text)
+            painted = False
+            if paint_key != self._painted_key:
+                buf = frame(w, h_px, scale=scale, text=pill_text, palette=PALETTES[self.provider],
+                            state=self.state, compact=True)
+                _ulw(h, x, y, w, h_px, buf, 255)
+                self._painted_key = paint_key
+                painted = True
+            target_top = _is_topmost(target)
+            need_pos = (
+                painted
+                or not self._visible
+                or bounds != self._bounds
+                or _is_topmost(h) != target_top
+                or _u.GetWindow(target, GW_HWNDPREV) != h
+            )
+            if need_pos:
+                _position_above_target(h, target, x, y, w, h_px)
+            with self._lock:
+                self._visible = True
+                self._bounds = bounds
+                self._scale = scale
+                self._topmost = _is_topmost(h)
+        except Exception as e:
+            self.error = repr(e)
+            self._hide_win()
+        finally:
+            self._syncing = False
+
+    def _drain_cmds(self):
+        while not self._cmds.empty():
+            fn, ev = self._cmds.get()
+            try:
+                fn()
+            finally:
+                ev.set()
+
+    def _run(self):
+        try:
+            if hasattr(_u, "SetThreadDpiAwarenessContext"):
+                _u.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+            self._tid = threading.get_ident()
+            h = _layered(topmost=False)
+            aff = W.DWORD(0)
+            if _u.GetWindowDisplayAffinity(h, ctypes.byref(aff)):
+                excluded = aff.value == WDA_EXCLUDEFROMCAPTURE
+            else:
+                excluded = bool(_u.SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE))
+            with self._lock:
+                self.hwnd = h
+                self.windows = (h,)
+                self._excluded = excluded
+        except Exception as e:
+            self.error = repr(e)
+            return
+        finally:
+            self.ready.set()
+        msg = W.MSG()
+        while _u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            try:
+                m = msg.message
+                if m == WM_APP:
+                    self._drain_cmds()
+                elif m == WM_TIMER and msg.hWnd == self.hwnd and msg.wParam == self._SYNC_TIMER_ID:
+                    self._sync_target()
+                else:
+                    _u.DispatchMessageW(ctypes.byref(msg))
+            except Exception as e:
+                self.error = repr(e)
+        self._drain_cmds()
+        self._stop_tracking()
+
+
+_window_overlay: WindowOverlay | None = None
+_window_overlay_lock = threading.Lock()
+
+
+def window_overlay() -> WindowOverlay:
+    """Lazy singleton `WindowOverlay` for target-scoped background mode."""
+    global _window_overlay
+    with _window_overlay_lock:
+        if _window_overlay is None or _window_overlay._closed:
+            _window_overlay = WindowOverlay()
+        return _window_overlay

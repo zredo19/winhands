@@ -7,3 +7,4 @@ __pycache__/
 overlay_preview/
 build/
 dist/
+*.locked.*

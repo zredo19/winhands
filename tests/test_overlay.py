@@ -249,3 +249,200 @@ def test_cursor_is_premultiplied():
 def test_monitor_accepts_a_screen_point():
     from winhands.overlay import monitor
     assert monitor((0, 0)) == monitor(0)                                # (0, 0) is on the primary monitor
+
+
+# --- narrow windows & compact pill ---
+
+@pytest.mark.parametrize("prov", ["claude", "antigravity", "codex"])
+@pytest.mark.parametrize("w,h", [(260, 120), (160, 80), (96, 60), (48, 48), (20, 20), (4, 4)])
+def test_narrow_window_compact_and_full_frames_are_premultiplied(prov, w, h):
+    pal = overlay.PALETTES[prov]
+    text = f"{prov} in background · Ctrl+P pauses"
+    for compact in (False, True):
+        for state in ("acting", "thinking", "paused", "stopped"):
+            buf = overlay.frame(w, h, scale=1.0, text=text, palette=pal, state=state, compact=compact)
+            assert len(buf) == w * h * 4
+            a = _arr(buf, w, h)
+            assert (a[..., :3].max(-1) <= a[..., 3]).all()
+
+
+def test_compact_pill_is_smaller_and_clamps_gracefully_on_narrow_widths():
+    pal = overlay.PALETTES["claude"]
+    text = "claude in background · Ctrl+P pauses"
+    full_img, full_m = overlay._banner(1.0, text, "acting", pal)
+    cmp_img, cmp_m = overlay._banner(1.0, text, "acting", pal, compact=True)
+    assert (cmp_img.width - 2 * cmp_m) < (full_img.width - 2 * full_m)
+    assert (cmp_img.height - 2 * cmp_m) == 28
+    for max_w in (220, 140, 80, 40, 18):
+        img, m = overlay._banner(1.0, text, "acting", pal, max_width=max_w, compact=True)
+        assert (img.width - 2 * m) <= max_w
+        img_n, m_n = overlay._banner(1.0, text, "acting", pal, max_width=max_w, compact=False)
+        assert (img_n.width - 2 * m_n) <= max_w
+
+    # On a 140x100 window, the compact pill stays inside [0, 140) without edge-clipping the rounded cap
+    buf = overlay.frame(140, 100, scale=1.0, text=text, palette=pal, state="acting", compact=True)
+    a = _arr(buf, 140, 100)
+    assert a[22, 4, 3] < 230 and a[22, 135, 3] < 230
+    assert a[22, 70, 3] >= 230
+
+
+# --- WindowOverlay & window_overlay() ---
+
+def _make_test_window(x=80, y=80, w=320, h=220, topmost=False):
+    u = overlay._u
+    ex = 0x08000000 | 0x00000080 | (overlay.WS_EX_TOPMOST if topmost else 0)  # NOACTIVATE | TOOLWINDOW
+    style = 0x80000000 | 0x00C00000 | 0x00040000  # WS_POPUP | WS_CAPTION | WS_THICKFRAME
+    hwnd = u.CreateWindowExW(ex, "Static", "winhands-test-target", style, x, y, w, h, None, None, None, None)
+    assert hwnd
+    u.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+    return hwnd
+
+
+def _wait_until(pred, timeout=1.5):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+def test_window_overlay_singleton_lifecycle_and_state_transitions():
+    overlay._window_overlay = None
+    wov1 = overlay.window_overlay()
+    wov2 = overlay.window_overlay()
+    assert wov1 is wov2
+    hwnd = _make_test_window()
+    try:
+        st0 = wov1.status()
+        assert st0["visible"] is False and st0["excluded_from_capture"] is True and st0["topmost"] is False
+
+        wov1.show_target(hwnd, provider="antigravity", state="acting")
+        st = wov1.status()
+        assert st["visible"] is True
+        assert st["target_hwnd"] == hwnd
+        assert st["provider"] == "antigravity"
+        assert st["state"] == "acting"
+        assert st["excluded_from_capture"] is True
+        assert st["topmost"] is False
+        assert st["bounds"] is not None and st["bounds"][2] > st["bounds"][0]
+
+        # Real Win32 checks: not topmost, capture-excluded, positioned directly above target_hwnd
+        assert not (overlay._u.GetWindowLongW(wov1.hwnd, overlay.GWL_EXSTYLE) & overlay.WS_EX_TOPMOST)
+        assert overlay._u.GetWindow(hwnd, overlay.GW_HWNDPREV) == wov1.hwnd
+
+        # Provider switch updates palette
+        wov1.set_provider("codex-mcp-client")
+        assert wov1.status()["provider"] == "codex"
+        wov1.set_provider("claude-code")
+        assert wov1.status()["provider"] == "claude"
+
+        # State transitions: thinking stays visible; paused & stopped hide
+        wov1.set_state("thinking")
+        st_think = wov1.status()
+        assert st_think["visible"] is True and st_think["state"] == "thinking"
+
+        wov1.set_state("paused")
+        st_paused = wov1.status()
+        assert st_paused["visible"] is False and st_paused["state"] == "paused" and st_paused["bounds"] is None
+        assert not overlay._u.IsWindowVisible(wov1.hwnd)
+
+        wov1.set_state("acting")
+        assert wov1.status()["visible"] is True
+
+        wov1.set_state("stopped")
+        assert wov1.status()["visible"] is False and wov1.status()["state"] == "stopped"
+
+        wov1.show_target(hwnd, provider="claude", state="acting")
+        assert wov1.status()["visible"] is True
+        wov1.hide()
+        assert wov1.status()["visible"] is False
+    finally:
+        wov1.close()
+        overlay._u.DestroyWindow(hwnd)
+        overlay._window_overlay = None
+
+
+def test_window_overlay_zorder_stays_behind_foreground_and_matches_target_topmost():
+    fg = _make_test_window(x=60, y=60, w=280, h=200)
+    bg = _make_test_window(x=100, y=100, w=320, h=220)
+    wov = overlay.WindowOverlay()
+    try:
+        # Place fg above bg in Z-order
+        overlay._u.SetWindowPos(fg, 0, 0, 0, 0, 0, overlay.SWP_NOMOVE | overlay.SWP_NOSIZE | overlay.SWP_NOACTIVATE)
+        overlay._u.SetWindowPos(bg, fg, 0, 0, 0, 0, overlay.SWP_NOMOVE | overlay.SWP_NOSIZE | overlay.SWP_NOACTIVATE)
+
+        wov.show_target(bg, provider="claude", state="acting")
+        st = wov.status()
+        assert st["visible"] is True and st["topmost"] is False
+        assert overlay._u.GetWindow(bg, overlay.GW_HWNDPREV) == wov.hwnd
+        # Walk backwards from wov.hwnd: fg must appear ABOVE wov.hwnd (so fg covers both bg and wov)
+        cur = overlay._u.GetWindow(wov.hwnd, overlay.GW_HWNDPREV)
+        above = []
+        while cur and len(above) < 128:
+            above.append(cur)
+            cur = overlay._u.GetWindow(cur, overlay.GW_HWNDPREV)
+        assert fg in above
+
+        # If target itself becomes topmost, overlay matches topmost; demoting target demotes overlay
+        top_win = _make_test_window(x=120, y=120, w=240, h=180, topmost=True)
+        try:
+            wov.show_target(top_win, provider="antigravity", state="acting")
+            assert wov.status()["topmost"] is True
+            wov.show_target(bg, provider="antigravity", state="acting")
+            assert wov.status()["topmost"] is False
+        finally:
+            overlay._u.DestroyWindow(top_win)
+    finally:
+        wov.close()
+        overlay._u.DestroyWindow(bg)
+        overlay._u.DestroyWindow(fg)
+
+
+def test_window_overlay_tracks_minimize_restore_move_and_destroy():
+    hwnd = _make_test_window(x=90, y=90, w=300, h=200)
+    wov = overlay.WindowOverlay()
+    try:
+        wov.show_target(hwnd, provider="codex", state="acting")
+        b0 = wov.status()["bounds"]
+        assert wov.status()["visible"] is True and b0 is not None
+
+        # Move target window -> bounds update
+        overlay._u.SetWindowPos(hwnd, 0, 150, 140, 300, 200, overlay.SWP_NOZORDER | overlay.SWP_NOACTIVATE)
+        assert _wait_until(lambda: (b := wov.status()["bounds"]) is not None and b != b0)
+
+        # Minimize target -> overlay hides; restore -> overlay re-appears
+        overlay._u.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+        assert _wait_until(lambda: wov.status()["visible"] is False)
+        overlay._u.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE / restore
+        assert _wait_until(lambda: wov.status()["visible"] is True)
+
+        # Destroy target -> overlay hides
+        overlay._u.DestroyWindow(hwnd)
+        hwnd = 0
+        assert _wait_until(lambda: wov.status()["visible"] is False)
+    finally:
+        wov.close()
+        if hwnd:
+            overlay._u.DestroyWindow(hwnd)
+
+
+def test_window_bounds_falls_back_to_getwindowrect_and_prev_skips_self(monkeypatch):
+    hwnd = _make_test_window(x=110, y=110, w=260, h=180)
+    try:
+        class _BadDwm:
+            def DwmGetWindowAttribute(self, *args):
+                return -1
+
+        monkeypatch.setattr(overlay, "_dwm", _BadDwm())
+        b = overlay._window_bounds(hwnd)
+        assert b is not None and (b[2] - b[0]) > 0 and (b[3] - b[1]) > 0
+    finally:
+        overlay._u.DestroyWindow(hwnd)
+
+    chain = {(100, overlay.GW_HWNDPREV): 200, (200, overlay.GW_HWNDPREV): 300, (300, overlay.GW_HWNDPREV): 0}
+    monkeypatch.setattr(overlay._u, "GetWindow", lambda h, cmd: chain.get((h, cmd), 0))
+    assert overlay._prev_non_self_hwnd(100, self_hwnd=200) == 300
+    assert overlay._prev_non_self_hwnd(100, self_hwnd=999) == 200
+    assert overlay._prev_non_self_hwnd(300, self_hwnd=200) == 0

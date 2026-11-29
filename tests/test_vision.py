@@ -1,8 +1,11 @@
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+from types import SimpleNamespace
 import numpy as np
+import pytest
 from PIL import Image
+from winhands import input_policy, vision
 from winhands.vision import (tokens, fit, Shot, montage_layout, montage, changed, color_blobs,
                     format_ocr, grid, marks)
 
@@ -93,3 +96,184 @@ def test_pixel_font_prep_keeps_hard_edges():
     big = vision.prep_ocr(img, 3, pixel=True)
     assert big.size == (6, 3) and set(big.tobytes()) == {0, 255}   # no blurred grey
     assert vision.fix_pixel_text("(—73.4 / –1.4)") == "(-73.4 / -1.4)"
+
+
+def _fake_clock(monkeypatch):
+    t, sleeps = [10.0], []
+
+    def fake_sleep(s):
+        sleeps.append(s)
+        t[0] += s
+
+    monkeypatch.setattr(vision.time, "monotonic", lambda: t[0])
+    monkeypatch.setattr(vision.time, "sleep", fake_sleep)
+    return t, sleeps
+
+
+def _frame(w=120, h=80, color=(0, 0, 0), patch=None):
+    img = Image.new("RGB", (w, h), color)
+    if patch is not None:
+        x0, y0, x1, y1, col = patch
+        img.paste(Image.new("RGB", (x1 - x0, y1 - y0), col), (x0, y0))
+    return img
+
+
+def test_capture_uses_screen_for_foreground_clipped_and_printwindow_when_covered(monkeypatch):
+    def fake_u32(fg, iconic, rect):
+        def get_rect(hwnd, rp):
+            rp._obj.left, rp._obj.top, rp._obj.right, rp._obj.bottom = rect
+            return 1
+        return SimpleNamespace(GetForegroundWindow=lambda: fg, IsIconic=lambda h: iconic, GetWindowRect=get_rect)
+
+    monkeypatch.setattr(vision, "desktop", lambda: (0, 0, 1920, 1080))
+    screen_calls, pw_calls = [], []
+    monkeypatch.setattr(vision, "_screen",
+                        lambda box: (screen_calls.append(box), _frame(box[2] - box[0], box[3] - box[1]))[1])
+    monkeypatch.setattr(vision, "grab_window",
+                        lambda h: (pw_calls.append(h), (_frame(800, 600), (100, 100, 900, 700)))[1])
+
+    # Maximized foreground window (-8..1928) -> fast screen grab clipped to virtual desktop
+    monkeypatch.setattr(vision, "_u32", fake_u32(42, 0, (-8, -8, 1928, 1088)))
+    img, box = vision.capture(hwnd=42)
+    assert box == (0, 0, 1920, 1080) and img.size == (1920, 1080)
+    assert screen_calls == [(0, 0, 1920, 1080)] and pw_calls == []
+
+    # Foreground + explicit region -> screen grab of clipped region
+    screen_calls.clear()
+    img, box = vision.capture(region=(10, 20, 210, 120), hwnd=42)
+    assert box == (10, 20, 210, 120) and screen_calls == [(10, 20, 210, 120)] and pw_calls == []
+
+    # Covered window (not foreground) -> PrintWindow
+    screen_calls.clear()
+    monkeypatch.setattr(vision, "_u32", fake_u32(99, 0, (100, 100, 900, 700)))
+    img, box = vision.capture(hwnd=42)
+    assert box == (100, 100, 900, 700) and pw_calls == [42] and screen_calls == []
+
+    # Minimized foreground window -> PrintWindow
+    pw_calls.clear()
+    monkeypatch.setattr(vision, "_u32", fake_u32(42, 1, (100, 100, 900, 700)))
+    vision.capture(hwnd=42)
+    assert pw_calls == [42] and screen_calls == []
+
+
+def test_settle_stable_change_timeout_none_resize_and_zero(monkeypatch):
+    _fake_clock(monkeypatch)
+    monkeypatch.setattr(vision, "check", None)
+    base_img, box = _frame(120, 80), (100, 200, 220, 280)
+
+    # 1) Already stable and unchanged from base -> changed is None
+    frames = iter([(_frame(120, 80), box), (_frame(120, 80), box), (_frame(120, 80), box)])
+    monkeypatch.setattr(vision, "capture", lambda reg, hwnd: next(frames))
+    img, b, ch = vision.settle(1, base=(base_img, box), timeout=1.0, interval=0.05, calm=2)
+    assert b == box and ch is None and img.size == (120, 80)
+
+    # 2) Changes then stabilizes -> changed bbox in screen coords
+    f_changed = _frame(120, 80, patch=(16, 24, 48, 56, (255, 255, 255)))
+    frames = iter([(_frame(120, 80), box), (f_changed, box), (f_changed, box), (f_changed, box)])
+    img, b, ch = vision.settle(1, base=(base_img, box), timeout=1.0, interval=0.05, calm=2)
+    assert ch == (116, 224, 148, 256)
+
+    # 3) Never stabilizes -> timeout, returns last frame and diff from base
+    alt = [(_frame(120, 80), box), (f_changed, box)] * 10
+    frames = iter(alt)
+    img, b, ch = vision.settle(1, base=(base_img, box), timeout=0.12, interval=0.05, calm=2)
+    assert b == box
+
+    # 4) base=None -> changed is full screen box
+    frames = iter([(_frame(120, 80), box)] * 3)
+    _, _, ch = vision.settle(1, base=None, timeout=1.0, interval=0.05, calm=2)
+    assert ch == box
+
+    # 5) Size changes between frames -> resets calm, treats resize from base as full box
+    big_box = (100, 200, 260, 320)
+    frames = iter([(_frame(120, 80), box), (_frame(160, 120), big_box),
+                   (_frame(160, 120), big_box), (_frame(160, 120), big_box)])
+    img, b, ch = vision.settle(1, base=(base_img, box), timeout=1.0, interval=0.05, calm=2)
+    assert img.size == (160, 120) and b == big_box and ch == big_box
+
+    # 6) timeout=0 -> one capture, no sleeping
+    _, sleeps = _fake_clock(monkeypatch)
+    monkeypatch.setattr(vision, "capture", lambda reg, hwnd: (_frame(120, 80), box))
+    img, b, ch = vision.settle(1, base=(base_img, box), timeout=0)
+    assert sleeps == [] and ch is None
+
+    # 7) check() and normal policy enforced
+    monkeypatch.setattr(vision, "check", lambda: (_ for _ in ()).throw(RuntimeError("killed")))
+    with pytest.raises(RuntimeError, match="killed"):
+        vision.settle(1)
+    input_policy._enter_background()
+    try:
+        with pytest.raises(input_policy.BackgroundBlockedError):
+            vision.settle(1)
+    finally:
+        input_policy._enter_normal()
+
+
+def test_wait_text_appears_gone_timeout_and_check(monkeypatch):
+    _fake_clock(monkeypatch)
+    monkeypatch.setattr(vision, "check", None)
+
+    # Appears after polling
+    seq = iter([None, None, (320, 440)])
+    seen_args = []
+    def fake_find(text, region=None, scale=None, hwnd=None, pixel=False):
+        seen_args.append((text, region, hwnd, pixel))
+        return next(seq)
+    monkeypatch.setattr(vision, "find_text", fake_find)
+    got = vision.wait_text("Play", region=(0, 0, 500, 500), timeout=2.0, hwnd=77, interval=0.1, pixel=True)
+    assert got == (320, 440) and seen_args[-1] == ("Play", (0, 0, 500, 500), 77, True)
+
+    # gone=True
+    seq = iter([(10, 20), (10, 20), None])
+    monkeypatch.setattr(vision, "find_text", lambda *a, **kw: next(seq))
+    assert vision.wait_text("Loading", timeout=2.0, gone=True, interval=0.1) is True
+
+    # Timeout
+    monkeypatch.setattr(vision, "find_text", lambda *a, **kw: None)
+    with pytest.raises(TimeoutError, match="Missing"):
+        vision.wait_text("Missing", timeout=0.25, interval=0.1)
+
+    # check()
+    monkeypatch.setattr(vision, "check", lambda: (_ for _ in ()).throw(RuntimeError("stop")))
+    with pytest.raises(RuntimeError, match="stop"):
+        vision.wait_text("Anything", timeout=1.0)
+
+
+def test_wait_stable_and_wait_change_with_hwnd(monkeypatch):
+    _fake_clock(monkeypatch)
+    monkeypatch.setattr(vision, "check", None)
+    box = (50, 60, 170, 140)
+    f0 = _frame(120, 80)
+    f1 = _frame(120, 80, patch=(24, 16, 48, 40, (255, 0, 0)))
+
+    # wait_change with hwnd uses capture() and maps bbox to screen coords
+    seq = iter([(f0, box), (f0, box), (f1, box)])
+    monkeypatch.setattr(vision, "capture", lambda reg, hwnd: next(seq))
+    monkeypatch.setattr(vision, "grab", lambda *a: (_ for _ in ()).throw(AssertionError("grab used")))
+    bb = vision.wait_change(timeout=1.0, interval=0.05, hwnd=55)
+    assert bb == (74, 76, 98, 100)
+
+    # wait_stable with hwnd uses capture(), resets on resize, succeeds on n calm frames
+    seq = iter([(f0, box), (f1, box), (_frame(140, 90), (50, 60, 190, 150)),
+                (_frame(140, 90), (50, 60, 190, 150)), (_frame(140, 90), (50, 60, 190, 150))])
+    assert vision.wait_stable(timeout=1.0, interval=0.05, n=2, hwnd=55) is True
+
+    # wait_stable timeout when frames keep changing
+    alt = iter([(f0, box), (f1, box)] * 10)
+    monkeypatch.setattr(vision, "capture", lambda reg, hwnd: next(alt))
+    assert vision.wait_stable(timeout=0.12, interval=0.05, n=2, hwnd=55) is False
+
+    # without hwnd -> keeps legacy grab(region) path
+    arr0, arr1 = np.asarray(f0), np.asarray(f1)
+    gseq = iter([arr0, arr0, arr1])
+    monkeypatch.setattr(vision, "grab", lambda reg: next(gseq))
+    assert vision.wait_change(region=(10, 20, 130, 100), timeout=1.0, interval=0.05) == (34, 36, 58, 60)
+    gseq = iter([arr0, arr0, arr0])
+    assert vision.wait_stable(region=(10, 20, 130, 100), timeout=1.0, interval=0.05, n=2) is True
+
+    # check() respected
+    monkeypatch.setattr(vision, "check", lambda: (_ for _ in ()).throw(RuntimeError("abort")))
+    with pytest.raises(RuntimeError, match="abort"):
+        vision.wait_change(hwnd=55)
+    with pytest.raises(RuntimeError, match="abort"):
+        vision.wait_stable(hwnd=55)

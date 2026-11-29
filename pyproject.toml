@@ -28,6 +28,12 @@ dependencies = [
     "winrt-runtime",
     "winrt-Windows.Media.Ocr",
     "winrt-Windows.Graphics.Imaging",
+    "winrt-Windows.Graphics",
+    "winrt-Windows.Graphics.Capture",
+    "winrt-Windows.Graphics.Capture.Interop",
+    "winrt-Windows.Graphics.DirectX",
+    "winrt-Windows.Graphics.DirectX.Direct3D11",
+    "winrt-Windows.Graphics.DirectX.Direct3D11.Interop",
     "winrt-Windows.Storage.Streams",
     "winrt-Windows.Foundation",
     "winrt-Windows.Foundation.Collections",
@@ -53,5 +59,5 @@ exo-gpu = ["winhands[exo]", "nvidia-cublas-cu12", "nvidia-cudnn-cu12>=9,<10"]
 packages = ["winhands", "winhands.exo"]
 
 [tool.setuptools.package-data]
-winhands = ["SKILL.md"]
+winhands = ["SKILL.md", "SKILL_BACKGROUND.md", "SKILL_SILENT.md", "native/*", "native/**/*"]
 "winhands.exo" = ["ui/*"]
