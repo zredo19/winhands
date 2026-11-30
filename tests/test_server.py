@@ -62,7 +62,7 @@ def test_run_end_thinks_while_lingering_hides_when_done_and_stops_on_abort():
     assert ov.calls == [("state", "thinking"), ("hide", server.LINGER)]
     ov.calls.clear()
     server._overlay_end(ov, stopped=False, done=True)
-    assert ov.calls == [("hide", 0)]
+    assert ov.calls == [("hide", 1.0)]                         # done: the cursor fades out shortly after
     ov.calls.clear()
     server._overlay_end(ov, stopped=True, done=False)          # Ctrl+Alt+Q / user took over: the overlay runs its own stop sequence
     assert ov.calls == [("state", "stopped")]
