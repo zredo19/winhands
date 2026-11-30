@@ -199,6 +199,25 @@ def _hide_window_overlay():
         pass
 
 
+def pill_text():
+    """What the pill above the target says: that winhands works there, and the key that pauses it."""
+    return f"winhands trabajando · {_state.get('hotkey_label') or 'Ctrl+P'} pausa"
+
+
+def mark(x, y, click=False):
+    """Glide the agent cursor drawn over the target to screen (x, y), with a click ripple when `click`.
+    Purely visual (never input); a no-op when the overlay is off or not showing."""
+    if os.environ.get('WINHANDS_OVERLAY', '1') == '0':
+        return
+    try:
+        from . import overlay
+        wov = getattr(overlay, '_window_overlay', None)   # never create an overlay just for a mark
+        if wov is not None and not wov._closed:
+            wov.point(x, y, click)
+    except Exception:
+        pass
+
+
 def _sync_window_overlay(state='thinking'):
     if os.environ.get('WINHANDS_OVERLAY', '1') == '0':
         _hide_window_overlay()
@@ -215,7 +234,7 @@ def _sync_window_overlay(state='thinking'):
         show_target = getattr(win_ov, 'show_target', None)
         if callable(show_target):
             show_target(int(current.identity.target_hwnd), provider=provider, state=state,
-                        text=f'{provider} in background · Ctrl+P pauses')
+                        text=pill_text())
         else:
             win_ov.set_provider(provider)
     except Exception:

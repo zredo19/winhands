@@ -954,8 +954,18 @@ class Desk:
 
     # --- windows ---
     @staticmethod
+    def _bg_mark(live, click=False):
+        """Show where a UIA helper acts: the drawn agent cursor glides to the element's centre (visual only)."""
+        if live and live.get("rect"):
+            x0, y0, x1, y1 = live["rect"]
+            if x1 > x0 and y1 > y0:
+                from . import background_mode as mode
+                mode.mark((x0 + x1) // 2, (y0 + y1) // 2, click)
+
+    @staticmethod
     def _bg_focus_hint(session, live):
         """Posted route: keys follow the element a UIA helper just used (virtual focus)."""
+        Desk._bg_mark(live)
         focus_at = getattr(session, 'focus_at', None)
         if callable(focus_at) and live and live.get("rect"):
             x0, y0, x1, y1 = live["rect"]
@@ -1761,6 +1771,7 @@ class Desk:
                     or (rec["role"] == "radio button" and rec.get("selected") is not None)
                     or (rec.get("expanded") is not None and rec["role"] in ("menu item", "split button", "combo box", "tree item"))
                 ):
+                    self._bg_mark(live, click=True)
                     with _bg_fg_guard(target_h):
                         if self._try_semantic_click(rec):
                             return
@@ -1815,7 +1826,8 @@ class Desk:
             from .background_actions import _action
             with _action() as session:
                 self._guard(SimpleNamespace(Name=_title(int(session.identity.target_hwnd))))
-                rec, _ = self._checked(self._id(id, name, role))
+                rec, live = self._checked(self._id(id, name, role))
+                self._bg_mark(live, click=what in ("invoke", "toggle", "select", "expand", "collapse"))
                 c = self._ctl(rec)
                 get, meth = {"invoke": ("GetInvokePattern", "Invoke"), "toggle": ("GetTogglePattern", "Toggle"),
                              "select": ("GetSelectionItemPattern", "Select"),

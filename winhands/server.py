@@ -890,7 +890,7 @@ def _bg_overlay_sync(desired_state="thinking"):
                     except Exception:
                         pass
             wov.show_target(target_hwnd, provider=provider, state=desired_state,
-                            text=f"{provider} in background · Ctrl+P pauses")
+                            text=background_mode.pill_text())
             state["bg_overlay_active"] = True
     except Exception:
         pass

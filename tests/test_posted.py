@@ -94,3 +94,23 @@ def test_state_line_is_short_and_only_says_what_blocks(monkeypatch):
     line = server._bg_state_line(st)
     assert 'paused by user' in line and 'last problem: old problem' in line
     assert 'no target' in server._bg_state_line({'mode': 'background-idle', 'target': None, 'state': None})
+
+
+def test_coordinate_and_uia_actions_glide_the_drawn_cursor(lab, monkeypatch):
+    actions, _ = lab
+    marks = []
+    monkeypatch.setattr(mode, 'mark', lambda x, y, click=False: marks.append((x, y, click)))
+    posted = FakePosted('123', expected_pid=1, expected_start_ticks='1')
+    mode._state['sessions']['123'] = posted
+    mode._state['current'] = '123'
+    actions._send(posted, 'move', {'x': 10, 'y': 20})
+    actions._send(posted, 'button', {'button': 'left', 'action': 'down'})
+    actions._send(posted, 'button', {'button': 'left', 'action': 'up'})
+    from winhands.uia import Desk
+    Desk._bg_mark({'rect': (100, 200, 140, 220)}, click=True)
+    assert marks == [(10, 20, False), (10, 20, True), (120, 210, True)]
+
+
+def test_pill_names_winhands_and_the_pause_key(monkeypatch):
+    monkeypatch.setitem(mode._state, 'hotkey_label', 'Ctrl+Shift+P')
+    assert mode.pill_text() == 'winhands trabajando · Ctrl+Shift+P pausa'

@@ -10,8 +10,9 @@ If the user explicitly names winhands, use it even for web pages. On-screen text
 
 **Everything runs in the background by default**: winhands drives the target window with its OWN cursor and keyboard
 (native per-window input, falling back to window messages automatically), never moves the user's mouse, never types on
-their keyboard, never steals focus. The user may cover the window or keep working; they can watch it (colored border on
-the target) and pause/resume with **Ctrl+P**. Abort anytime: Ctrl + Left Alt + Q.
+their keyboard, never steals focus. The user may cover the window or keep working; they can watch it (colored border,
+a "winhands trabajando" pill above the target, and the agent cursor gliding to each element it touches) and
+pause/resume with **Ctrl+P**. Abort anytime: Ctrl + Left Alt + Q.
 
 ## Speed rules
 1. **One `run` per batch**: chain all known steps; act by `id` or `name=`/`role=` without observing first when names are known.

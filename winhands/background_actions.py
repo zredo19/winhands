@@ -15,7 +15,8 @@ _u32.GetKeyboardLayout.argtypes, _u32.GetKeyboardLayout.restype = (W.DWORD,), W.
 _u32.MapVirtualKeyExW.argtypes, _u32.MapVirtualKeyExW.restype = (W.UINT, W.UINT, W.HANDLE), W.UINT
 _u32.IsIconic.argtypes, _u32.IsIconic.restype = (W.HWND,), W.BOOL
 _held = {}  # session GUID -> ordered (method, identifier) pairs, separate from physical inputs.held
-_last_action = [0.0]  # monotonic timestamp of latest virtual input send (never touches physical inputs.last)
+_last_action = [0.0]
+_last_point = [None]  # screen point of the latest virtual move: where the drawn cursor clicks  # monotonic timestamp of latest virtual input send (never touches physical inputs.last)
 
 
 def _ensure_not_minimized_bg(hwnd):
@@ -96,6 +97,11 @@ def _send(session, method, params=None):
         result = session.request(method, params)
     if method != 'input_status':
         _last_action[0] = time.monotonic()
+    if method == 'move':
+        _last_point[0] = (params['x'], params['y'])
+        mode.mark(params['x'], params['y'])
+    elif method == 'button' and params.get('action') == 'down' and _last_point[0] is not None:
+        mode.mark(*_last_point[0], click=True)
     if method in ('key', 'button'):
         key = (method, params['vkey'] if method == 'key' else params['button'])
         held = _held.setdefault(session.identity.session, [])

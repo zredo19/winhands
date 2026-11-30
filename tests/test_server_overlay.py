@@ -53,14 +53,14 @@ def test_background_mode_overlay_hooks_show_and_hide_target_overlay(monkeypatch)
     monkeypatch.setattr(background_mode, "input_status", lambda: status)
 
     server._tint(_ctx("claude-code"))
-    assert fake.calls[-1] == ("show_target", 12345, "claude", "thinking", "claude in background · Ctrl+P pauses")
+    assert fake.calls[-1] == ("show_target", 12345, "claude", "thinking", "winhands trabajando · Ctrl+P pausa")
     assert 999001 in desk.hidden
 
     server._overlay_on(desk)
-    assert fake.calls[-1] == ("show_target", 12345, "claude", "acting", "claude in background · Ctrl+P pauses")
+    assert fake.calls[-1] == ("show_target", 12345, "claude", "acting", "winhands trabajando · Ctrl+P pausa")
 
     server._overlay_end(None, stopped=False, done=False)
-    assert fake.calls[-1] == ("show_target", 12345, "claude", "thinking", "claude in background · Ctrl+P pauses")
+    assert fake.calls[-1] == ("show_target", 12345, "claude", "thinking", "winhands trabajando · Ctrl+P pausa")
 
     # Paused / PAUSE_FAILED hides the target overlay
     status["state"] = "PAUSED"
@@ -141,20 +141,20 @@ def test_bg_overlay_sync_syncs_provider_when_mismatched_or_missing(monkeypatch):
     monkeypatch.setattr(background_mode, "input_status", lambda: status)
     server._bg_overlay_sync("thinking")
     assert synced == ["codex"]
-    assert fake.calls[-1] == ("show_target", 12345, "codex", "thinking", "codex in background · Ctrl+P pauses")
+    assert fake.calls[-1] == ("show_target", 12345, "codex", "thinking", "winhands trabajando · Ctrl+P pausa")
 
     # Matching provider -> does not call set_provider redundantly
     status["provider"] = "codex"
     server._bg_overlay_sync("acting")
     assert synced == ["codex"]
-    assert fake.calls[-1] == ("show_target", 12345, "codex", "acting", "codex in background · Ctrl+P pauses")
+    assert fake.calls[-1] == ("show_target", 12345, "codex", "acting", "winhands trabajando · Ctrl+P pausa")
 
     # Failing set_provider is best-effort and still renders target overlay
     status["provider"] = "claude"
     monkeypatch.setattr(background_mode, "set_provider", lambda p: (_ for _ in ()).throw(RuntimeError("boom")),
                         raising=False)
     server._bg_overlay_sync("thinking")
-    assert fake.calls[-1] == ("show_target", 12345, "codex", "thinking", "codex in background · Ctrl+P pauses")
+    assert fake.calls[-1] == ("show_target", 12345, "codex", "thinking", "winhands trabajando · Ctrl+P pausa")
 
 
 def test_background_observe_windows_ocr_and_non_canvas_auto(monkeypatch):

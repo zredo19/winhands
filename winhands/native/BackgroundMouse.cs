@@ -484,7 +484,11 @@ public sealed class Engine : IDisposable {
     static void Checkpoint(Lease lease) {
         if (lease.PauseRequested || lease.Paused) throw new PauseCancelledException("Action cancelled by pause; partial outcome; no automatic retry");
     }
+    // winhands draws one agent cursor for every route (UIA, native, posted) from Python; the host's own cursor
+    // would be a second one on coordinate input. WINHANDS_NATIVE_CURSOR=1 brings it back.
+    static readonly bool NativeCursor = Environment.GetEnvironmentVariable("WINHANDS_NATIVE_CURSOR") == "1";
     static bool CursorEligible(Lease lease) {
+        if (!NativeCursor) return false;
         // Shown whenever the target itself is on screen, foreground or not: the overlay sits right above the target
         // in Z-order (never topmost), so windows over the target still cover it. Hidden while paused or minimized.
         if (lease.Paused || lease.PauseRequested) return false;

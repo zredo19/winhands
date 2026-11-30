@@ -924,6 +924,17 @@ class Overlay:
                 self.error = repr(e)
 
 
+def _premultiplied(img):
+    """BGRA premultiplied bytes of a straight-alpha RGBA PIL image (what UpdateLayeredWindow wants)."""
+    px = np.asarray(img, np.float32)
+    a = px[..., 3:] / 255
+    out = np.empty(px.shape, np.uint8)
+    out[..., 3] = np.rint(px[..., 3])
+    for c in range(3):
+        out[..., c] = np.minimum(np.rint(px[..., 2 - c] * a[..., 0]), out[..., 3])
+    return out.tobytes()
+
+
 def _window_bounds(hwnd):
     """Visible frame bounds (left, top, right, bottom) of `hwnd` via DWMWA_EXTENDED_FRAME_BOUNDS
     with GetWindowRect fallback (in physical screen coordinates)."""
@@ -992,6 +1003,7 @@ class WindowOverlay:
 
     _SYNC_TIMER_ID = 1
     _SYNC_MS = 200
+    _CURSOR_TIMER_ID = 2
 
     def __init__(self, provider: str | None = None, state: str = "acting", text: str | None = None):
         self.provider = provider if provider in PALETTES else provider_for(provider)
@@ -1008,6 +1020,14 @@ class WindowOverlay:
         self._bounds = None
         self._scale = 1.0
         self._painted_key = None
+        self.label_hwnd = self.cursor_hwnd = None   # "winhands trabajando" pill above the target; agent cursor
+        self._label_key = self._label_box = None
+        self._cur = self._goal = None               # agent cursor: drawn position and where it glides to
+        self._click_at = self._click_t = None       # pending click (ripple once the glide arrives) / its start
+        self._moved_t = None
+        self._angle = 0
+        self._cur_shown = False
+        self._cur_frames = {}
         self._hooks = []
         self._hook_pid = 0
         self._syncing = False
@@ -1022,9 +1042,9 @@ class WindowOverlay:
         self.ready.wait(2.0)
 
     def _pill_text(self):
-        return f"{self.provider} in background · Ctrl+P pauses" if self.text is None else self.text
+        return "winhands trabajando · Ctrl+P pausa" if self.text is None else self.text
 
-    def _dispatch(self, fn):
+    def _dispatch(self, fn, wait=True):
         if self._closed:
             return
         if self._tid == threading.get_ident() or not self.hwnd or not self._thread.is_alive():
@@ -1035,7 +1055,25 @@ class WindowOverlay:
         if not _u.PostMessageW(self.hwnd, WM_APP, 0, 0):
             fn()
             return
-        ev.wait(1.0)
+        if wait:
+            ev.wait(1.0)
+
+    def point(self, x, y, click=False):
+        """Glide the agent cursor to screen (x, y) over the target (and play the click ripple when it gets
+        there): purely visual, it never sends input. Non-blocking for the caller."""
+        goal = (int(x), int(y))
+
+        def apply():
+            if not self._active or not self.cursor_hwnd:
+                return
+            if self._cur is None:
+                self._cur = (goal[0] - 60, goal[1] - 40)          # glide in from the upper left the first time
+            self._goal = goal
+            if click:
+                self._click_at = goal
+            _u.SetTimer(self.hwnd, self._CURSOR_TIMER_ID, 16, None)
+
+        self._dispatch(apply, wait=False)
 
     def show_target(self, hwnd: int, provider: str | None = None, state: str = "acting", text: str | None = None):
         """Show (or re-target) the AI-colored border and compact pill around `hwnd`."""
@@ -1044,6 +1082,8 @@ class WindowOverlay:
         st = state if state in STATES else self.state
 
         def apply():
+            if target != self.target_hwnd:
+                self._cur = self._goal = None
             with self._lock:
                 self.target_hwnd = target
                 if prov is not None:
@@ -1116,11 +1156,14 @@ class WindowOverlay:
                 self._closed = True
             self._stop_tracking()
             self._hide_win()
+            for extra in (self.label_hwnd, self.cursor_hwnd):
+                if extra:
+                    _u.DestroyWindow(extra)
             h = self.hwnd
             if h:
                 _u.DestroyWindow(h)
             with self._lock:
-                self.hwnd = None
+                self.hwnd = self.label_hwnd = self.cursor_hwnd = None
                 self.windows = ()
             if self._tid == threading.get_ident():
                 _u.PostQuitMessage(0)
@@ -1155,7 +1198,18 @@ class WindowOverlay:
 
     # ---- overlay thread ----
 
+    def _hide_marks(self):
+        if self.hwnd:
+            _u.KillTimer(self.hwnd, self._CURSOR_TIMER_ID)
+        for h in (self.label_hwnd, self.cursor_hwnd):
+            if h:
+                _u.ShowWindow(h, 0)
+        self._cur_shown = False
+        self._label_box = None
+        self._click_at = self._click_t = None
+
     def _hide_win(self):
+        self._hide_marks()
         h = self.hwnd
         if h and self._visible:
             _u.ShowWindow(h, 0)
@@ -1242,13 +1296,14 @@ class WindowOverlay:
             w, h_px = x1 - x, y1 - y
             _, scale = monitor(target)
             pill_text = self._pill_text()
-            paint_key = (w, h_px, scale, self.provider, self.state, pill_text)
+            inner_text = "" if self.label_hwnd else pill_text   # the pill has its own window above the target
+            paint_key = (w, h_px, scale, self.provider, self.state, inner_text)
             painted = False
             if paint_key != self._painted_key:
                 cache = self.__dict__.setdefault("_frames", {})
                 buf = cache.pop(paint_key, None)     # acting <-> thinking flips every run: never re-render them
                 if buf is None:
-                    buf = frame(w, h_px, scale=scale, text=pill_text, palette=PALETTES[self.provider],
+                    buf = frame(w, h_px, scale=scale, text=inner_text, palette=PALETTES[self.provider],
                                 state=self.state, compact=True)
                 cache[paint_key] = buf
                 while len(cache) > 6:
@@ -1266,6 +1321,9 @@ class WindowOverlay:
             )
             if need_pos:
                 _position_above_target(h, target, x, y, w, h_px)
+            self._sync_label(target, bounds, scale, pill_text, restack=need_pos)
+            if need_pos and self._cur_shown and self.cursor_hwnd:
+                _position_above_target(self.cursor_hwnd, self.label_hwnd or h, *self._cursor_box())
             with self._lock:
                 self._visible = True
                 self._bounds = bounds
@@ -1276,6 +1334,85 @@ class WindowOverlay:
             self._hide_win()
         finally:
             self._syncing = False
+
+    def _sync_label(self, target, bounds, scale, text, restack=False):
+        """The status pill centred just above the target's top edge (inside it when the screen has no room)."""
+        lh = self.label_hwnd
+        if not lh:
+            return
+        if not text or self.state not in ("acting", "thinking"):
+            _u.ShowWindow(lh, 0)
+            self._label_box = None
+            return
+        x, y, x1, _ = bounds
+        key = (text, self.state, self.provider, scale, x1 - x)
+        if key != self._label_key:
+            img, m = _banner(scale, text, self.state, PALETTES[self.provider], max_width=max(16, x1 - x - round(8 * scale)),
+                             compact=True)
+            self._label_img = (img.width, img.height, m, _premultiplied(img))
+            self._label_key = key
+            self._label_box = None
+        lw, lh_px, m, buf = self._label_img
+        (_, mtop, _, _), _ = monitor(target)
+        pill_h = lh_px - 2 * m
+        top = y - pill_h - round(6 * scale)                  # the pill sits right above the window
+        if top < mtop:
+            top = y + round(8 * scale)                       # maximized / at the top of the screen: inside it
+        box = ((x + x1) // 2 - lw // 2, top - m, lw, lh_px)
+        if box != self._label_box:
+            _ulw(lh, box[0], box[1], lw, lh_px, buf, 255)
+            self._label_box = box
+            restack = True
+        if restack or not _u.IsWindowVisible(lh):
+            _position_above_target(lh, self.hwnd, *box)
+
+    def _cursor_box(self):
+        n = round(64 * self._scale)
+        hx, hy = round(HOT[0] * self._scale), round(HOT[1] * self._scale)
+        return self._cur[0] - hx, self._cur[1] - hy, n, n
+
+    def _cursor_bitmap(self, mode):
+        key = (self._scale, self.provider, mode)
+        bmp = self._cur_frames.get(key)
+        if bmp is None:
+            w, h, buf, _ = cursor_frame(self._scale, PALETTES[self.provider], **cursor_mode_kwargs(mode))
+            bmp = self._cur_frames[key] = (w, h, buf)
+            if len(self._cur_frames) > 64:
+                self._cur_frames.pop(next(iter(self._cur_frames)))
+        return bmp
+
+    def _tick_cursor(self):
+        """One 16 ms step of the agent cursor: ease toward the goal, then the click ripple, then rest."""
+        ch = self.cursor_hwnd
+        if not ch or not self._active or not self._visible or self._cur is None or self._goal is None:
+            _u.KillTimer(self.hwnd, self._CURSOR_TIMER_ID)
+            return
+        now = time.monotonic()
+        (cx, cy), (gx, gy) = self._cur, self._goal
+        dx, dy = gx - cx, gy - cy
+        dist = math.hypot(dx, dy)
+        if dist > 1.5:
+            step = max(3.0, dist * 0.28)
+            nx, ny = (gx, gy) if step >= dist else (cx + dx / dist * step, cy + dy / dist * step)
+            self._cur = (round(nx), round(ny))
+            self._moved_t = now
+            self._angle = round(math.atan2(dy, dx) / (math.pi / 8)) % 16
+        elif self._click_at is not None and self._click_at == self._goal:
+            self._click_at, self._click_t = None, now
+        if self._click_t is not None and click_progress(now - self._click_t) is not None:
+            mode = ("click", int((now - self._click_t) * 1000 / TICK))
+        elif moving(now, self._moved_t):
+            mode = ("move", self._angle)
+        else:
+            mode, self._click_t = ("idle",), None
+        w, h, buf = self._cursor_bitmap(mode)
+        x, y, _, _ = self._cursor_box()
+        _ulw(ch, x, y, w, h, buf, 255)
+        if not self._cur_shown:
+            _position_above_target(ch, self.label_hwnd or self.hwnd, x, y, w, h)
+            self._cur_shown = True
+        if mode == ("idle",) and self._cur == self._goal and self._click_at is None:
+            _u.KillTimer(self.hwnd, self._CURSOR_TIMER_ID)   # at rest: no more frames until the next point()
 
     def _drain_cmds(self):
         while not self._cmds.empty():
@@ -1296,9 +1433,11 @@ class WindowOverlay:
                 excluded = aff.value == WDA_EXCLUDEFROMCAPTURE
             else:
                 excluded = bool(_u.SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE))
+            label, cursor = _layered(topmost=False), _layered(topmost=False)
             with self._lock:
                 self.hwnd = h
-                self.windows = (h,)
+                self.label_hwnd, self.cursor_hwnd = label, cursor
+                self.windows = (h, label, cursor)
                 self._excluded = excluded
         except Exception as e:
             self.error = repr(e)
@@ -1313,6 +1452,8 @@ class WindowOverlay:
                     self._drain_cmds()
                 elif m == WM_TIMER and msg.hWnd == self.hwnd and msg.wParam == self._SYNC_TIMER_ID:
                     self._sync_target()
+                elif m == WM_TIMER and msg.hWnd == self.hwnd and msg.wParam == self._CURSOR_TIMER_ID:
+                    self._tick_cursor()
                 else:
                     _u.DispatchMessageW(ctypes.byref(msg))
             except Exception as e:
