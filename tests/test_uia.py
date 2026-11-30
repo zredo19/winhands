@@ -641,14 +641,14 @@ def test_after_action_settle_loop_and_staged_new_window(monkeypatch):
     assert '+ ' in out and 'button "Stage2"' in out and 'Stage1' not in out
     assert d.last[1] == settled["lines"]
 
-    # 3. acted=True with no change: stops after quiet_until (0.25s) rather than full settle (1.0s)
+    # 3. acted=True with no change: stops after quiet_until (0.12s) rather than full settle (1.0s)
     t[0] = 0.0
     sleeps.clear()
     same = make_snap(1, "Same")
     d.last = {1: same["lines"]}
     d._take = lambda w, now=None: same
     out = d.after_action(acted=True, settle=1.0, _clock=clock, _sleep=sleep)
-    assert out.endswith("(no change)") and 0.25 <= sum(sleeps) < 0.5
+    assert out.endswith("(no change)") and 0.12 <= sum(sleeps) < 0.3
 
     # 4. settle=0: zero sleeps
     t[0] = 0.0

@@ -16,7 +16,8 @@ import uuid
 from ctypes import wintypes
 
 from . import input_policy
-from .background import NativeHost, NativeSession
+from .background import BackgroundRemoteError, NativeHost, NativeSession
+from .posted import PostedSession
 from .pause_hotkey import HotkeyConflict, PauseHotkey, parse_hotkey
 
 _DEFAULT_HOST = Path(__file__).resolve().parent / 'native' / 'BackgroundMouse.exe'
@@ -51,7 +52,8 @@ _lifecycle = threading.RLock()  # actions fix their target; pause control never 
 _pause_lock = threading.Lock()  # serializes hotkey toggle vs input_pause without blocking on _lifecycle
 _state = {'host': None, 'sessions': {}, 'current': None, 'hotkey': None, 'hotkey_label': 'Ctrl+P',
           'problem': None, 'paused_by': None, 'leftover': None, 'pins': {},
-          'needs_observation': set(), 'provider': 'claude'}
+          'needs_observation': set(), 'provider': 'claude',
+          'posted_pids': set()}  # (pid, start ticks) whose process the native DLL cannot drive: posted route
 
 
 def _pid_alive(pid):
@@ -372,7 +374,7 @@ def _pause_all():
     invalidate()
     _state['needs_observation'].update(_state['sessions'])
     try:
-        return _each(NativeSession.pause, list(_state['sessions'].items()))
+        return _each(lambda s: s.pause(), list(_state['sessions'].items()))
     finally:
         from .background_actions import _held
         for session in list(_state['sessions'].values()):
@@ -388,7 +390,7 @@ def _resume_all():
         if identify(int(hwnd)) != (session.identity.target_pid, session.identity.start_ticks) or not _check_pin(hwnd):
             raise RuntimeError('Target process or window generation changed; resume blocked')
     _state['needs_observation'].update(h for h, _ in paused)
-    results = _each(NativeSession.resume, paused)
+    results = _each(lambda s: s.resume(), paused)
     _state['paused_by'] = None
     for hwnd, session in paused:
         _arm_stage_b(session, results.get(hwnd))
@@ -464,7 +466,9 @@ def input_status():
     )
     cursor_visible = bool(native.get('cursorVisible')) if current is not None and current.state == 'ACTIVE' else False
     return {'mode': _mode(), 'target': _state['current'], 'state': current.state if current else None,
-            'targets': [{'hwnd': h, 'pid': s.identity.target_pid, 'state': s.state} for h, s in sessions.items()],
+            'targets': [{'hwnd': h, 'pid': s.identity.target_pid, 'state': s.state,
+                         'route': getattr(s, 'route', 'native')} for h, s in sessions.items()],
+            'route': getattr(current, 'route', 'native') if current is not None else None,
             'pausedBy': _state['paused_by'], 'pauseHotkey': _state.get('hotkey_label', 'Ctrl+P'),
             'hotkeyKeyUpReachesForeground': True,
             'needsObservation': _state['current'] in _state['needs_observation'],
@@ -484,7 +488,22 @@ def _host_alive(host):
     return child is None or child.poll() is None
 
 
+def _route_posted_only():
+    return os.environ.get('WINHANDS_ROUTE', '').strip().lower() == 'posted'
+
+
+def _posted_session(hwnd, pid, ticks, reason, process_wide=False):
+    """process_wide: a rejected input left the DLL inert in the whole process (it stays loaded until the
+    process exits), so every window of it takes the posted route; an attach refusal is only this window."""
+    if process_wide:
+        _state['posted_pids'].add((pid, ticks))
+    _state.setdefault('fallbacks', {})[hwnd] = reason
+    return PostedSession(hwnd, expected_pid=pid, expected_start_ticks=ticks, reason=reason)
+
+
 def _attach_window(host, hwnd):
+    """Own native lease first (robust private cursor/keyboard/focus); when the native host is missing or this
+    window/process refuses it, the posted-message route keeps the window usable in the background."""
     _restore_if_minimized_bg(int(hwnd))
     pid, ticks = identify(int(hwnd))
     session = None
@@ -492,8 +511,17 @@ def _attach_window(host, hwnd):
     try:
         _pin(hwnd)
         pinned = True
+        if host is None or not _host_alive(host) or _route_posted_only() or (pid, ticks) in _state['posted_pids']:
+            why = ('native host unavailable' if host is None or not _host_alive(host) else
+                   'WINHANDS_ROUTE=posted' if _route_posted_only() else 'native DLL already refused this process')
+            return _posted_session(hwnd, pid, ticks, why)
         session = NativeSession(host, hwnd, expected_pid=pid, expected_start_ticks=ticks)
-        attach_result = session.attach()
+        try:
+            attach_result = session.attach()
+        except BackgroundRemoteError as error:  # the host refuses this window (shell dialogs, WinUI, inert DLL)
+            session._closed = session._failed = True  # the host disposed the lease; a close would poison it
+            session = None
+            return _posted_session(hwnd, pid, ticks, f'native attach refused: {error}')
         _arm_stage_b(session, attach_result)
         if identify(int(hwnd)) != (pid, ticks) or not _check_pin(hwnd):
             raise RuntimeError('Target process or window generation changed during activation')
@@ -512,10 +540,147 @@ def _attach_window(host, hwnd):
         raise
 
 
+_winui_cache = {}
+_user32.GetClassNameW.argtypes, _user32.GetClassNameW.restype = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int), ctypes.c_int
+_user32.EnumChildWindows.argtypes, _user32.EnumChildWindows.restype = (wintypes.HWND, ctypes.c_void_p, wintypes.LPARAM), wintypes.BOOL
+
+
+def native_chords_unsafe(hwnd):
+    """WinUI 3 / XAML-island hosts (Win11 Notepad, ...) never acknowledge native modifier chords: the DLL waits
+    ~3 s, then turns inert in that process. Detect them up front so chords take the posted route at once."""
+    hwnd = int(hwnd)
+    if hwnd in _winui_cache:
+        return _winui_cache[hwnd]
+    found = []
+    proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def each(h, _):
+        buf = ctypes.create_unicode_buffer(64)
+        _user32.GetClassNameW(h, buf, 64)
+        if buf.value.startswith(('Microsoft.UI.Content.DesktopChildSiteBridge', 'Windows.UI.Composition.DesktopWindowContentBridge')):
+            found.append(h)
+            return False
+        return True
+    _user32.EnumChildWindows(hwnd, proc(each), 0)
+    _winui_cache[hwnd] = bool(found)
+    return bool(found)
+
+
+_user32.IsWindow.argtypes, _user32.IsWindow.restype = (wintypes.HWND,), wintypes.BOOL
+_user32.GetWindow.argtypes, _user32.GetWindow.restype = (wintypes.HWND, wintypes.UINT), wintypes.HWND
+
+
+def _window_exists(hwnd):
+    return bool(_user32.IsWindow(hwnd))
+
+
+def prune_closed():
+    """Drop leases whose window closed (a file dialog after Open/Enter) and fall back to its owner, else to the
+    most recent live target, so the next action does not hit a dead window."""
+    with _lifecycle:
+        sessions = _state['sessions']
+        dead = [h for h in sessions if not _window_exists(int(h))]
+        if not dead:
+            return False
+        cur = _state['current']
+        owner = None
+        for h in dead:
+            session = sessions.pop(h)
+            try:
+                if getattr(session, 'route', 'native') == 'posted':
+                    session.close()
+                else:
+                    session._closed = session._failed = True  # its window is gone: the host drops the lease
+            except Exception:
+                pass
+            try:
+                _unpin(h)
+            except Exception:
+                _state['pins'].pop(h, None)
+            _state['needs_observation'].discard(h)
+        if cur in dead:
+            live = list(sessions)
+            owners = [str(o) for o in (_state.get('owners', {}).get(cur),) if o]
+            owner = next((o for o in owners if o in sessions), None)
+            _state['current'] = owner or (live[-1] if live else None)
+            if _state['current']:
+                _sync_window_overlay('thinking')
+        return True
+
+
+def degrade_to_posted(session, reason):
+    """A native input was rejected mid-session. The DLL then stays loaded and inert in that process, and its
+    physical-isolation filter would keep swallowing every key (the user's too) until its owner dies: stop the own
+    native host (owner death disarms the DLL in every target), move every lease to the posted-message route,
+    and replay the keys/buttons still held on the failed one."""
+    hwnd = session.identity.target_hwnd
+    with _lifecycle:
+        cur = _state['sessions'].get(hwnd)
+        if cur is not None and cur is not session and getattr(cur, 'route', None) == 'posted':
+            return cur
+        host = _state['host']
+        if host is not None:
+            try:
+                host._poison(f'native input rejected; posted route takes over: {reason}')
+            except Exception:
+                pass
+            _state['host'], _state['leftover'] = None, host
+            time.sleep(0.15)  # the DLL notices its owner died on its 100 ms timer
+        from .background_actions import _held
+        replay = []
+        for h, old in list(_state['sessions'].items()):
+            if getattr(old, 'route', 'native') == 'posted':
+                continue
+            old._closed = old._failed = True  # its host is gone: nothing left to close
+            failed = old is session
+            new = _posted_session(h, old.identity.target_pid, old.identity.start_ticks,
+                                  f'native input rejected: {reason}' if failed else 'native host stopped after another target failed',
+                                  process_wide=failed)
+            new._epoch = getattr(old, '_epoch', 0)
+            _state['sessions'][h] = new
+            held = _held.pop(old.identity.session, [])
+            if failed:
+                replay = held
+            elif held:
+                for method, ident in held:  # never leave another target's keys down
+                    try:
+                        new.request('key' if method == 'key' else 'button',
+                                    {'vkey': ident, 'action': 'up'} if method == 'key' else {'button': ident, 'action': 'up'})
+                    except Exception:
+                        pass
+        posted = _state['sessions'][hwnd]
+        for method, ident in replay:
+            if method == 'key':
+                posted.request('key', {'vkey': ident, 'action': 'down'})
+            elif method == 'button':
+                posted.request('button', {'button': ident, 'action': 'down'})
+        if replay:
+            _held[posted.identity.session] = list(replay)
+        _state['problem'] = None
+        return posted
+
+
 def _clear_server_done():
     srv = sys.modules.get('winhands.server')
     if srv is not None and isinstance(getattr(srv, 'state', None), dict):
         srv.state['done'] = False
+
+
+PAUSE_FALLBACKS = ('Ctrl+Shift+P', 'Ctrl+Alt+P', 'Ctrl+Shift+F12')
+
+
+def _start_fallback_hotkey():
+    """Register the first free fallback pause hotkey; returns its label, or None when all are taken."""
+    for spec in PAUSE_FALLBACKS:
+        vk, mods, label = parse_hotkey(spec)
+        hotkey = PauseHotkey(_toggle, vk, mods)
+        try:
+            hotkey.start()
+        except HotkeyConflict:
+            continue
+        _state['hotkey'], _state['hotkey_label'] = hotkey, label
+        return label
+    return None
 
 
 def input_mode(mode, targets=None):
@@ -543,8 +708,6 @@ def input_mode(mode, targets=None):
         if not hwnds or len(set(hwnds)) != len(hwnds):
             raise ValueError('targets must list one or more distinct window handles')
         executable = os.environ.get('WINHANDS_NATIVE_HOST')
-        if not executable:
-            raise ValueError('WINHANDS_NATIVE_HOST must name the native host .exe')
         from . import inputs
         if inputs.held:
             raise RuntimeError('Own physical inputs are still held; release_all() in normal mode before activation')
@@ -564,11 +727,20 @@ def input_mode(mode, targets=None):
             try:
                 _state['hotkey'].start()  # a taken combination is declared before any lease exists
             except HotkeyConflict as err:
-                hint = _describe_owner_conflict()
-                if hint:
-                    raise HotkeyConflict(f'{err}{hint}') from err
-                raise
-            _state['host'] = NativeHost(executable)
+                # Another winhands (another AI client) already holds Ctrl+P: take the next free fallback rather
+                # than refusing to work; the state line names the key in use.
+                taken = None if hotkey_spec else _start_fallback_hotkey()
+                if taken is None:
+                    hint = _describe_owner_conflict()
+                    if hint:
+                        raise HotkeyConflict(f'{err}{hint}') from err
+                    raise
+            _state['host'] = None
+            if executable and not _route_posted_only():
+                try:
+                    _state['host'] = NativeHost(executable)
+                except Exception as error:  # blocked/missing exe: every target takes the posted route
+                    _state['problem'] = f'native host unavailable: {type(error).__name__}: {error}'
             for hwnd in hwnds:
                 _state['sessions'][hwnd] = _attach_window(_state['host'], hwnd)
         except BaseException as error:
@@ -611,7 +783,7 @@ def adopt_target(hwnd):
         if hwnd in _state['sessions']:
             return input_target(hwnd)
         host = _state['host']
-        if not _host_alive(host) or not any(s.state == 'ACTIVE' for s in _state['sessions'].values()):
+        if not any(s.state == 'ACTIVE' for s in _state['sessions'].values()):
             raise input_policy.BackgroundBlockedError('No active live background session; cannot adopt target')
         from .background_actions import _held
         if any(_held.values()):
@@ -621,7 +793,9 @@ def adopt_target(hwnd):
         except BaseException as error:
             _state['problem'] = f'Adoption failed: {type(error).__name__}: {error}'
             raise
+        prev = _state['current']
         _state['sessions'][hwnd] = session
+        _state.setdefault('owners', {})[hwnd] = prev
         _state['current'] = hwnd
         _state['problem'] = None
         _write_owner()

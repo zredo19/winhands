@@ -8,3 +8,4 @@ overlay_preview/
 build/
 dist/
 *.locked.*
+winhands/native/*.old

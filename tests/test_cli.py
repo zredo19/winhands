@@ -103,7 +103,7 @@ def test_skill_text_filters_client_blocks():
     assert "MCP Tool Schemas" not in claude_md
     assert "Offloaded screenshots" not in claude_md
     assert "<!-- client:" not in claude_md
-    assert "## Speed rules" in claude_md and "## 4b. Background mode" in claude_md
+    assert "## Speed rules" in claude_md and "in the background by default" in claude_md
 
     for client in ("gemini", "agents", "antigravity"):
         ag_md = cli.skill_text(client)
@@ -113,21 +113,20 @@ def test_skill_text_filters_client_blocks():
 
 def test_setup_syncs_antigravity_cli_dir_when_present(tmp_path):
     (tmp_path / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    ag_bg = tmp_path / ".gemini" / "antigravity-cli" / "skills" / "winhands-background" / "SKILL.md"
+    ag_bg.parent.mkdir(parents=True)
+    ag_bg.write_text("legacy", encoding="utf-8")       # winhands-background was merged into winhands
     assert cli.setup(home=tmp_path, which=_which(), run=Run(), command=CMD, out=lambda s: None, environ={}) == 0
     ag_cli = tmp_path / ".gemini" / "antigravity-cli" / "skills" / "winhands" / "SKILL.md"
-    ag_bg = tmp_path / ".gemini" / "antigravity-cli" / "skills" / "winhands-background" / "SKILL.md"
     assert ag_cli.read_text(encoding="utf-8") == cli.skill_text("antigravity")
-    assert ag_bg.read_text(encoding="utf-8") == cli.background_skill_text("antigravity")
+    assert not ag_bg.exists()
     assert cli.setup(remove=True, home=tmp_path, which=_which(), run=Run(), command=CMD, out=lambda s: None, environ={}) == 0
     assert not ag_cli.exists() and not ag_bg.exists()
 
 
-def test_background_skill_text_and_cli_background_flag(monkeypatch, capsys):
-    claude_bg = cli.background_skill_text("claude")
-    ag_bg = cli.background_skill_text("antigravity")
-    assert "name: winhands-background" in claude_bg and "<!-- client:" not in claude_bg
-    assert "MCP Tool Schemas" not in claude_bg and "Offloaded screenshots" not in claude_bg
-    assert "MCP Tool Schemas" in ag_bg and "Offloaded screenshots" in ag_bg and "<!-- client:" not in ag_bg
+def test_background_skill_text_and_cli_background_and_foreground_flags(monkeypatch, capsys):
+    assert cli.background_skill_text("claude") == cli.skill_text("claude")      # one merged skill
+    assert cli.background_skill_text("antigravity") == cli.skill_text("antigravity")
 
     import argparse
     prev_bg = os.environ.pop("WINHANDS_BACKGROUND", None)
@@ -143,9 +142,17 @@ def test_background_skill_text_and_cli_background_flag(monkeypatch, capsys):
         else:
             os.environ["WINHANDS_BACKGROUND"] = prev_bg
 
+    served = []
+    with monkeypatch.context() as mp:
+        mp.delenv("WINHANDS_FOREGROUND", raising=False)
+        assert cli.main(["--foreground"], serve=lambda: served.append(os.environ.get("WINHANDS_FOREGROUND"))) == 0
+    os.environ.pop("WINHANDS_FOREGROUND", None)
+    assert served == ["1"]
+
     with pytest.raises(SystemExit) as e:
         cli.main(["--help"])
-    assert e.value.code == 0 and "--background" in capsys.readouterr().out
+    help_text = capsys.readouterr().out
+    assert e.value.code == 0 and "--foreground" in help_text and "--background" not in help_text
 
 
 def test_setup_updates_codex_and_antigravity_mcp_configs_dry_run_and_remove(tmp_path):
@@ -172,6 +179,13 @@ def test_setup_updates_codex_and_antigravity_mcp_configs_dry_run_and_remove(tmp_
         [mcp_servers.winhands.tools.observe]
         approval_mode = "approve"
 
+        [mcp_servers.winhands-background]
+        command = 'C:\\Users\\u\\.winhands\\venv\\Scripts\\python.exe'
+        args = ["-m", "winhands", "--background"]
+
+        [mcp_servers.winhands-background.tools.run]
+        approval_mode = "approve"
+
         [mcp_servers.winhands-silencioso]
         command = 'C:\\Users\\u\\.winhands\\venv\\Scripts\\winhands.exe'
 
@@ -190,6 +204,7 @@ def test_setup_updates_codex_and_antigravity_mcp_configs_dry_run_and_remove(tmp_
         "mcpServers": {
             "codegraph": {"command": "codegraph", "args": ["serve"]},
             "winhands": {"command": "winhands.exe"},
+            "winhands-background": {"command": "winhands.exe", "args": ["--background"]},
             "winhands-silencioso": {"command": "winhands.exe", "env": {"WINHANDS_OVERLAY": "0"}},
         }
     }, indent=2)
@@ -206,35 +221,34 @@ def test_setup_updates_codex_and_antigravity_mcp_configs_dry_run_and_remove(tmp_
     assert any(str(codex_toml) in line for line in dry_out)
     assert any(str(ag_cfg) in line for line in dry_out)
 
-    # 2. Normal setup installs Codex skills, rewrites winhands + winhands-background, drops winhands-silencioso, clones tools.*
+    # 2. Normal setup installs the Codex skill, rewrites winhands, drops the merged legacy servers
+    legacy_skill = codex_dir / "skills" / "winhands-background" / "SKILL.md"
+    legacy_skill.parent.mkdir(parents=True)
+    legacy_skill.write_text("legacy", encoding="utf-8")
     assert cli.setup(home=tmp_path, which=_which(), run=Run(), command=CMD, out=lambda s: None, environ={}) == 0
     assert (codex_dir / "skills" / "winhands" / "SKILL.md").read_text(encoding="utf-8") == cli.skill_text("agents")
-    assert (codex_dir / "skills" / "winhands-background" / "SKILL.md").read_text(
-        encoding="utf-8") == cli.background_skill_text("agents")
+    assert not legacy_skill.exists()
 
     parsed_toml = tomllib.loads(codex_toml.read_text(encoding="utf-8"))
     assert parsed_toml["model"] == "gpt-6.1-sol"
     assert parsed_toml["mcp_servers"]["codegraph"] == {"command": "codegraph", "args": ["serve", "--mcp"]}
     assert parsed_toml["mcp_servers"]["thread"] == {"command": "node"}
     assert "winhands-silencioso" not in parsed_toml["mcp_servers"]
+    assert "winhands-background" not in parsed_toml["mcp_servers"]
     wh_toml = parsed_toml["mcp_servers"]["winhands"]
     assert wh_toml["command"] == PY
     assert wh_toml["args"] == ["-m", "winhands"]
     assert wh_toml["startup_timeout_sec"] == 45
     assert wh_toml["tools"] == {"run": {"approval_mode": "approve"}, "observe": {"approval_mode": "approve"}}
-    bg_toml = parsed_toml["mcp_servers"]["winhands-background"]
-    assert bg_toml["command"] == PY
-    assert bg_toml["args"] == ["-m", "winhands", "--background"]
-    assert bg_toml["tools"] == {"run": {"approval_mode": "approve"}, "observe": {"approval_mode": "approve"}}
 
-    # Preserve existing customized winhands-background.tools.run on re-run
+    # Preserve a customized winhands.tools.run on re-run
     custom_toml = codex_toml.read_text(encoding="utf-8").replace(
-        '[mcp_servers.winhands-background.tools.run]\napproval_mode = "approve"',
-        '[mcp_servers.winhands-background.tools.run]\napproval_mode = "prompt"',
+        '[mcp_servers.winhands.tools.run]\napproval_mode = "approve"',
+        '[mcp_servers.winhands.tools.run]\napproval_mode = "prompt"',
     )
     codex_toml.write_text(custom_toml, encoding="utf-8")
     assert cli.setup(home=tmp_path, which=_which(), run=Run(), command=CMD, out=lambda s: None, environ={}) == 0
-    assert tomllib.loads(codex_toml.read_text(encoding="utf-8"))["mcp_servers"]["winhands-background"]["tools"]["run"] == {
+    assert tomllib.loads(codex_toml.read_text(encoding="utf-8"))["mcp_servers"]["winhands"]["tools"]["run"] == {
         "approval_mode": "prompt"
     }
 
@@ -242,7 +256,6 @@ def test_setup_updates_codex_and_antigravity_mcp_configs_dry_run_and_remove(tmp_
     assert parsed_json["mcpServers"] == {
         "codegraph": {"command": "codegraph", "args": ["serve"]},
         "winhands": {"command": PY, "args": ["-m", "winhands"]},
-        "winhands-background": {"command": PY, "args": ["-m", "winhands", "--background"]},
     }
 
     # 3. --remove --dry-run keeps everything intact
@@ -250,9 +263,8 @@ def test_setup_updates_codex_and_antigravity_mcp_configs_dry_run_and_remove(tmp_
     assert cli.setup(remove=True, dry_run=True, home=tmp_path, which=_which(), run=Run(), command=CMD,
                      out=rm_dry_out.append, environ={}) == 0
     assert (codex_dir / "skills" / "winhands" / "SKILL.md").is_file()
-    assert (codex_dir / "skills" / "winhands-background" / "SKILL.md").is_file()
-    assert "winhands-background" in tomllib.loads(codex_toml.read_text(encoding="utf-8"))["mcp_servers"]
-    assert "winhands-background" in json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"]
+    assert "winhands" in tomllib.loads(codex_toml.read_text(encoding="utf-8"))["mcp_servers"]
+    assert "winhands" in json.loads(ag_cfg.read_text(encoding="utf-8"))["mcpServers"]
     assert any(str(codex_toml) in line for line in rm_dry_out)
     assert any(str(ag_cfg) in line for line in rm_dry_out)
 
@@ -277,9 +289,7 @@ def test_codex_toml_adds_missing_section_and_escapes_quotes(tmp_path):
                      out=lambda s: None, environ={}) == 0
     parsed = tomllib.loads(codex_toml.read_text(encoding="utf-8"))
     assert parsed["mcp_servers"]["winhands"] == {"command": quoted_py, "args": ["-m", "winhands"]}
-    assert parsed["mcp_servers"]["winhands-background"] == {
-        "command": quoted_py, "args": ["-m", "winhands", "--background"]
-    }
+    assert "winhands-background" not in parsed["mcp_servers"]
 
 
 def test_silent_skill_text_matches_contract():
@@ -294,37 +304,31 @@ def test_setup_registers_mcp_and_installs_skill(tmp_path):
                      out=out.append, environ={}) == 0
     assert run.calls == [[CLAUDE, "mcp", "remove", "winhands", "--scope", "user"],
                          [CLAUDE, "mcp", "remove", "winhands-silencioso", "--scope", "user"],
-                         [CLAUDE, "mcp", "add", "winhands", "--scope", "user", "--", PY, "-m", "winhands"],
                          [CLAUDE, "mcp", "remove", "winhands-background", "--scope", "user"],
-                         [CLAUDE, "mcp", "add", "winhands-background", "--scope", "user", "--", PY, "-m", "winhands", "--background"]]
+                         [CLAUDE, "mcp", "add", "winhands", "--scope", "user", "--", PY, "-m", "winhands"]]
     assert all("CLAUDE_CONFIG_DIR" not in env for env in run.envs)
     assert (tmp_path / ".claude" / "skills" / "winhands" / "SKILL.md").read_text(
         encoding="utf-8") == cli.skill_text("claude")
-    assert (tmp_path / ".claude" / "skills" / "winhands-background" / "SKILL.md").read_text(
-        encoding="utf-8") == cli.background_skill_text("claude")
+    assert not (tmp_path / ".claude" / "skills" / "winhands-background").exists()
     assert (tmp_path / ".claude" / "skills" / "winhands-silencioso" / "SKILL.md").read_text(
         encoding="utf-8") == cli.silent_skill_text()
     assert (tmp_path / ".gemini" / "skills" / "winhands" / "SKILL.md").read_text(
         encoding="utf-8") == cli.skill_text("gemini")
-    assert (tmp_path / ".gemini" / "skills" / "winhands-background" / "SKILL.md").read_text(
-        encoding="utf-8") == cli.background_skill_text("gemini")
     assert (tmp_path / ".agents" / "skills" / "winhands" / "SKILL.md").read_text(
         encoding="utf-8") == cli.skill_text("agents")
-    assert (tmp_path / ".agents" / "skills" / "winhands-background" / "SKILL.md").read_text(
-        encoding="utf-8") == cli.background_skill_text("agents")
     assert any("Restart Claude Code" in line for line in out)
 
 
 def test_setup_is_idempotent_when_remove_fails(tmp_path):
-    run = Run(1, 1, 0, 1, 0)                           # entries did not exist yet: removes fail, adds work
+    run = Run(1, 1, 1, 0)                              # entries did not exist yet: removes fail, the add works
     assert cli.setup(home=tmp_path, which=_which(claude=CLAUDE), run=run, command=CMD,
                      out=lambda s: None, environ={}) == 0
-    assert len(run.calls) == 5
+    assert len(run.calls) == 4
 
 
 def test_setup_reports_a_failed_add(tmp_path):
     out = []
-    run = Run(0, 0, 3)
+    run = Run(0, 0, 0, 3)
     assert cli.setup(home=tmp_path, which=_which(claude=CLAUDE), run=run, command=CMD,
                      out=out.append, environ={}) == 1
     assert any("claude mcp add" in line for line in out)
@@ -339,11 +343,9 @@ def test_setup_without_claude_prints_the_json_snippet(tmp_path):
     assert json.loads(blob) == {
         "mcpServers": {
             "winhands": {"command": PY, "args": ["-m", "winhands"]},
-            "winhands-background": {"command": PY, "args": ["-m", "winhands", "--background"]},
         }
     }
     assert (tmp_path / ".claude" / "skills" / "winhands" / "SKILL.md").is_file()
-    assert (tmp_path / ".claude" / "skills" / "winhands-background" / "SKILL.md").is_file()
     assert (tmp_path / ".claude" / "skills" / "winhands-silencioso" / "SKILL.md").is_file()
 
 
@@ -405,17 +407,16 @@ def test_setup_profiles_discovery_dedup_and_env(tmp_path):
     assert code == 0
     # Order: default, $CLAUDE_CONFIG_DIR (personal), --config-dir (custom), --all-profiles (work)
     expected_profiles = [tmp_path / ".claude", personal, custom, work]
-    assert len(run.calls) == 4 * 5
+    assert len(run.calls) == 4 * 4
     for idx, prof in enumerate(expected_profiles):
-        base = idx * 5
-        assert run.calls[base:base + 5] == [
+        base = idx * 4
+        assert run.calls[base:base + 4] == [
             [CLAUDE, "mcp", "remove", "winhands", "--scope", "user"],
             [CLAUDE, "mcp", "remove", "winhands-silencioso", "--scope", "user"],
-            [CLAUDE, "mcp", "add", "winhands", "--scope", "user", "--", PY, "-m", "winhands"],
             [CLAUDE, "mcp", "remove", "winhands-background", "--scope", "user"],
-            [CLAUDE, "mcp", "add", "winhands-background", "--scope", "user", "--", PY, "-m", "winhands", "--background"],
+            [CLAUDE, "mcp", "add", "winhands", "--scope", "user", "--", PY, "-m", "winhands"],
         ]
-        for e in run.envs[base:base + 5]:
+        for e in run.envs[base:base + 4]:
             assert e["EXTRA"] == "1"
             if prof == tmp_path / ".claude":
                 assert "CLAUDE_CONFIG_DIR" not in e     # default profile must clear inherited CLAUDE_CONFIG_DIR
@@ -423,8 +424,7 @@ def test_setup_profiles_discovery_dedup_and_env(tmp_path):
                 assert e["CLAUDE_CONFIG_DIR"] == str(prof)
         assert (prof / "skills" / "winhands" / "SKILL.md").read_text(
             encoding="utf-8") == cli.skill_text("claude")
-        assert (prof / "skills" / "winhands-background" / "SKILL.md").read_text(
-            encoding="utf-8") == cli.background_skill_text("claude")
+        assert not (prof / "skills" / "winhands-background").exists()
         assert (prof / "skills" / "winhands-silencioso" / "SKILL.md").read_text(
             encoding="utf-8") == cli.silent_skill_text()
     assert not (empty / "skills").exists()
@@ -446,7 +446,7 @@ def test_setup_dry_run_and_remove_cover_all_profiles(tmp_path):
 
     assert cli.setup(home=tmp_path, all_profiles=True, which=_which(claude=CLAUDE),
                      run=Run(), command=CMD, out=lambda s: None, environ={}) == 0
-    assert (personal / "skills" / "winhands-background" / "SKILL.md").is_file()
+    assert (personal / "skills" / "winhands" / "SKILL.md").is_file()
     assert (personal / "skills" / "winhands-silencioso" / "SKILL.md").is_file()
 
     run_rm = Run()
@@ -559,6 +559,7 @@ CONTRACT = {
     "app": {"cmd", "title", "timeout", "background"},
     "background": {"target", "cmd", "title", "timeout"},
     "windows": set(),
+    "menu": {"target"},
     "sh": {"cmd", "timeout"},
     "observe": {"target", "mode"},
     "show": {"what", "max_edge", "grid", "caption", "region"},
@@ -607,20 +608,18 @@ CONTRACT = {
 def test_skill_code_blocks_use_only_contract_helpers_and_parameters():
     root = pathlib.Path(__file__).resolve().parents[1] / "winhands"
     skill_md = (root / "SKILL.md").read_text(encoding="utf-8")
-    bg_md = (root / "SKILL_BACKGROUND.md").read_text(encoding="utf-8")
     silent_md = (root / "SKILL_SILENT.md").read_text(encoding="utf-8")
-    assert len(skill_md.encode("utf-8")) <= 15207
-    assert len(bg_md.encode("utf-8")) <= 6144
-    assert "name: winhands-background" in bg_md and "mcp__winhands-background__*" in bg_md
+    assert len(skill_md.encode("utf-8")) <= 12288
+    assert not (root / "SKILL_BACKGROUND.md").exists()               # merged into SKILL.md
     assert "Raw `press(\"enter\")` is NOT guarded" not in skill_md
-    assert "## Speed rules" in skill_md and "## 4b. Background mode" in skill_md
+    assert "## Speed rules" in skill_md and "in the background by default" in skill_md
 
-    for md_name, text in (("SKILL.md", skill_md), ("SKILL_BACKGROUND.md", bg_md), ("SKILL_SILENT.md", silent_md)):
+    for md_name, text in (("SKILL.md", skill_md), ("SKILL_SILENT.md", silent_md)):
         assert text.count("<!-- client:antigravity -->") == text.count("<!-- /client:antigravity -->")
         for m in re.finditer(r"```python\r?\n(.*?)^[ \t]*```", text, re.S | re.M):
             code = textwrap.dedent(m.group(1))
             before = text[:m.start()]
-            in_games = "## 3. Games" in before and "## 4." not in before
+            in_games = "Games" in before.rsplit("\n## ", 1)[-1].split("\n", 1)[0]
             if not in_games:
                 assert "sleep(" not in code, f"sleep() found in normal-mode block of {md_name}"
             tree = ast.parse(code)
@@ -644,15 +643,14 @@ def test_setup_grants_and_removes_antigravity_mcp_permissions_and_zero_offload_g
     assert cli.setup(home=tmp_path, which=_which(), run=Run(), command=CMD, out=lambda s: None, environ={}) == 0
     saved = json.loads(ag_settings.read_text(encoding="utf-8"))
     allow = saved["permissions"]["allow"]
-    for perm in ("mcp(winhands/observe)", "mcp(winhands/run)",
-                 "mcp(winhands-background/observe)", "mcp(winhands-background/run)"):
+    for perm in ("mcp(winhands/observe)", "mcp(winhands/run)"):
         assert perm in allow
+    assert not any("winhands-background" in perm for perm in allow)
     assert "mcp(thread/ver_tarea)" in allow
 
     ag_skill = cli.skill_text("antigravity")
-    ag_bg_skill = cli.background_skill_text("antigravity")
     assert 'ServerName="winhands"' in ag_skill and "Zero-Offload" in ag_skill
-    assert 'ServerName="winhands-background"' in ag_bg_skill and "Zero-Offload" in ag_bg_skill
+    assert "winhands-background" not in ag_skill
 
     assert cli.setup(remove=True, home=tmp_path, which=_which(), run=Run(), command=CMD, out=lambda s: None, environ={}) == 0
     after = json.loads(ag_settings.read_text(encoding="utf-8"))

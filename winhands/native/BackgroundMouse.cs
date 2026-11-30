@@ -485,9 +485,11 @@ public sealed class Engine : IDisposable {
         if (lease.PauseRequested || lease.Paused) throw new PauseCancelledException("Action cancelled by pause; partial outcome; no automatic retry");
     }
     static bool CursorEligible(Lease lease) {
+        // Shown whenever the target itself is on screen, foreground or not: the overlay sits right above the target
+        // in Z-order (never topmost), so windows over the target still cover it. Hidden while paused or minimized.
         if (lease.Paused || lease.PauseRequested) return false;
-        if (!lease.Position.HasValue || Win.GetForegroundWindow() != lease.Root) return false;
-        try { Inside(lease, lease.Position.Value); return Win.GetForegroundWindow() == lease.Root; } catch { return false; }
+        if (!lease.Position.HasValue || !Win.IsWindowVisible(lease.Root) || Win.IsIconic(lease.Root)) return false;
+        try { Inside(lease, lease.Position.Value); return true; } catch { return false; }
     }
     public static CursorTheme DefaultTheme() {
         return new CursorTheme { Provider = "claude", Primary = Color.FromArgb(255, 140, 60), Secondary = Color.FromArgb(217, 119, 87) };
@@ -556,7 +558,7 @@ public sealed class Engine : IDisposable {
         var json = new JavaScriptSerializer();
         object native = lease.Attachment == null ? (object)new { active = false } : lease.Attachment.Status();
         var status = Obj(json.DeserializeObject(json.Serialize(native)));
-        status["cursorPolicy"] = "authorized-foreground-only";
+        status["cursorPolicy"] = "target-visible";
         status["cursorVisible"] = lease.Overlay.IsHandleCreated && Win.IsWindowVisible(lease.Overlay.Handle);
         status["virtualPosition"] = lease.Position.HasValue ? (object)new { x = lease.Position.Value.X, y = lease.Position.Value.Y } : null;
         status["overlayHwnd"] = lease.Overlay.IsHandleCreated ? lease.Overlay.Handle.ToInt64().ToString() : null;

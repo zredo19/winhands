@@ -355,6 +355,7 @@ def test_overlay_lazy_startup_and_hot_toggle(monkeypatch):
     monkeypatch.setattr(inputs, "on_move", None)
     monkeypatch.setattr(inputs, "on_click", None)
     monkeypatch.setattr(input_policy, "_mode", "normal")
+    monkeypatch.setenv("WINHANDS_FOREGROUND", "1")  # foreground mode owns this overlay; background is the default
 
     # main() prewarms EXEC even with WINHANDS_OVERLAY=0 and creates no Overlay
     server.main()
@@ -434,6 +435,7 @@ def test_run_tool_forwards_settle_and_lazy_overlay_on_default_env(monkeypatch):
     monkeypatch.setattr(inputs, "on_move", None)
     monkeypatch.setattr(inputs, "on_click", None)
     monkeypatch.setattr(input_policy, "_mode", "normal")
+    monkeypatch.setenv("WINHANDS_FOREGROUND", "1")
     server.main()
     assert created == [] and server.state["overlay_on"] is True
     inputs.on_move(5, 6)
@@ -549,7 +551,7 @@ def test_background_done_then_reattach_and_pinned_diff_and_settle_zero_sleep_not
     res = server._exec("done(); background(123)", False, settle=0)
     assert events == [("input_mode", "normal"), ("input_mode", "background")]
     assert bg_state["current"] == "123" and server.state["done"] is False
-    assert "'target': '123'" in res[0]
+    assert "target=123" in res[0]
 
     # 2. Virtual action + settle > 0 appends pinned background UI diff
     def fake_move(x, y):

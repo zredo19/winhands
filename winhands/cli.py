@@ -9,12 +9,9 @@ from importlib import resources
 SKILL_PARTS = (".claude", "skills", "winhands")
 AGENT_SKILL_DIRS = ((".gemini", "skills", "winhands"), (".agents", "skills", "winhands"))
 SKILL_DIRS = (SKILL_PARTS, *AGENT_SKILL_DIRS)
-AGY_MCP_PERMS = (
-    "mcp(winhands/observe)",
-    "mcp(winhands/run)",
-    "mcp(winhands-background/observe)",
-    "mcp(winhands-background/run)",
-)
+AGY_MCP_PERMS = ("mcp(winhands/observe)", "mcp(winhands/run)")
+LEGACY_SERVERS = ("winhands-background", "winhands-silencioso")  # merged into the one `winhands` server
+AGY_LEGACY_PERMS = ("mcp(winhands-background/observe)", "mcp(winhands-background/run)")
 _CLIENT_BLOCK = re.compile(r"[ \t]*<!--\s*client:(\w+)\s*-->\r?\n?(.*?)<!--\s*/client:\1\s*-->[ \t]*\r?\n?", re.S)
 
 
@@ -44,9 +41,7 @@ def silent_skill_text():
 
 
 def background_skill_text(client="antigravity", text=None):
-    """Packaged SKILL_BACKGROUND.md filtered for `client`."""
-    if text is None:
-        text = resources.files("winhands").joinpath("SKILL_BACKGROUND.md").read_text(encoding="utf-8")
+    """Background is the default of the one `winhands` skill now (kept for callers of the old API)."""
     return skill_text(client, text=text)
 
 
@@ -113,20 +108,15 @@ def _codex_toml_update(text, command, remove=False):
             cur_lines.append(line)
     sections.append((cur_path, cur_lines))
 
-    bg_command = [*command, "--background"]
-    kv_for = {
-        "winhands": _mcp_toml_lines(command),
-        "winhands-background": _mcp_toml_lines(bg_command),
-    }
+    kv_for = {"winhands": _mcp_toml_lines(command)}
 
     out_lines, found, changed = [], set(), False
-    wh_tools, bg_tools = {}, set()
     for path, lines in sections:
         srv = path[1] if len(path) >= 2 and path[0] == "mcp_servers" else None
-        if srv == "winhands-silencioso":
+        if srv in LEGACY_SERVERS:
             changed = True
             continue
-        if srv in ("winhands", "winhands-background"):
+        if srv == "winhands":
             if remove:
                 changed = True
                 continue
@@ -140,11 +130,6 @@ def _codex_toml_update(text, command, remove=False):
                     changed = True
                 out_lines.extend(updated)
                 continue
-            if len(path) == 4 and path[2] == "tools":
-                if srv == "winhands":
-                    wh_tools[path[3]] = lines[1:]
-                else:
-                    bg_tools.add(path[3])
         out_lines.extend(lines)
 
     def _append_section(header, body_lines):
@@ -154,18 +139,9 @@ def _codex_toml_update(text, command, remove=False):
             out_lines.append("")
         out_lines.extend([header, *body_lines])
 
-    if not remove:
-        for srv in ("winhands", "winhands-background"):
-            if srv not in found:
-                _append_section(f"[mcp_servers.{srv}]", kv_for[srv])
-                changed = True
-        for tool_name, tlines in wh_tools.items():
-            if tool_name not in bg_tools:
-                tbody = list(tlines)
-                while tbody and not tbody[-1].strip():
-                    tbody.pop()
-                _append_section(f"[mcp_servers.winhands-background.tools.{tool_name}]", tbody)
-                changed = True
+    if not remove and "winhands" not in found:
+        _append_section("[mcp_servers.winhands]", kv_for["winhands"])
+        changed = True
 
     while out_lines and not out_lines[-1].strip():
         out_lines.pop()
@@ -222,7 +198,6 @@ def setup(remove=False, dry_run=False, home=None, config_dirs=(), all_profiles=F
     ag_cfg = base / ".gemini" / "config" / "mcp_config.json"
     ag_settings = base / ".gemini" / "antigravity-cli" / "settings.json"
     command = command or command_for()
-    bg_command = [*command, "--background"]
     if not remove and is_ephemeral(command[0]):
         out("winhands is running from a temporary uvx environment, so there is no stable command to register.\n"
             "Run `uv tool install winhands` first, then `winhands setup`.")
@@ -292,38 +267,46 @@ def setup(remove=False, dry_run=False, home=None, config_dirs=(), all_profiles=F
             try:
                 sdata = json.loads(ag_settings.read_text(encoding="utf-8"))
                 allow = sdata.get("permissions", {}).get("allow") if isinstance(sdata, dict) else None
-                if isinstance(allow, list) and any(p in allow for p in AGY_MCP_PERMS):
+                mine = AGY_MCP_PERMS + AGY_LEGACY_PERMS
+                if isinstance(allow, list) and any(p in allow for p in mine):
                     out(f"{tag}remove winhands permissions from {ag_settings}")
                     if not dry_run:
-                        sdata["permissions"]["allow"] = [p for p in allow if p not in AGY_MCP_PERMS]
+                        sdata["permissions"]["allow"] = [p for p in allow if p not in mine]
                         ag_settings.write_text(json.dumps(sdata, indent=2) + "\n", encoding="utf-8")
             except Exception as e:
                 out(f"Skipped {ag_settings}: {e}")
         out("Dry run finished. Nothing was changed." if dry_run else "Removed the MCP entry and the skill.")
         return 0
 
-    claude_text, bg_claude_text, silent_text = skill_text("claude"), background_skill_text("claude"), silent_skill_text()
+    def drop_legacy(skill_dir):
+        """winhands-background was merged into winhands: remove its old skill folder."""
+        if skill_dir.exists():
+            out(f"{tag}remove {skill_dir}")
+            if not dry_run:
+                shutil.rmtree(skill_dir, ignore_errors=True)
+
+    claude_text, silent_text = skill_text("claude"), silent_skill_text()
     for p in profiles:
-        for name, text in (("winhands", claude_text), ("winhands-background", bg_claude_text),
-                           ("winhands-silencioso", silent_text)):
+        for name, text in (("winhands", claude_text), ("winhands-silencioso", silent_text)):
             s = p / "skills" / name
             out(f"{tag}install the {name} skill into {s}")
             if not dry_run:
                 s.mkdir(parents=True, exist_ok=True)
                 (s / "SKILL.md").write_text(text, encoding="utf-8")
+        drop_legacy(p / "skills" / "winhands-background")
     for s, client in agent_skills:
-        for target, text_fn in ((s, skill_text), (s.with_name("winhands-background"), background_skill_text)):
-            out(f"{tag}install the skill into {target}")
-            if not dry_run:
-                target.mkdir(parents=True, exist_ok=True)
-                (target / "SKILL.md").write_text(text_fn(client), encoding="utf-8")
+        out(f"{tag}install the skill into {s}")
+        if not dry_run:
+            s.mkdir(parents=True, exist_ok=True)
+            (s / "SKILL.md").write_text(skill_text(client), encoding="utf-8")
+        drop_legacy(s.with_name("winhands-background"))
     if codex_dir.is_dir():
-        for name, text_fn in (("winhands", skill_text), ("winhands-background", background_skill_text)):
-            codex_skill = codex_dir / "skills" / name
-            out(f"{tag}install the skill into {codex_skill}")
-            if not dry_run:
-                codex_skill.mkdir(parents=True, exist_ok=True)
-                (codex_skill / "SKILL.md").write_text(text_fn("agents"), encoding="utf-8")
+        codex_skill = codex_dir / "skills" / "winhands"
+        out(f"{tag}install the skill into {codex_skill}")
+        if not dry_run:
+            codex_skill.mkdir(parents=True, exist_ok=True)
+            (codex_skill / "SKILL.md").write_text(skill_text("agents"), encoding="utf-8")
+        drop_legacy(codex_dir / "skills" / "winhands-background")
         if codex_cfg.is_file():
             try:
                 new_toml, changed = _codex_toml_update(codex_cfg.read_text(encoding="utf-8"), command, remove=False)
@@ -339,8 +322,8 @@ def setup(remove=False, dry_run=False, home=None, config_dirs=(), all_profiles=F
                 data = json.loads(ag_cfg.read_text(encoding="utf-8"))
                 servers = data.setdefault("mcpServers", {})
                 servers["winhands"] = _mcp_entry(command)
-                servers["winhands-background"] = _mcp_entry(bg_command)
-                servers.pop("winhands-silencioso", None)
+                for legacy in LEGACY_SERVERS:
+                    servers.pop(legacy, None)
                 ag_cfg.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
             except Exception as e:
                 out(f"Skipped {ag_cfg}: {e}")
@@ -351,6 +334,7 @@ def setup(remove=False, dry_run=False, home=None, config_dirs=(), all_profiles=F
                 sdata = json.loads(ag_settings.read_text(encoding="utf-8"))
                 perms = sdata.setdefault("permissions", {})
                 allow = perms.setdefault("allow", [])
+                allow[:] = [p for p in allow if p not in AGY_LEGACY_PERMS]
                 for perm in AGY_MCP_PERMS:
                     if perm not in allow:
                         allow.append(perm)
@@ -361,19 +345,14 @@ def setup(remove=False, dry_run=False, home=None, config_dirs=(), all_profiles=F
         for p in profiles:
             claude_mcp(p, "remove", "winhands", "--scope", "user")  # refresh entry; failure = it was not there
             claude_mcp(p, "remove", "winhands-silencioso", "--scope", "user")  # drop legacy second server
+            claude_mcp(p, "remove", "winhands-background", "--scope", "user")  # merged into winhands
             r = claude_mcp(p, "add", "winhands", "--scope", "user", "--", *command)
-            if r is not None and r.returncode:
-                out(f"`claude mcp add` failed (exit {r.returncode}): {(getattr(r, 'stderr', '') or '').strip()}")
-                return 1
-            claude_mcp(p, "remove", "winhands-background", "--scope", "user")
-            r = claude_mcp(p, "add", "winhands-background", "--scope", "user", "--", *bg_command)
             if r is not None and r.returncode:
                 out(f"`claude mcp add` failed (exit {r.returncode}): {(getattr(r, 'stderr', '') or '').strip()}")
                 return 1
     else:
         out("Claude Code CLI not found. For other MCP clients add these servers to their config:")
-        out(json.dumps({"mcpServers": {"winhands": _mcp_entry(command),
-                                       "winhands-background": _mcp_entry(bg_command)}}, indent=2))
+        out(json.dumps({"mcpServers": {"winhands": _mcp_entry(command)}}, indent=2))
     if not dry_run:
         out("Warming up (so the first start in Claude Code is fast)...")
         try:
@@ -417,9 +396,11 @@ def exo_shortcuts(executable=None, folders=None, make=_lnk, out=print):
 
 def main(argv=None, serve=None):
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv == ["--background"]:
-        if argv:
+    if not argv or argv in (["--background"], ["--foreground"]):
+        if argv == ["--background"]:
             os.environ["WINHANDS_BACKGROUND"] = "1"
+        elif argv == ["--foreground"]:
+            os.environ["WINHANDS_FOREGROUND"] = "1"
         if serve is None:
             from .server import main as serve
         serve()
@@ -427,7 +408,9 @@ def main(argv=None, serve=None):
     import argparse
     p = argparse.ArgumentParser(prog="winhands", description="Computer use MCP server for Windows. Run without arguments to start it.")
     p.add_argument("--version", action="store_true", help="print the version and exit")
-    p.add_argument("--background", action="store_true", help="run MCP server locked in pure background mode")
+    p.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # the default now; kept for old configs
+    p.add_argument("--foreground", action="store_true",
+                   help="drive the real mouse/keyboard (games, hardware-input apps) instead of the default background mode")
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("setup", help="register winhands with Claude Code and install its skill")
     s.add_argument("--remove", action="store_true", help="undo setup (MCP entry and skill folder)")
@@ -443,8 +426,8 @@ def main(argv=None, serve=None):
         from . import __version__
         print(f"winhands {__version__}")
         return 0
-    if a.background and not a.cmd:
-        os.environ["WINHANDS_BACKGROUND"] = "1"
+    if (a.background or a.foreground) and not a.cmd:
+        os.environ["WINHANDS_FOREGROUND" if a.foreground else "WINHANDS_BACKGROUND"] = "1"
         if serve is None:
             from .server import main as serve
         serve()

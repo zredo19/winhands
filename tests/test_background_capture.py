@@ -67,7 +67,7 @@ def test_background_observe_publishes_current_epoch_frame_then_allows_pinned_inp
 def test_show_cannot_enable_input_until_successful_run_response(captured):
     result = server._exec('show()', False)
     assert 'ERROR:' not in result[0] and isinstance(result[-1], server.Image)
-    assert "'needsObservation': False" in result[0]
+    assert "background ACTIVE" in result[0] and "needs observe" not in result[0]
     assert not mode.input_status()['needsObservation']
     inputs.move(110, 210)
     assert captured[1] == [('move', {'x': 110, 'y': 210})]

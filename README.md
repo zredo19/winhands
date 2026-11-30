@@ -75,7 +75,7 @@ and goes past it where that harness is weak (no key holds, no raw mouse, no loca
    (games, Paint), OCR, grid rulers, Set-of-Marks and burst montages.
 2. **Code mode.** The model writes Python in a persistent REPL and batches many actions per turn,
    including local perceive→act loops that run at 10–30 Hz without model round-trips.
-3. **Built-in validation.** Every `run` waits up to `settle=1.0` s for the UI to settle (`settle=0`
+3. **Built-in validation.** Every `run` waits up to `settle` s (default 0.3, `WINHANDS_SETTLE`) for the UI to settle (`settle=0`
    disables it for game loops) and returns a UI diff (or the full tree of a new dialog). On canvas
    windows, `run` attaches one settled auto-shot (or reports `(pixels unchanged)`).
 4. **Fail closed.** Element ids are bound to the latest snapshot; changed or vanished targets raise

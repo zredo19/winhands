@@ -901,7 +901,7 @@ def _settle_loop(snap, base, settle, now=time.monotonic, sleep=time.sleep, first
         return res
     changed = lines != base
     t0 = now()
-    quiet_until = t0 + min(0.08 if snap_dt >= 0.08 else 0.25, settle)
+    quiet_until = t0 + min(0.08 if snap_dt >= 0.08 else 0.12, settle)  # quiet window: a UI that has not changed yet gets 120 ms more
     t_end = t_call + settle
     for _ in range(max(1, int(settle / 0.08) + 2)):
         cur = now()
@@ -953,6 +953,18 @@ class Desk:
         self.cr = cr
 
     # --- windows ---
+    @staticmethod
+    def _bg_focus_hint(session, live):
+        """Posted route: keys follow the element a UIA helper just used (virtual focus)."""
+        focus_at = getattr(session, 'focus_at', None)
+        if callable(focus_at) and live and live.get("rect"):
+            x0, y0, x1, y1 = live["rect"]
+            if x1 > x0 and y1 > y0:
+                try:
+                    focus_at((x0 + x1) // 2, (y0 + y1) // 2)
+                except Exception:
+                    pass
+
     def _bg_session(self):
         if input_policy.is_normal() or input_policy._mode != 'background' or getattr(self, 'reg', None) is None:
             return None
@@ -1178,6 +1190,60 @@ class Desk:
             if i and is_chat(i["exe"], i["title"]):
                 raise GuardBlocked(f"Enter would go to chat app {i['title']!r} ({i['exe']}): "
                                    "ask the user, then run(..., confirm=True)")
+
+    def menu(self, *path, target=None):
+        """Run a classic Win32 menu command by its item names, e.g. menu("Archivo", "Abrir..."): reads the window's
+        menu bar and posts WM_COMMAND, so it needs no focus, no visible menu and no locale-dependent shortcut
+        (works on a covered or background window). Names match ignoring '&', the shortcut text and case
+        (a prefix is enough). Returns the command text. Raises LookupError when the window has no such menu."""
+        if not path:
+            raise ValueError('menu() needs the item names, e.g. menu("File", "Open...")')
+        if target is None and not input_policy.is_normal():
+            from . import background_mode as mode
+            cur = mode._state['current']
+            h = int(cur) if cur else self.target_hwnd()
+        else:
+            h = self.resolve(target).NativeWindowHandle
+        if not h:
+            raise LookupError("no target window; background('App') or app(cmd) first")
+        self._guard(SimpleNamespace(Name=_title(h)))
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        W = ctypes.wintypes
+        u.GetMenu.argtypes, u.GetMenu.restype = (W.HWND,), W.HMENU
+        u.GetSubMenu.argtypes, u.GetSubMenu.restype = (W.HMENU, ctypes.c_int), W.HMENU
+        u.GetMenuItemCount.argtypes, u.GetMenuItemCount.restype = (W.HMENU,), ctypes.c_int
+        u.GetMenuItemID.argtypes, u.GetMenuItemID.restype = (W.HMENU, ctypes.c_int), W.UINT
+        u.GetMenuStringW.argtypes = (W.HMENU, W.UINT, W.LPWSTR, ctypes.c_int, W.UINT)
+        u.PostMessageW.argtypes, u.PostMessageW.restype = (W.HWND, W.UINT, W.WPARAM, W.LPARAM), W.BOOL
+        clean = lambda t: t.split("	")[0].replace("&", "").strip().rstrip(".…").lower()
+        menu, item_id, label = u.GetMenu(h), None, ""
+        if not menu:
+            raise LookupError(f"window {h} has no classic menu bar; use click(name=..., role='menu item')")
+        for depth, want in enumerate(path):
+            want_c = clean(want)
+            items = []
+            for i in range(u.GetMenuItemCount(menu)):
+                buf = ctypes.create_unicode_buffer(256)
+                u.GetMenuStringW(menu, i, buf, 256, 0x400)  # MF_BYPOSITION
+                items.append((i, buf.value))
+            hit = next((x for x in items if clean(x[1]) == want_c), None) or                 next((x for x in items if want_c and clean(x[1]).startswith(want_c)), None)
+            if hit is None:
+                raise LookupError(f"no menu item {want!r}; items: {[clean(t) for _, t in items if t]}")
+            label = hit[1]
+            if depth < len(path) - 1:
+                menu = u.GetSubMenu(menu, hit[0])
+                if not menu:
+                    raise LookupError(f"menu item {want!r} has no submenu")
+            else:
+                item_id = u.GetMenuItemID(menu, hit[0])
+                if item_id in (0, 0xFFFFFFFF):
+                    raise LookupError(f"menu item {want!r} opens a submenu; name its item too")
+        if risky(clean(label)) and not self.confirmed:
+            raise GuardBlocked(f"menu {label!r} is risky: ask the user, then run(..., confirm=True)")
+        self.acted = True
+        if not u.PostMessageW(h, 0x0111, item_id, 0):  # WM_COMMAND, as the menu itself would send
+            raise RuntimeError(f"could not post the menu command to window {h}")
+        return clean(label)
 
     def windows(self):
         """Top-level windows: hwnd, title, exe, bounds, state."""
@@ -1634,6 +1700,10 @@ class Desk:
             if rec["role"] == "radio button" and rec.get("selected") is not None:
                 self._ctl(rec).GetSelectionItemPattern().Select(waitTime=0)
                 return True
+            if rec.get("expanded") is not None and rec["role"] in ("menu item", "split button", "combo box", "tree item"):
+                pat = self._ctl(rec).GetExpandCollapsePattern()   # menu bars live in the non-client area
+                (pat.Collapse if rec["expanded"] else pat.Expand)(waitTime=0)
+                return True
         except Exception:
             return False
         return False
@@ -1689,6 +1759,7 @@ class Desk:
                 if button == "left" and not double and (
                     rec.get("invoke") or rec.get("checked") is not None
                     or (rec["role"] == "radio button" and rec.get("selected") is not None)
+                    or (rec.get("expanded") is not None and rec["role"] in ("menu item", "split button", "combo box", "tree item"))
                 ):
                     with _bg_fg_guard(target_h):
                         if self._try_semantic_click(rec):
@@ -1723,11 +1794,12 @@ class Desk:
             from .background_actions import _action
             with _action() as session:
                 self._guard(SimpleNamespace(Name=_title(int(session.identity.target_hwnd))))
-                rec, _ = self._checked(self._id(id, name, role))
+                rec, live = self._checked(self._id(id, name, role))
                 if not rec.get("settable"):
                     raise ValueError(f"id {id} is not settable")
                 with _bg_fg_guard(session.identity.target_hwnd):
                     self._ctl(rec).GetValuePattern().SetValue(value, waitTime=0)
+                self._bg_focus_hint(session, live)
                 return
         rec, _ = self._checked(self._id(id, name, role))
         if not rec.get("settable"):
@@ -1829,6 +1901,7 @@ class Desk:
                     with _bg_fg_guard(target_h):
                         changed = self._try_set_value(self._ctl(rec), text)
                     if changed:
+                        self._bg_focus_hint(session, live)
                         if enter:
                             cx, cy = self._bg_target_point(target_h, i, rec, live)
                             inputs.click_at(cx, cy)

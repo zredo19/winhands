@@ -244,7 +244,7 @@ def test_configure_background_only_and_done_keeps_background_isolation(monkeypat
         server.main(background_only=True)
         assert os.environ.get("WINHANDS_BACKGROUND") == "1"
         assert input_policy.is_background_only() is True
-        assert server.mcp.name == "winhands-background"
+        assert server.mcp.name == "winhands"
         assert not input_policy.is_normal()
 
         # In background_only, done() invokes input_mode("normal") which keeps background-idle (never physical normal)
@@ -383,3 +383,28 @@ def test_bg_overlay_sync_pushes_target_behind_on_switch_and_shot_clears_needs_ob
     assert "ERROR:" not in res[0]
     assert "123" not in background_mode._state["needs_observation"]
     assert len(published) == 3
+
+
+def test_background_border_hides_after_a_run_without_done(monkeypatch):
+    import time as _t
+    from winhands import input_policy
+    hides, syncs = [], []
+    monkeypatch.setattr(input_policy, "is_normal", lambda: False)
+    monkeypatch.setattr(server, "_bg_overlay_sync", lambda s="thinking": syncs.append(s))
+    monkeypatch.setattr(server, "_hide_bg_overlay", lambda: hides.append(1))
+    monkeypatch.setattr(server, "BG_LINGER", 0.05)
+    monkeypatch.setattr(server, "state", {**server.state, "acting": False})
+
+    server._overlay_end(None, False, False)          # run ended without done(): thinking, then hidden
+    assert syncs == ["thinking"] and hides == []
+    _t.sleep(0.25)
+    assert hides == [1]
+
+    server._overlay_end(None, False, False)          # a new run/observe starting cancels the pending hide
+    server._bg_linger_cancel()
+    _t.sleep(0.25)
+    assert hides == [1]
+
+    server._overlay_end(None, True, False)           # stopped: shows "stopped", then hides too
+    _t.sleep(0.25)
+    assert syncs[-1] == "stopped" and hides == [1, 1]

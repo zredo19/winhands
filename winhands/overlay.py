@@ -1245,8 +1245,14 @@ class WindowOverlay:
             paint_key = (w, h_px, scale, self.provider, self.state, pill_text)
             painted = False
             if paint_key != self._painted_key:
-                buf = frame(w, h_px, scale=scale, text=pill_text, palette=PALETTES[self.provider],
-                            state=self.state, compact=True)
+                cache = self.__dict__.setdefault("_frames", {})
+                buf = cache.pop(paint_key, None)     # acting <-> thinking flips every run: never re-render them
+                if buf is None:
+                    buf = frame(w, h_px, scale=scale, text=pill_text, palette=PALETTES[self.provider],
+                                state=self.state, compact=True)
+                cache[paint_key] = buf
+                while len(cache) > 6:
+                    cache.pop(next(iter(cache)))
                 _ulw(h, x, y, w, h_px, buf, 255)
                 self._painted_key = paint_key
                 painted = True

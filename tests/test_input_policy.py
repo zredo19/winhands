@@ -168,6 +168,7 @@ def test_saved_overlay_callbacks_check_current_policy(monkeypatch):
     monkeypatch.setattr(server.EXEC, 'submit', lambda fn: None)
     monkeypatch.setattr(server, 'state', {**server.state, 'overlay': None})
     monkeypatch.setattr(inputs, 'on_move', None); monkeypatch.setattr(inputs, 'on_click', None)
+    monkeypatch.setenv('WINHANDS_FOREGROUND', '1')  # the real-input mode under test; background is the default
     server.main()
     move, click = inputs.on_move, inputs.on_click
     move(1, 2); click('left')

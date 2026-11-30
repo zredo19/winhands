@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from ctypes import wintypes as W
 
 from . import background_mode as mode, input_policy
-from .background import BackgroundPaused, BackgroundProtocolError
+from .background import BackgroundActionInterrupted, BackgroundPaused, BackgroundProtocolError, BackgroundRemoteError
 
 _u32 = ctypes.WinDLL('user32', use_last_error=True)
 _u32.GetWindowThreadProcessId.argtypes = (W.HWND, ctypes.POINTER(W.DWORD))
@@ -52,6 +52,7 @@ def _ready(session):
 def _action():
     # Fix the target throughout a combo/drag; pause control deliberately skips this lock.
     with mode._lifecycle:
+        mode.prune_closed()
         session = mode._state['sessions'].get(mode._state['current'])
         if input_policy.is_normal() or session is None:
             raise input_policy.BackgroundBlockedError('No authorized background target; action not sent')
@@ -64,9 +65,35 @@ def _action():
             raise
 
 
+def _live(session):
+    """The session now serving this window: a native lease degraded mid-action was replaced by a posted one."""
+    if getattr(session, '_failed', False):
+        cur = mode._state['sessions'].get(session.identity.target_hwnd)
+        if cur is not None and cur is not session:
+            return cur
+    return session
+
+
+def _degradable(error):
+    """Native delivery refused/timed out (WinUI chords, shell dialogs, DLL inert in that process); never a pause,
+    a bad argument, or a changed target."""
+    if isinstance(error, (BackgroundPaused, BackgroundActionInterrupted)):
+        return False
+    if isinstance(error, BackgroundRemoteError):
+        return error.code not in ('paused', 'invalid_argument')
+    return isinstance(error, BackgroundProtocolError) and 'generation changed' not in str(error)
+
+
 def _send(session, method, params=None):
+    session = _live(session)
     _ready(session)
-    result = session.request(method, params)
+    try:
+        result = session.request(method, params)
+    except Exception as error:
+        if getattr(session, 'route', 'native') == 'posted' or method == 'input_status' or not _degradable(error):
+            raise
+        session = mode.degrade_to_posted(session, f'{type(error).__name__}: {error}')
+        result = session.request(method, params)
     if method != 'input_status':
         _last_action[0] = time.monotonic()
     if method in ('key', 'button'):
@@ -135,6 +162,7 @@ def _key_params(vk, action, extended=False):
 
 def _up(session, method, identifier, extended=False):
     # Pause owns release/reset. Never send a late up after its ACK or failed restoration.
+    session = _live(session)
     if session.state != 'ACTIVE' or getattr(session, '_failed', False) or session.identity.target_hwnd in mode._state['needs_observation']:
         _held.pop(session.identity.session, None)
         return
@@ -142,8 +170,60 @@ def _up(session, method, identifier, extended=False):
     _send(session, method, params)
 
 
+_CHORD_MODS = {'ctrl', 'lctrl', 'rctrl', 'control', 'alt', 'lalt', 'ralt', 'altgr'}
+_chord_helpers = {}  # hwnd -> PostedSession used for chords on a native lease (keeps its virtual focus)
+
+
+def _is_chord(keys):
+    return len(keys) > 1 and any(isinstance(k, str) and k.lower() in _CHORD_MODS for k in keys)
+
+
+def _native_chord(session, specs, times, hold, gap):
+    """Ctrl/Alt chords on a native lease: the own DLL never gets Ctrl/Alt key messages acknowledged by many apps
+    (they turn into accelerators / menu handling), and a rejected input leaves it inert in that process. So the
+    lease pauses (its hooks pass through and its isolation filter is off), the chord goes as posted messages
+    with the target thread's keyboard state, and the lease resumes; the published observation stays valid."""
+    from dataclasses import replace
+    from . import background_capture
+    from .posted import PostedSession
+    hwnd = session.identity.target_hwnd
+    helper = _chord_helpers.get(hwnd)
+    if helper is None or helper.identity.target_pid != session.identity.target_pid:
+        helper = _chord_helpers[hwnd] = PostedSession(hwnd, expected_pid=session.identity.target_pid,
+                                                       expected_start_ticks=session.identity.start_ticks,
+                                                       reason='chord on a native lease')
+    snapshot = background_capture._published.get(session.identity.session)
+    with mode._pause_lock:
+        session.pause()
+        try:
+            helper._state = 'ACTIVE'
+            for index in range(times):
+                pressed = []
+                try:
+                    for vk, ext in specs:
+                        helper.request('key', {'vkey': vk, 'action': 'down', 'extended': ext})
+                        pressed.append((vk, ext))
+                    time.sleep(hold)
+                finally:
+                    for vk, ext in reversed(pressed):
+                        helper.request('key', {'vkey': vk, 'action': 'up', 'extended': ext})
+                if index + 1 < times:
+                    time.sleep(gap)
+            time.sleep(.05)  # the target drains the posted chord while the hooks still pass through
+        finally:
+            result = session.resume()
+            mode._arm_stage_b(session, result)
+    if snapshot is not None:
+        background_capture._published[session.identity.session] = replace(snapshot, epoch=session._epoch)
+    _last_action[0] = time.monotonic()
+
+
 def _press(session, keys, times, hold, gap):
     _count(times, 'times'); _number(hold, 'hold'); _number(gap, 'gap')
+    session = _live(session)
+    from .background import NativeSession
+    if isinstance(session, NativeSession) and _is_chord(keys):
+        return _native_chord(session, [(_vkey(session, key), _is_extended_key(key)) for key in keys], times, hold, gap)
     specs = [(_vkey(session, key), _is_extended_key(key)) for key in keys]
     for index in range(times):
         pressed = []

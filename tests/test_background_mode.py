@@ -75,7 +75,8 @@ def test_failed_activation_cleans_up_and_stays_disarmed(lab, monkeypatch):
     assert background_mode._state['hotkey'] is None and background_mode._state['host'] is None
 
 
-def test_hotkey_conflict_is_declared_before_the_host_starts(lab):
+def test_hotkey_conflict_is_declared_before_the_host_starts(lab, monkeypatch):
+    monkeypatch.setattr(background_mode, '_start_fallback_hotkey', lambda: None)  # every fallback taken too
     holder = PauseHotkey(lambda: None, vk=0x87, modifiers=UNLIKELY)
     holder.start()
     try:
@@ -86,13 +87,37 @@ def test_hotkey_conflict_is_declared_before_the_host_starts(lab):
     assert lab == [] and background_mode.input_status()['mode'] == 'disarmed'
 
 
-@pytest.mark.parametrize('targets, env', [([], True), (['abc'], True), ([123, 123], True), ('123', True), ([123], False)])
+def test_taken_ctrl_p_falls_back_to_a_free_pause_hotkey(lab, monkeypatch):
+    """Another winhands (another AI client) holding Ctrl+P must not stop this one from working."""
+    holder = PauseHotkey(lambda: None, vk=0x87, modifiers=UNLIKELY)
+    holder.start()
+    monkeypatch.setattr(background_mode, 'PAUSE_FALLBACKS', ('Ctrl+Alt+Shift+F11',))
+    monkeypatch.setattr(background_mode, 'PauseHotkey',
+                        lambda cb, vk=0x87, modifiers=UNLIKELY: PauseHotkey(cb, vk=vk, modifiers=modifiers))
+    try:
+        status = background_mode.input_mode('background', targets=[123])
+    finally:
+        holder.stop()
+    assert status['state'] == 'ACTIVE' and status['pauseHotkey'] == 'Ctrl+Alt+Shift+F11'
+    background_mode.input_close()
+
+
+@pytest.mark.parametrize('targets, env', [([], True), (['abc'], True), ([123, 123], True), ('123', True)])
 def test_bad_requests_change_nothing(lab, monkeypatch, targets, env):
     if not env:
         monkeypatch.delenv('WINHANDS_NATIVE_HOST')
     with pytest.raises(ValueError):
         background_mode.input_mode('background', targets=targets)
     assert lab == [] and input_policy.is_normal()
+
+
+def test_without_native_host_targets_take_the_posted_route(lab, monkeypatch):
+    monkeypatch.delenv('WINHANDS_NATIVE_HOST')
+    status = background_mode.input_mode('background', targets=[123])
+    assert lab == [] and status['state'] == 'ACTIVE' and status['route'] == 'posted'
+    assert background_mode._state['sessions']['123'].reason == 'native host unavailable'
+    background_mode.input_close()
+    background_mode._state['posted_pids'].clear()
 
 
 def test_second_activation_and_unknown_target_leave_the_session_untouched(lab):
@@ -477,16 +502,15 @@ def test_adopt_target_and_zorder_keep_behind_foreground(tmp_path, monkeypatch):
     finally:
         background_mode.input_mode('normal')
 
-    # 3. Failed attach on 456 closes only failed lease & unpins 456 without breaking live 123
+    # 3. The host refusing 456 gives 456 the posted route without breaking the live native lease on 123
     monkeypatch.setattr(background_mode, 'NativeHost', lambda path, *, timeout=5: _JsonLineProcess([sys.executable, str(script), 'fail_second'], timeout=timeout))
     try:
         background_mode.input_mode('background', targets=[123])
-        with pytest.raises(Exception, match='attach rejected'):
-            background_mode.adopt_target(456)
-        st = background_mode.input_status()
-        assert st['mode'] == 'background' and st['target'] == '123' and st['state'] == 'ACTIVE'
-        assert [t['hwnd'] for t in st['targets']] == ['123']
-        assert list(background_mode._state['pins']) == ['123']
+        st = background_mode.adopt_target(456)
+        assert st['mode'] == 'background' and st['target'] == '456' and st['state'] == 'ACTIVE'
+        routes = {t['hwnd']: t['route'] for t in st['targets']}
+        assert routes == {'123': 'native', '456': 'posted'}
+        assert 'attach rejected' in background_mode._state['sessions']['456'].reason
         assert background_mode._state['sessions']['123'].request('move', {'x': 1, 'y': 2})['active'] is True
     finally:
         background_mode.input_mode('normal')
