@@ -8,7 +8,7 @@ shared mode, the default: the user may keep working while a run acts through UIA
 collides when the run drives the real mouse/keyboard),
 takeover overlay, held-input release, Guardian-lite confirmations, window denylist.
 """
-import ast, ctypes, ctypes.wintypes as wt, io, os, threading, time, traceback
+import ast, atexit, ctypes, ctypes.wintypes as wt, io, os, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 
 from mcp.server.mcpserver import Context, Image, MCPServer
@@ -16,8 +16,9 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from . import inputs, memory, vision
 from .uia import INTERACTIVE, Desk
 
-LINGER = float(os.environ.get("WINHANDS_LINGER", "45"))  # s the border stays up between actions (thinking)
-SHARED = os.environ.get("WINHANDS_SHARED", "1") != "0"  # 0 = strict: any user input aborts a run
+LINGER = float(os.environ.get("WINHANDS_LINGER", "3"))   # s the cursor stays up between actions (thinking)
+SHARED = os.environ.get("WINHANDS_SHARED", "1") != "0"   # 0 = strict: any user input aborts a run
+VIRTUAL = os.environ.get("WINHANDS_VIRTUAL", "1") != "0" # 1 = own virtual mouse + background input (default)
 DENY = ["bitwarden", "1password", "keepass", "lastpass", "banco", "bank"]
 mcp = MCPServer("winhands")
 state = {"desk": None, "tid": None, "ns": None, "busy": False, "acting": False, "killed": False, "user": False,
@@ -45,10 +46,15 @@ def _init():
     state["tid"] = threading.get_ident()
     d = Desk(DENY)
     d.stop = inputs.check = vision.check = _check
+    inputs.virtual = VIRTUAL
+    inputs.target_hwnd = lambda: (d.win.NativeWindowHandle if d._alive(d.win) else 0)
+    inputs.on_action = lambda: setattr(d, "acted", True)
     vision.cover = lambda region: _covered_target(d, region)
+    vision.ensure_window = d.ensure_ghost
     if SHARED:
         inputs.guard = _guard
     state["desk"] = d
+    atexit.register(d.release_ghosts)
 
 
 def _covered_target(d, region):
@@ -57,7 +63,10 @@ def _covered_target(d, region):
         h = d.win.NativeWindowHandle if d.win else 0
     except Exception:
         return None
-    if not h or h == _u32.GetForegroundWindow() or _u32.IsIconic(h):
+    if not h or h == _u32.GetForegroundWindow():
+        return None
+    d.ensure_ghost(h)
+    if _u32.IsIconic(h):
         return None
     r = wt.RECT()
     _u32.GetWindowRect(h, ctypes.byref(r))
@@ -179,6 +188,20 @@ class Hooks:
         msg = wt.MSG()
         _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # create the queue before tid is published
         self.tid = _k32.GetCurrentThreadId()
+        if SHARED and VIRTUAL:
+            # Lightweight kernel hotkey (Ctrl+Alt+Q): zero global hook latency or GIL contention on user mouse/keyboard
+            hk = bool(_u32.RegisterHotKey(None, 1, 0x0002 | 0x0001 | 0x4000, 0x51))
+            state["hooks"] = hk
+            self.ready.set()
+            try:
+                while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == 0x0312 and state["acting"]:  # WM_HOTKEY
+                        state["killed"] = True
+                        _interrupt(Killed)
+            finally:
+                if hk:
+                    _u32.UnregisterHotKey(None, 1)
+            return
         hmod = _k32.GetModuleHandleW(None)  # typed: a truncated 64-bit handle fails with error 126
         hooks = [_u32.SetWindowsHookExW(13, _kbd_proc, hmod, 0), _u32.SetWindowsHookExW(14, _mouse_proc, hmod, 0)]
         state["hooks"] = all(hooks)
@@ -200,9 +223,10 @@ HOOKS = Hooks()
 # ---------- REPL ----------
 
 DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "scroll", "find",
-                "wait_for", "wait_window", "focus", "app", "windows", "sh")
+                "wait_for", "wait_window", "focus", "minimize", "app", "windows", "sh")
 INPUT_HELPERS = ("key_down", "key_up", "press", "hold", "type_keys", "move", "move_rel", "mouse_down",
-                 "mouse_up", "click_at", "drag", "wheel", "release_all", "cursor", "sleep")
+                 "mouse_up", "click_at", "drag", "wheel", "vclick_at", "vmove", "vdrag", "vwheel",
+                 "vkey", "vtext", "release_all", "cursor", "sleep")
 VISION_HELPERS = ("grab", "pixel", "find_color", "locate", "save_template", "ocr", "find_text",
                   "wait_change", "wait_stable")
 
@@ -275,8 +299,9 @@ def _namespace(d):
         memory.note(text, app or _exe_of(d))
 
     def done():
-        """Task finished: drop the border when this run ends instead of lingering while the model thinks."""
+        """Task finished: drop the overlay and restore any ghost-minimized windows after validation."""
         state["done"] = True
+        d.done_flag = True
 
     ns.update(show=show, click_xy=click_xy, click_text=click_text, note=note, notes=memory.notes,
               save_skill=memory.save_skill, skills=memory.skills, done=done)
@@ -338,6 +363,8 @@ def _exec(code, confirm):
         after = d.after_action()
     except Exception as e:
         after = f"(validate failed: {e})"
+    finally:
+        d.release_ghosts()
     try:
         route = d.route_note(t0)  # where the real input went: target vs actual foreground window
     except Exception as e:
@@ -388,13 +415,13 @@ def _overlay_state(ov, s):
 
 def _overlay_end(ov, stopped, done):
     """A run ended: the overlay plays its stop sequence when the kill switch / the user stopped it, hides
-    now when the task is done, else lingers as "thinking" while the model decides what to do next."""
+    shortly after the task is done, else lingers briefly while the model decides what to do next."""
     if not ov:
         return
     if stopped:
         _overlay_state(ov, "stopped")
     elif done:
-        ov.hide(0)
+        ov.hide(1.0)
     else:
         _overlay_state(ov, "thinking")
         ov.hide(LINGER)
@@ -409,6 +436,7 @@ def _overlay_on(d):
 
         def target():
             try:
+                d.check_ghosts()
                 return d.win.NativeWindowHandle if d.win else 0
             except Exception:
                 return 0
@@ -477,6 +505,8 @@ def observe(target: str | int | None = None, mode: str = "auto", region: list[in
     try:
         return _submit(_observe, target, mode, region, grid, marks, frames, interval, min(scale, 2576))
     finally:
+        if state["desk"]:
+            EXEC.submit(state["desk"].release_ghosts)
         _overlay_end(state["overlay"], False, False)
 
 

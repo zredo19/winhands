@@ -30,10 +30,11 @@ for _f, _a, _r in ((_u32.GetWindowRect, (W.HWND, ctypes.POINTER(W.RECT)), W.BOOL
 
 FONTS = "C:/Windows/Fonts/"
 HOME = os.path.join(os.path.expanduser("~"), ".winhands")
-check = None      # set by the server: raises on kill switch / user interrupt
-cover = None      # set by the server: region -> hwnd of a covered target window holding it, else None
-pending = []      # (jpeg bytes, caption) queued by show() for the current run
-SHOTS = {}        # shot id -> Shot (recent only)
+check = None          # set by the server: raises on kill switch / user interrupt
+cover = None          # set by the server: region -> hwnd of a covered target window holding it, else None
+ensure_window = None  # set by the server: hwnd -> ghost-unminimize if iconic so PrintWindow works
+pending = []          # (jpeg bytes, caption) queued by show() for the current run
+SHOTS = {}            # shot id -> Shot (recent only)
 _ids = iter(range(1, 10 ** 9))
 
 
@@ -240,9 +241,14 @@ def grab(region=None):
 
 def grab_window(hwnd):
     """(PIL image, window rect) via PrintWindow(PW_RENDERFULLCONTENT): works while the window is
-    covered and never changes focus. Black result (exclusive fullscreen, some GL/DX games) ->
-    falls back to the on-screen pixels of the rect."""
+    covered or ghost-minimized and never changes focus. Black result (exclusive fullscreen, some
+    GL/DX games) -> falls back to the on-screen pixels of the rect."""
     u, g = _u32, _gdi
+    if ensure_window:
+        try:
+            ensure_window(hwnd)
+        except Exception:
+            pass
     r = W.RECT()
     u.GetWindowRect(hwnd, ctypes.byref(r))
     rect = (r.left, r.top, r.right, r.bottom)
@@ -263,7 +269,7 @@ def grab_window(hwnd):
         g.DeleteObject(bmp)
         g.DeleteDC(mdc)
         u.ReleaseDC(hwnd, wdc)
-    if max(e[1] for e in img.getextrema()) < 8:
+    if max(e[1] for e in img.getextrema()) < 8 and rect[0] > -10000:
         img = _screen(rect)
     return img, rect
 
@@ -295,7 +301,7 @@ def make_shot(region, max_edge=1280, with_grid=False, mark_items=None, quality=6
     img, box = capture(region, hwnd)
     w2, h2, s = fit(img.width, img.height, max_edge)
     if s > 1:
-        img = img.resize((w2, h2), Image.Resampling.LANCZOS)
+        img = img.resize((w2, h2), Image.Resampling.BILINEAR)
     if mark_items:
         to_img = lambda b: ((b[0] - box[0]) / s, (b[1] - box[1]) / s, (b[2] - box[0]) / s, (b[3] - box[1]) / s)
         img = marks(img, [(lab, to_img(b)) for lab, b in mark_items])

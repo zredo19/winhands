@@ -4,14 +4,31 @@ Scan codes make DirectInput/raw-input games (Minecraft, SDL/GLFW) see real keys;
 moves reach raw-input games 1:1 (camera look) but are DPI/speed-scaled for the cursor, so
 position the cursor with move() (absolute) and use move_rel() only for game cameras.
 """
-import ctypes, time
+import ctypes, os, time
 from ctypes import wintypes as W
 
 _u32 = ctypes.WinDLL("user32", use_last_error=True)  # private instance: argtypes never clash
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 try:
     _u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # physical px (no-op if already aware)
 except Exception:
     pass
+for _f, _a, _r in (
+    (_u32.WindowFromPoint, (W.POINT,), W.HWND),
+    (_u32.ChildWindowFromPointEx, (W.HWND, W.POINT, W.UINT), W.HWND),
+    (_u32.ScreenToClient, (W.HWND, ctypes.POINTER(W.POINT)), W.BOOL),
+    (_u32.GetWindowRect, (W.HWND, ctypes.POINTER(W.RECT)), W.BOOL),
+    (_u32.GetClassNameW, (W.HWND, W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_u32.PostMessageW, (W.HWND, W.UINT, W.WPARAM, W.LPARAM), W.BOOL),
+    (_u32.IsWindow, (W.HWND,), W.BOOL),
+    (_u32.GetAncestor, (W.HWND, W.UINT), W.HWND),
+    (_u32.GetWindowThreadProcessId, (W.HWND, ctypes.POINTER(W.DWORD)), W.DWORD),
+    (_u32.AttachThreadInput, (W.DWORD, W.DWORD, W.BOOL), W.BOOL),
+    (_u32.GetKeyboardState, (ctypes.POINTER(ctypes.c_ubyte),), W.BOOL),
+    (_u32.SetKeyboardState, (ctypes.POINTER(ctypes.c_ubyte),), W.BOOL),
+    (_k32.GetCurrentThreadId, (), W.DWORD),
+):
+    _f.argtypes, _f.restype = _a, _r
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -54,14 +71,53 @@ SCAN = {
     **dict(zip("zxcvbnm", range(0x2C, 0x33))),
 }
 BTN = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
-TAP = 0.04       # games poll key state per frame: taps shorter than ~30 ms get lost
-check = None     # set by the server: raises on kill switch / user interrupt
-held = set()     # ("key", scan) / ("btn", name) currently pressed by us
-last = [0.0]     # monotonic time of our latest real input or focus steal
-last_at = [None]  # screen point of our latest mouse input; None after keys (they land in the foreground window)
-guard = None     # set by the server (shared mode): raises if the user is using the PC right now
-on_move = None   # set by the server: (x, y) of each absolute move, drawn as the overlay cursor
-on_click = None  # set by the server: button name of each press, played as the overlay click ripple
+VBTN = {"left": (0x0201, 0x0202, 0x0203, 0x0001), "right": (0x0204, 0x0205, 0x0206, 0x0002),
+        "middle": (0x0207, 0x0208, 0x0209, 0x0010)}
+VK = {
+    "esc": 0x1B, "escape": 0x1B, "backspace": 0x08, "back": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
+    "shift": 0x10, "lshift": 0xA0, "rshift": 0xA1, "ctrl": 0x11, "lctrl": 0xA2, "rctrl": 0xA3,
+    "alt": 0x12, "lalt": 0xA4, "ralt": 0xA5, "altgr": 0xA5, "space": 0x20, "pgup": 0x21, "pgdn": 0x22,
+    "end": 0x23, "home": 0x24, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "ins": 0x2D, "insert": 0x2D, "del": 0x2E, "delete": 0x2E, "win": 0x5B, "lwin": 0x5B, "rwin": 0x5C,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+    **{c: ord(c.upper()) for c in "1234567890abcdefghijklmnopqrstuvwxyz"},
+}
+TAP = 0.04          # games poll key state per frame: taps shorter than ~30 ms get lost
+check = None        # set by the server: raises on kill switch / user interrupt
+held = set()        # ("key", scan) / ("btn", name) currently pressed by us
+last = [0.0]        # monotonic time of our latest real input or focus steal
+last_at = [None]    # screen point of our latest mouse input; None after keys (they land in the foreground window)
+vpos = [None]       # agent's own virtual cursor position (x, y) on screen
+last_v = [0.0]      # monotonic time of our latest virtual input
+virtual = False     # set True by server (WINHANDS_VIRTUAL=1): own virtual cursor + background messages
+target_hwnd = None  # set by server: () -> int hwnd of the current target window
+on_action = None    # set by server: marks that a UI action occurred in the current run
+guard = None        # set by the server (shared mode): raises if the user is using the PC right now
+on_move = None      # set by the server: (x, y) of each absolute move, drawn as the overlay cursor
+on_click = None     # set by the server: button name of each press, played as the overlay click ripple
+
+
+def _mark_action():
+    if on_action:
+        on_action()
+
+
+def notify_move(x, y):
+    """Move the agent's own virtual cursor (overlay arrow) without touching the user's physical mouse."""
+    p = (round(x), round(y))
+    vpos[0] = p
+    last_v[0] = time.monotonic()
+    if on_move:
+        on_move(*p)
+
+
+def notify_click(x=None, y=None, btn="left"):
+    """Move the agent's virtual cursor (if x,y given) and play the overlay click ripple."""
+    if x is not None and y is not None:
+        notify_move(x, y)
+    last_v[0] = time.monotonic()
+    if on_click:
+        on_click(btn)
 
 
 # ---------- pure helpers ----------
@@ -126,6 +182,7 @@ def touch():
 def send(*inputs):
     """Atomic batch. Input into elevated windows is silently dropped by UIPI (not reported)."""
     touch()
+    _mark_action()
     _raw(*inputs)
     last_at[0] = None if any(i.type == 1 for i in inputs) else _cursor()  # INPUT_KEYBOARD = 1
 
@@ -140,11 +197,12 @@ def _foreground():
 
 
 def where(target=None, since=0.0):
-    """What the agent is acting on, for the overlay border: once this run (started at `since`) sent real input, the
-    point of the latest mouse input or the foreground window after keys (that is where they land); before that,
-    the target window."""
+    """What the agent is acting on, for the overlay border: once this run (started at `since`) sent real or virtual
+    input, the point of the latest mouse input or the target/foreground window; before that, the target window."""
     if last[0] >= since:
         return last_at[0] or _foreground()
+    if last_v[0] >= since and vpos[0]:
+        return vpos[0]
     return target or _foreground()
 
 
@@ -164,6 +222,255 @@ def sleep(secs):
         if left <= 0:
             return
         time.sleep(min(left, 0.02))
+
+
+# ---------- virtual / background mouse & keyboard (mouse propio) ----------
+
+def _class_name(h):
+    buf = ctypes.create_unicode_buffer(64)
+    _u32.GetClassNameW(h, buf, 64)
+    return buf.value
+
+
+def _resolve_hwnd_at(x=None, y=None, hwnd=None):
+    """Find the top-level window to receive background input at screen (x, y). Prefers explicit hwnd,
+    then the current target window (even when covered or ghost-minimized!) if (x, y) is inside its rect."""
+    if hwnd and _u32.IsWindow(hwnd):
+        return hwnd
+    th = target_hwnd() if target_hwnd else 0
+    if th and _u32.IsWindow(th):
+        if x is None or y is None:
+            return th
+        r = W.RECT()
+        if _u32.GetWindowRect(th, ctypes.byref(r)) and r.left <= x <= r.right and r.top <= y <= r.bottom:
+            return th
+    if x is not None and y is not None:
+        h = _u32.WindowFromPoint(W.POINT(round(x), round(y)))
+        if h:
+            return _u32.GetAncestor(h, 2) or h  # GA_ROOT
+    return th or _foreground()
+
+
+def _child_target(hwnd, x=None, y=None):
+    """Resolve the HWND inside `hwnd` that handles messages at screen (x, y). Chromium/Electron/WebView2 route
+    all web + UI messages through their Chrome_WidgetWin_1 window; Win32 apps route to the deepest child."""
+    if not hwnd:
+        return hwnd
+    cls = _class_name(hwnd)
+    if cls.startswith("Chrome_WidgetWin_") or cls in ("MozillaWindowClass", "ApplicationFrameWindow"):
+        return hwnd
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+    def _cb(ch, _):
+        if _class_name(ch).startswith("Chrome_WidgetWin_1") and _u32.IsWindowVisible(ch):
+            found.append(ch)
+            return False
+        return True
+    _u32.EnumChildWindows(hwnd, _cb, 0)
+    if found:
+        return found[0]
+    if x is None or y is None:
+        return hwnd
+    cur = hwnd
+    for _ in range(16):
+        pt = W.POINT(round(x), round(y))
+        _u32.ScreenToClient(cur, ctypes.byref(pt))
+        nxt = _u32.ChildWindowFromPointEx(cur, pt, 0x0001 | 0x0002)  # CWP_SKIPINVISIBLE | CWP_SKIPDISABLED
+        if not nxt or nxt == cur or _class_name(nxt) in ("Intermediate D3D Window", "Chrome_RenderWidgetHostHWND"):
+            break
+        cur = nxt
+    return cur
+
+
+def _client_lp(hwnd, x, y):
+    pt = W.POINT(round(x), round(y))
+    _u32.ScreenToClient(hwnd, ctypes.byref(pt))
+    return ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+
+
+def vmove(x, y, hwnd=None, mk=0):
+    """Move the agent's own virtual cursor to screen (x, y) and post WM_MOUSEMOVE to the window."""
+    if check:
+        check()
+    _mark_action()
+    notify_move(x, y)
+    h = _resolve_hwnd_at(x, y, hwnd)
+    if h:
+        ch = _child_target(h, x, y)
+        _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, x, y))
+
+
+def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
+    """Click at screen (x, y) using the agent's own virtual cursor (PostMessageW: zero focus steal,
+    never moves the user's physical mouse)."""
+    if check:
+        check()
+    _mark_action()
+    notify_move(x, y)
+    h = _resolve_hwnd_at(x, y, hwnd)
+    if not h:
+        return
+    ch = _child_target(h, x, y)
+    lp = _client_lp(ch, x, y)
+    down_m, up_m, dbl_m, mk = VBTN[btn]
+    _u32.PostMessageW(ch, 0x0200, 0, lp)
+    for i in range(count):
+        notify_click(x, y, btn)
+        _u32.PostMessageW(ch, dbl_m if (i == 1 and count == 2) else down_m, mk, lp)
+        if hold:
+            sleep(hold)
+        _u32.PostMessageW(ch, up_m, 0, lp)
+        if i < count - 1:
+            sleep(0.03)
+
+
+def vwheel(clicks, x=None, y=None, hwnd=None):
+    """Scroll vertically at the virtual cursor (or target window centre) via WM_MOUSEWHEEL."""
+    if check:
+        check()
+    _mark_action()
+    if x is None or y is None:
+        if vpos[0]:
+            x, y = vpos[0]
+        else:
+            h0 = _resolve_hwnd_at(hwnd=hwnd)
+            r = W.RECT()
+            if h0 and _u32.GetWindowRect(h0, ctypes.byref(r)):
+                x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
+            else:
+                x, y = _cursor() or (0, 0)
+    notify_move(x, y)
+    h = _resolve_hwnd_at(x, y, hwnd)
+    if h:
+        ch = _child_target(h, x, y)
+        lp = ((round(y) & 0xFFFF) << 16) | (round(x) & 0xFFFF)  # WM_MOUSEWHEEL lParam is screen coords
+        wp = ((int(clicks * 120) & 0xFFFF) << 16)
+        _u32.PostMessageW(ch, 0x020A, wp, lp)
+
+
+def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
+    """Drag along `path` using the agent's virtual cursor (WM_LBUTTONDOWN + WM_MOUSEMOVE(MK_LBUTTON) + WM_LBUTTONUP)."""
+    pts = interpolate(path, max_step)
+    x0, y0 = pts[0]
+    h = _resolve_hwnd_at(x0, y0, hwnd)
+    ch = _child_target(h, x0, y0) if h else None
+    down_m, up_m, _, mk = VBTN[btn]
+    vmove(x0, y0, hwnd=h)
+    notify_click(x0, y0, btn)
+    if ch:
+        _u32.PostMessageW(ch, down_m, mk, _client_lp(ch, x0, y0))
+    try:
+        dt = duration / max(1, len(pts) - 1)
+        for px, py in pts[1:]:
+            if check:
+                check()
+            notify_move(px, py)
+            if ch:
+                _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
+            if dt:
+                sleep(dt)
+    finally:
+        ex, ey = pts[-1]
+        if ch:
+            _u32.PostMessageW(ch, up_m, 0, _client_lp(ch, ex, ey))
+
+
+def _vk_of(k):
+    if isinstance(k, int):
+        return k, _u32.MapVirtualKeyW(k, 0)
+    low = k.lower()
+    vk = VK.get(low)
+    if vk is not None:
+        sc = SCAN.get(low, _u32.MapVirtualKeyW(vk, 0))
+        return vk, sc
+    if len(k) == 1:
+        r = _u32.VkKeyScanW(ord(k))
+        if r != -1 and (r & 0xFF) != 0xFF:
+            vk = r & 0xFF
+            return vk, _u32.MapVirtualKeyW(vk, 0)
+    raise ValueError(f"unknown key {k!r}")
+
+
+def vkey(spec, times=1, hwnd=None):
+    """Send key or shortcut ('enter', 'ctrl+t', 'ctrl+w', 'pgdn', etc.) directly to the target window
+    in the background via PostMessageW (+ AttachThreadInput/SetKeyboardState for modifiers)."""
+    if check:
+        check()
+    _mark_action()
+    h = _resolve_hwnd_at(hwnd=hwnd)
+    if not h:
+        return
+    ch = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
+    parts = [p.strip() for p in spec.split("+")] if isinstance(spec, str) else [spec]
+    mods, main_k = parts[:-1], parts[-1]
+    vk, sc = _vk_of(main_k)
+    ext = (1 << 24) if sc > 0xFF else 0
+    sc_b = (sc & 0xFF) << 16
+    lp_down = 1 | sc_b | ext
+    lp_up = 1 | sc_b | ext | (1 << 30) | (1 << 31)
+    mod_vks = []
+    for m in mods:
+        ml = m.lower()
+        if ml in ("ctrl", "lctrl", "rctrl"):
+            mod_vks += [0x11, 0xA2]
+        elif ml in ("shift", "lshift", "rshift"):
+            mod_vks += [0x10, 0xA0]
+        elif ml in ("alt", "lalt", "ralt", "altgr"):
+            mod_vks += [0x12, 0xA4]
+    sys_key = any(v == 0x12 for v in mod_vks) and not any(v == 0x11 for v in mod_vks)
+    down_msg = 0x0104 if sys_key else 0x0100  # WM_SYSKEYDOWN vs WM_KEYDOWN
+    up_msg = 0x0105 if sys_key else 0x0101    # WM_SYSKEYUP vs WM_KEYUP
+    if sys_key:
+        lp_down |= (1 << 29)
+        lp_up |= (1 << 29)
+    for _ in range(times):
+        attached = False
+        kb_orig = (ctypes.c_ubyte * 256)()
+        try:
+            if mod_vks:
+                tid_self = _k32.GetCurrentThreadId()
+                tid_target = _u32.GetWindowThreadProcessId(ch, None)
+                if tid_self != tid_target:
+                    attached = bool(_u32.AttachThreadInput(tid_self, tid_target, True))
+                kb_mod = (ctypes.c_ubyte * 256)()
+                _u32.GetKeyboardState(kb_orig)
+                ctypes.memmove(kb_mod, kb_orig, 256)
+                for mvk in mod_vks:
+                    kb_mod[mvk] = 0x80
+                _u32.SetKeyboardState(kb_mod)
+            _u32.PostMessageW(ch, down_msg, vk, lp_down)
+            if not mod_vks and vk in (0x0D, 0x08, 0x09, 0x20):
+                _u32.PostMessageW(ch, 0x0102, vk, lp_down)  # WM_CHAR for Enter/Backspace/Tab/Space
+            if mod_vks:
+                time.sleep(0.025)
+            _u32.PostMessageW(ch, up_msg, vk, lp_up)
+            if mod_vks:
+                time.sleep(0.015)
+        finally:
+            if mod_vks:
+                _u32.SetKeyboardState(kb_orig)
+                if attached:
+                    _u32.AttachThreadInput(tid_self, tid_target, False)
+
+
+def vtext(s, hwnd=None):
+    """Type unicode text directly into the target window via WM_CHAR without stealing focus."""
+    _mark_action()
+    h = _resolve_hwnd_at(hwnd=hwnd)
+    if not h:
+        return
+    ch_hwnd = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
+    for ch in s:
+        if check:
+            check()
+        if ch == "\n":
+            vkey("enter", hwnd=ch_hwnd)
+            continue
+        b = ch.encode("utf-16-le")
+        for i in range(0, len(b), 2):
+            u = int.from_bytes(b[i:i + 2], "little")
+            _u32.PostMessageW(ch_hwnd, 0x0102, u, 1)  # WM_CHAR
 
 
 # ---------- keyboard ----------
@@ -205,17 +512,23 @@ def hold(k, secs):
 
 
 def text(s):
-    """Type any unicode text (VK_PACKET -> WM_CHAR); newlines become Enter."""
+    """Type any unicode text (VK_PACKET -> WM_CHAR); newlines become Enter. Batches contiguous chars."""
+    batch = []
     for ch in s:
         if check:
             check()
         if ch == "\n":
+            if batch:
+                send(*batch)
+                batch.clear()
             press("enter")
             continue
         b = ch.encode("utf-16-le")  # surrogate pairs -> two units
         units = [int.from_bytes(b[i:i + 2], "little") for i in range(0, len(b), 2)]
-        send(*[INPUT(1, _U(ki=KEYBDINPUT(0, u, 0x0004 | up, 0, 0)))  # KEYEVENTF_UNICODE
-               for u in units for up in (0, 0x0002)])
+        batch.extend(INPUT(1, _U(ki=KEYBDINPUT(0, u, 0x0004 | up, 0, 0)))  # KEYEVENTF_UNICODE
+                     for u in units for up in (0, 0x0002))
+    if batch:
+        send(*batch)
 
 
 def type_keys(s, gap=0.02):
@@ -248,12 +561,14 @@ def _virtual():
     return g(76), g(77), g(78), g(79)  # SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CX.., SM_CY..
 
 
-def move(x, y):
-    """Absolute move to physical virtual-desktop pixel (monitor left of primary => negative x)."""
+def move(x, y, real=False):
+    """Move cursor to virtual-desktop pixel (x, y). Uses the agent's own virtual cursor by default
+    (real=True forces physical hardware SendInput)."""
+    if virtual and not real:
+        return vmove(x, y)
     vx, vy, vw, vh = _virtual()
     send(mouse_input(_norm(round(x) - vx, vw), _norm(round(y) - vy, vh), 0x0001 | 0x4000 | 0x8000))
-    if on_move:
-        on_move(round(x), round(y))
+    notify_move(x, y)
 
 
 def move_rel(dx, dy, steps=1, duration=0.0):
@@ -279,9 +594,12 @@ def mouse_up(btn="left"):
     held.discard(("btn", btn))
 
 
-def click_at(x, y, btn="left", count=1, hold=0.03):
-    """Real click at screen px (count=2 double click)."""
-    move(x, y)
+def click_at(x, y, btn="left", count=1, hold=0.03, real=False):
+    """Click at screen px (count=2 double click). Uses the agent's own virtual cursor by default
+    (real=True forces physical hardware SendInput)."""
+    if virtual and not real:
+        return vclick_at(x, y, btn, count, min(hold, 0.02))
+    move(x, y, real=True)
     for i in range(count):
         mouse_down(btn)
         try:
@@ -292,22 +610,26 @@ def click_at(x, y, btn="left", count=1, hold=0.03):
             sleep(0.05)
 
 
-def wheel(clicks):
-    """Vertical wheel at the cursor: +up/away, -down/toward you."""
+def wheel(clicks, real=False):
+    """Vertical wheel at the cursor: +up/away, -down/toward you. Virtual by default (real=True for SendInput)."""
+    if virtual and not real:
+        return vwheel(clicks)
     send(mouse_input(flags=0x0800, data=120 * clicks))
 
 
-def drag(path, btn="left", duration=0.3, max_step=8):
-    """Press at path[0], move through every point (densified), release at the end. For Paint
-    strokes and drag&drop. The button is always released, even on errors/abort."""
+def drag(path, btn="left", duration=0.3, max_step=8, real=False):
+    """Press at path[0], move through every point (densified), release at the end. Uses the agent's
+    virtual cursor by default (real=True forces physical SendInput)."""
+    if virtual and not real:
+        return vdrag(path, btn, min(duration, 0.2), max(max_step, 10))
     pts = interpolate(path, max_step)
-    move(*pts[0])
+    move(*pts[0], real=True)
     sleep(0.03)
     mouse_down(btn)
     try:
         dt = duration / max(1, len(pts) - 1)
         for p in pts[1:]:
-            move(*p)
+            move(*p, real=True)
             if dt:
                 sleep(dt)
         sleep(0.03)
@@ -326,6 +648,8 @@ def release_all():
 
 
 def cursor():
+    if virtual and vpos[0] is not None:
+        return vpos[0]
     p = W.POINT()
     _u32.GetCursorPos(ctypes.byref(p))
     return p.x, p.y

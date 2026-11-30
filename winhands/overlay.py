@@ -568,6 +568,7 @@ class Overlay:
         self.text, self.hwnd, self.error, self.painted = text, None, None, None  # text None -> STATUS[state]
         self.provider = provider if provider in PALETTES else "claude"
         self.state = state if state in STATES else "acting"
+        self.cursor_only = os.environ.get("WINHANDS_TAKEOVER_BORDER", "0") == "0"
         self.cur, self.hot, self.pos, self.target, self.scale = None, (0, 0), None, 0, 1.0
         self.windows, self.layers, self.cache = (), {}, {}
         self._st, self._prov = self.state, self.provider        # what is applied (state/provider are set by any thread)
@@ -661,10 +662,36 @@ class Overlay:
             self.cache[key] = cursor_frame(self.scale, PALETTES[self.provider], **cursor_mode_kwargs(mode))
         return self.cache[key]
 
-    def _draw_cursor(self, now, t):
-        if not self.pos or self.last_xy is None:
+    def _step_cursor(self, now):
+        if self.pos is None:
             return
-        L, el = self.layers, now - self.t_click if self.t_click else CLICK_LIFE
+        gx, gy = self.pos
+        if gx < -10000:
+            self.layers["halo"].hide()
+            self.layers["arrow"].hide()
+            self.last_xy = None
+            return
+        if self.last_xy is None:
+            self.last_xy = (gx - 56, gy - 36)
+        lx, ly = self.last_xy
+        dx, dy = gx - lx, gy - ly
+        dist = abs(dx) + abs(dy)
+        if dist > 2:
+            nx, ny = (gx, gy) if dist <= 8 else (round(lx + dx * 0.45), round(ly + dy * 0.45))
+            self.t_move = now
+            self.angle = round(math.atan2(dy, dx) / (math.pi / 8)) % 16
+            if self.t_click and 0 <= now - self.t_click < 0.08:
+                self.t_click = now + 0.03
+        else:
+            nx, ny = gx, gy
+        self.last_xy, self.cpos = (nx, ny), (nx - self.hot[0], ny - self.hot[1])
+        for k in ("halo", "arrow"):
+            self.layers[k].move(*self.cpos, top=True)
+
+    def _draw_cursor(self, now, t):
+        if not self.pos or self.pos[0] < -10000 or self.last_xy is None:
+            return
+        L, el = self.layers, now - self.t_click if self.t_click and now >= self.t_click else CLICK_LIFE
         if click_progress(el) is not None:
             mode = ("click", int(el * 1000 / TICK))
         elif moving(now, self.t_move):
@@ -694,6 +721,15 @@ class Overlay:
         if not self.visible:
             return
         now = time.monotonic()
+        t, L = now - self.t_show, self.layers
+        if getattr(self, "cursor_only", True):
+            for k in ("bloom", "line", "banner"):
+                L[k].hide()
+            if self.stop_t0 is not None:
+                return self._hide()
+            self._step_cursor(now)
+            self._draw_cursor(now, t)
+            return
         if self.locate and now - self.t_locate > 0.2:  # follow, in real time, where the agent acts
             self.t_locate = now
             try:
@@ -701,7 +737,6 @@ class Overlay:
             except Exception:
                 pass
             self._place()                              # no-op unless the monitor changed
-        t, L = now - self.t_show, self.layers
         if self.stop_t0 is not None:
             edge, alpha, rise, done = stop_phase(now - self.stop_t0)
             if done:
@@ -714,6 +749,7 @@ class Overlay:
         L["bloom"].fade(255 * kb)
         self._draw_banner(t, alpha, rise)
         if self.stop_t0 is None:
+            self._step_cursor(now)
             self._draw_cursor(now, t)
 
     def _show(self, target):
@@ -724,9 +760,13 @@ class Overlay:
             self.visible, self.t_show, self.stop_t0 = True, time.monotonic(), None
             if self._st == "stopped":                        # shown while stopped: just play the sequence
                 self.stop_t0, self.stop_from = self.t_show, (0.0, 0.0)
-        self._place()
-        for k in ("bloom", "line", "banner"):
-            self.layers[k].show()
+        if not getattr(self, "cursor_only", True):
+            self._place()
+            for k in ("bloom", "line", "banner"):
+                self.layers[k].show()
+        else:
+            for k in ("bloom", "line", "banner"):
+                self.layers[k].hide()
         self.cmode = None                                    # the cursor windows go back on top on the next frame
         self._tick()
         _u.SetTimer(h, 2, TICK, None)
@@ -739,19 +779,19 @@ class Overlay:
             layer.hide()
 
     def _moved(self):
-        p = W.POINT()
-        x, y = (p.x, p.y) if _u.GetCursorPos(ctypes.byref(p)) else self.pos  # sit exactly on the real cursor
-        if not self.visible or self.stop_t0 is not None:
+        if self.pos is not None:
+            x, y = self.pos
+        else:
+            p = W.POINT()
+            x, y = (p.x, p.y) if _u.GetCursorPos(ctypes.byref(p)) else (0, 0)
+            self.pos = (x, y)
+        if not self.visible:
+            self._show(0)
+        if self.stop_t0 is not None:
             return
-        if self.last_xy not in (None, (x, y)):
-            self.t_move = time.monotonic()
-            self.angle = round(math.atan2(y - self.last_xy[1], x - self.last_xy[0]) / (math.pi / 8)) % 16
-        self.last_xy, self.cpos = (x, y), (x - self.hot[0], y - self.hot[1])
-        for k in ("halo", "arrow"):
-            self.layers[k].move(*self.cpos, top=True)
-        if self.cmode is None:
-            now = time.monotonic()
-            self._draw_cursor(now, now - self.t_show)
+        now = time.monotonic()
+        self._step_cursor(now)
+        self._draw_cursor(now, now - self.t_show)
 
     def _sync(self):
         """State or palette changed (any thread set it): apply it on this thread."""
