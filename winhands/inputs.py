@@ -29,6 +29,11 @@ for _f, _a, _r in (
     (_u32.SendMessageTimeoutW, (W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, ctypes.POINTER(ctypes.c_size_t)),
      W.LPARAM),
     (_u32.GetDlgItem, (W.HWND, ctypes.c_int), W.HWND),
+    (_u32.GetForegroundWindow, (), W.HWND),
+    (_u32.GetGUIThreadInfo, (W.DWORD, ctypes.c_void_p), W.BOOL),
+    (_u32.IsChild, (W.HWND, W.HWND), W.BOOL),
+    (_u32.GetWindowTextW, (W.HWND, W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_k32.GetTickCount, (), W.DWORD),
     (_k32.GetCurrentThreadId, (), W.DWORD),
 ):
     _f.argtypes, _f.restype = _a, _r
@@ -98,6 +103,64 @@ on_action = None    # set by server: marks that a UI action occurred in the curr
 guard = None        # set by the server (shared mode): raises if the user is using the PC right now
 on_move = None      # set by the server: (x, y) of each absolute move, drawn as the overlay cursor
 on_click = None     # set by the server: button name of each press, played as the overlay click ripple
+consent = False     # set by the server per run: the user OK'd taking their mouse/keyboard (run(..., confirm=True))
+last_tick = [0]     # GetTickCount() of our latest SendInput: GetLastInputInfo counts it as input too
+
+
+class ForegroundBlocked(RuntimeError):
+    """Real input or a focus change refused: the user is using another window (a game, a video, their work)."""
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", W.UINT), ("dwTime", W.DWORD)]
+
+
+_u32.GetLastInputInfo.argtypes, _u32.GetLastInputInfo.restype = (ctypes.POINTER(LASTINPUTINFO),), W.BOOL
+BLOCK_HINT = ("; nothing was sent. Do it in the background (click/type/key/scroll, vkey/vtext), or ask the user to "
+              "let winhands take their mouse/keyboard and then run(..., confirm=True)")
+
+
+def user_idle():
+    """Seconds since the user last touched the keyboard or mouse (GetLastInputInfo: no hook). Our own injected
+    input counts there too, so input within 100 ms of our latest SendInput is taken as ours."""
+    li = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+    if not _u32.GetLastInputInfo(ctypes.byref(li)):
+        return float("inf")
+    if last_tick[0] and min((li.dwTime - last_tick[0]) & 0xFFFFFFFF, (last_tick[0] - li.dwTime) & 0xFFFFFFFF) < 100:
+        return float("inf")
+    return ((_k32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000
+
+
+def _title_of(h):
+    buf = ctypes.create_unicode_buffer(256)
+    _u32.GetWindowTextW(h, buf, 256)
+    return buf.value
+
+
+def real_input_block(steal=False):
+    """Why real input (SendInput: it lands in the foreground window) or, with steal=True, taking the foreground must
+    not happen now; None when it may. Fine while winhands' own target window is in front (a game it plays). Never
+    into the window the user has in front (their game, a video, their work) unless the user OK'd it for this run.
+    Foreground mode (WINHANDS_VIRTUAL=0) keeps the old behaviour."""
+    if not virtual or consent:
+        return None
+    fg = _foreground()
+    th = target_hwnd() if target_hwnd else 0
+    if fg and th and not steal and (_u32.GetAncestor(fg, 3) or fg) == (_u32.GetAncestor(th, 3) or th):
+        return None
+    what = "take the foreground from" if steal else "send real input into"
+    return f"winhands will not {what} the user's window {_title_of(fg)!r} (in front)"
+
+
+def _background_target():
+    """None when real input may go ahead; else the target hwnd to send to in the background instead."""
+    why = real_input_block()
+    if why is None:
+        return None
+    th = target_hwnd() if target_hwnd else 0
+    if not th:
+        raise ForegroundBlocked(why + BLOCK_HINT)
+    return th
 
 
 def _mark_action():
@@ -183,10 +246,15 @@ def touch():
 
 
 def send(*inputs):
-    """Atomic batch. Input into elevated windows is silently dropped by UIPI (not reported)."""
+    """Atomic batch. Input into elevated windows is silently dropped by UIPI (not reported).
+    Refused (ForegroundBlocked) when it would land in a window the user has in front: see real_input_block."""
+    why = real_input_block()
+    if why:
+        raise ForegroundBlocked(why + BLOCK_HINT)
     touch()
     _mark_action()
     _raw(*inputs)
+    last_tick[0] = _k32.GetTickCount()
     last_at[0] = None if any(i.type == 1 for i in inputs) else _cursor()  # INPUT_KEYBOARD = 1
 
 
@@ -274,7 +342,7 @@ def _child_target(hwnd, x=None, y=None):
     if found:
         return found[0]
     if x is None or y is None:
-        return hwnd
+        return _keyboard_child(hwnd)
     cur = hwnd
     for _ in range(16):
         pt = W.POINT(round(x), round(y))
@@ -284,6 +352,34 @@ def _child_target(hwnd, x=None, y=None):
             break
         cur = nxt
     return cur
+
+
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", W.DWORD), ("flags", W.DWORD), ("hwndActive", W.HWND), ("hwndFocus", W.HWND),
+                ("hwndCapture", W.HWND), ("hwndMenuOwner", W.HWND), ("hwndMoveSize", W.HWND), ("hwndCaret", W.HWND),
+                ("rcCaret", W.RECT)]
+
+
+EDIT_CLASSES = {"Edit", "RichEdit20W", "RichEdit20A", "RICHEDIT50W", "RichEditD2DPT", "Scintilla"}
+
+
+def _keyboard_child(hwnd):
+    """Where the real keyboard would type inside hwnd: its thread's focus window when that is inside hwnd; else
+    (a window that was never activated has none yet) its only visible text box; else hwnd itself."""
+    g = GUITHREADINFO(ctypes.sizeof(GUITHREADINFO))
+    if _u32.GetGUIThreadInfo(_u32.GetWindowThreadProcessId(hwnd, None), ctypes.byref(g)):
+        f = g.hwndFocus
+        if f and (f == hwnd or _u32.IsChild(hwnd, f)):
+            return f
+    edits = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+    def _cb(ch, _):
+        if _class_name(ch) in EDIT_CLASSES and _u32.IsWindowVisible(ch):
+            edits.append(ch)
+        return True
+    _u32.EnumChildWindows(hwnd, _cb, 0)
+    return edits[0] if len(edits) == 1 else hwnd
 
 
 def _client_lp(hwnd, x, y):
@@ -505,7 +601,11 @@ def key_up(k):
 
 
 def press(spec, times=1, hold=TAP, gap=TAP):
-    """press('ctrl+shift+s'), press('space', times=3). Holds each tap `hold` s (games poll)."""
+    """press('ctrl+shift+s'), press('space', times=3). Holds each tap `hold` s (games poll).
+    When the user has another window in front, goes to the target window in the background instead (vkey)."""
+    h = _background_target() if isinstance(spec, str) else None
+    if h:
+        return vkey(spec, times, hwnd=h)
     scans = combo(spec)
     for i in range(times):
         try:
@@ -529,7 +629,11 @@ def hold(k, secs):
 
 
 def text(s):
-    """Type any unicode text (VK_PACKET -> WM_CHAR); newlines become Enter. Batches contiguous chars."""
+    """Type any unicode text (VK_PACKET -> WM_CHAR); newlines become Enter. Batches contiguous chars.
+    When the user has another window in front, goes to the target window in the background instead (vtext)."""
+    h = _background_target()
+    if h:
+        return vtext(s, hwnd=h)
     batch = []
     for ch in s:
         if check:
@@ -549,7 +653,11 @@ def text(s):
 
 
 def type_keys(s, gap=0.02):
-    """Type through physical scan codes (for games that ignore unicode input)."""
+    """Type through physical scan codes (for games that ignore unicode input).
+    When the user has another window in front, goes to the target window in the background instead (vtext)."""
+    h = _background_target()
+    if h:
+        return vtext(s, hwnd=h)
     for ch in s:
         if ch == "\n":
             press("enter")

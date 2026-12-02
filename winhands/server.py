@@ -82,7 +82,8 @@ def _guard():
     """Shared mode, before real input: never grab the mouse/keyboard out of the user's hands.
     Waits up to 1.5 s for 0.4 s of user idleness, else aborts the run."""
     end = time.monotonic() + 1.5
-    while state["acting"] and not state["user"] and time.monotonic() - state["user_t"] < 0.4:  # cleanup never waits
+    idle = lambda: min(time.monotonic() - state["user_t"], inputs.user_idle())  # hooks (strict mode) or Windows
+    while state["acting"] and not state["user"] and idle() < 0.4:  # cleanup never waits
         if time.monotonic() > end:
             state["user"], state["user_reason"] = True, "the user kept using the PC when the run needed real input"
             raise UserInterrupt("the user is using the PC: observe again, or ask them to let go")
@@ -369,7 +370,7 @@ def _exec(code, confirm):
     ns["observe"] = _echoing_observe(d, _print)
     state.update(killed=False, user=False, mouse0=None, done=False)
     t0 = time.monotonic()  # inputs.last >= t0 afterwards = this run sent real input
-    d.confirmed = bool(confirm)
+    d.confirmed = inputs.consent = bool(confirm)
     vision.pending.clear()
     d.mark()
     _overlay_on(d)
@@ -391,7 +392,7 @@ def _exec(code, confirm):
     finally:
         state["acting"] = False
         HOOKS.stop()
-        d.confirmed = False
+        d.confirmed = inputs.consent = False
         _overlay_end(_ov(), state["killed"] or state["user"], state["done"])
     text = out.getvalue()
     if len(text) > 3000:

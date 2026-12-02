@@ -553,6 +553,39 @@ def browser_action(spec):
     return None
 
 
+SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+
+
+def _in_front(h):
+    fg = _u32.GetForegroundWindow()
+    return fg == h or _u32.GetAncestor(fg, 3) == h
+
+
+def _may_take_front():
+    """Raise ForegroundBlocked unless winhands may take the foreground now (see inputs.real_input_block)."""
+    why = inputs.real_input_block(steal=True)  # never take the screen from the user's game / work unasked
+    if why:
+        raise inputs.ForegroundBlocked(why + inputs.BLOCK_HINT)
+
+
+def _user_window(h):
+    """A window the user has in front and would miss: not nothing, not the desktop or the taskbar."""
+    return bool(h) and _u32.IsWindowVisible(h) and _class_name(h) not in SHELL_CLASSES
+
+
+def _give_foreground(h):
+    """Give the foreground back to the user's window h (they had it before we opened something)."""
+    if _u32.SetForegroundWindow(h):
+        return
+    fg_tid = _u32.GetWindowThreadProcessId(_u32.GetForegroundWindow(), None)
+    me = inputs._k32.GetCurrentThreadId()
+    if fg_tid and fg_tid != me and _u32.AttachThreadInput(me, fg_tid, True):
+        try:
+            _u32.SetForegroundWindow(h)
+        finally:
+            _u32.AttachThreadInput(me, fg_tid, False)
+
+
 def window_entry(names, window_title):
     """Index of the browser window titled window_title in Chromium's "Move tab to another window" submenu, whose
     entries read "<active tab title> y 2 pestañas más" / "<title> and 2 more tabs" (long titles cut with '…'),
@@ -1071,9 +1104,9 @@ class Desk:
         the window (it flickers); if that fails too, raises and sends no input."""
         w = w or self.resolve()
         h = w.NativeWindowHandle
-        fg = _u32.GetForegroundWindow()
-        if fg == h or _u32.GetAncestor(fg, 3) == h:
+        if _in_front(h):
             return
+        _may_take_front()
         inputs.touch()  # stealing the foreground is real input: shared-mode guard applies
         if _u32.IsIconic(h):
             _u32.ShowWindow(h, 9)  # SW_RESTORE
@@ -1511,6 +1544,8 @@ class Desk:
         """Bring a window to front and target it: focus(hwnd=...), focus(title=...) or positional."""
         self.acted = True
         w = self.resolve(hwnd if hwnd is not None else title if title is not None else target)
+        if not _in_front(w.NativeWindowHandle):
+            _may_take_front()  # before un-minimizing: refused means the window stays where it was
         self.unghost(w.NativeWindowHandle, minimize=False)
         self._front(w)
         self.win = w
@@ -1520,10 +1555,12 @@ class Desk:
         """Launch a program / path / URI (e.g. shell:AppsFolder\\<AUMID>) and target its window."""
         self.acted = True
         before = set(_top_hwnds()) - self.hidden
+        fg0 = _u32.GetForegroundWindow()
+        keep = inputs.virtual and not inputs.consent and _user_window(fg0)  # the user's game/video/work stays in front
         if re.match(r"^[a-z][a-z0-9+.-]*:(?![\\/])", cmd, re.I):
             os.startfile(cmd)  # URI / shell: activation runs outside our process tree
         else:
-            self._spawn(f'"{cmd}"' if os.path.exists(cmd) else cmd)
+            self._spawn(f'"{cmd}"' if os.path.exists(cmd) else cmd, show=7 if background else 4 if keep else None)
         end = time.time() + timeout
         while time.time() < end:
             self.stop()
@@ -1536,6 +1573,10 @@ class Desk:
                 note = ""
                 if background:
                     self.minimize(w.NativeWindowHandle)
+                if keep:
+                    note = self._keep_front(fg0, w.NativeWindowHandle)
+                elif background:
+                    pass
                 elif not inputs.virtual:
                     try:
                         self._front(w)
@@ -1563,17 +1604,34 @@ class Desk:
             time.sleep(0.25)
         raise TimeoutError(f"no window title~{title!r} exe={exe!r} after {timeout}s")
 
+    def _keep_front(self, fg0, h):
+        """app() opened a window while the user has another one in front (a game, a video, their work): if the new
+        window took the foreground, hand it back; if it shows on top, put it right behind the user's window."""
+        time.sleep(0.15)
+        if _u32.IsWindow(fg0) and _u32.GetForegroundWindow() != fg0:
+            _give_foreground(fg0)
+        if _u32.IsWindow(h) and not _u32.IsIconic(h):
+            _u32.SetWindowPos(h, fg0, 0, 0, 0, 0, 0x0013)  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE: just behind it
+        if _u32.GetForegroundWindow() != fg0:
+            return f" (it took the screen from the user's {_title(fg0)!r}: could not give it back)"
+        return " (opened behind the user's window: work on it in the background)"
+
     @staticmethod
-    def _spawn(cmd):
+    def _spawn(cmd, show=None):
         """Launch outside our process tree: MCP clients put the server in a kill-on-close job, so
         a plain child app would die (unsaved work included) when the session ends. Never inherit
-        our stdio either: under MCP stdio it would corrupt/hold the protocol pipe."""
+        our stdio either: under MCP stdio it would corrupt/hold the protocol pipe.
+        show: nCmdShow for the app's first window (4 SW_SHOWNOACTIVATE, 7 SW_SHOWMINNOACTIVE); apps may ignore it."""
         try:  # WMI (WmiPrvSE) creates it in this session, outside any job we are in (nested
             # jobs make CREATE_BREAKAWAY_FROM_JOB silently keep the child in the inner job)
             import win32com.client
             wmi = win32com.client.GetObject("winmgmts:")
             inp = wmi.Get("Win32_Process").Methods_("Create").InParameters.SpawnInstance_()
             inp.CommandLine = cmd
+            if show is not None:
+                startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_()
+                startup.ShowWindow = show
+                inp.ProcessStartupInformation = startup
             if wmi.ExecMethod("Win32_Process", "Create", inp).ReturnValue == 0:
                 return
         except Exception:

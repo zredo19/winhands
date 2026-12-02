@@ -304,7 +304,7 @@ def test_app_notes_when_window_could_not_be_brought_to_front(monkeypatch):
         d, calls = object.__new__(uia.Desk), []
         d._wins = lambda: {9: Win()} if calls else (calls.append(1) or {})
         d._usable, d._guard, d.stop, d._spawn, d._front = (lambda w: True), (lambda w: None), (lambda: None), \
-            (lambda cmd: None), front
+            (lambda cmd, show=None: None), front
         d.win, d.hidden = None, set()
         return d
     monkeypatch.setattr(uia, "_top_hwnds", lambda: [])
@@ -657,3 +657,47 @@ def test_browser_shortcuts_are_done_on_the_browsers_own_buttons(monkeypatch):
 def test_electron_apps_keep_their_shortcuts_as_keys(monkeypatch):
     d, w, clicks = _browser_desk(monkeypatch, exe="Discord.exe")
     assert not d._browser_key(w, "ctrl+t") and clicks == []
+
+
+def test_focus_never_takes_the_screen_from_the_user_unasked(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from winhands import uia
+    calls = []
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 99, GetAncestor=lambda h, f: h,
+                                                       IsIconic=lambda h: 0, ShowWindow=lambda *a: calls.append(a),
+                                                       SetForegroundWindow=lambda h: calls.append(h) or 1))
+    monkeypatch.setattr(uia.inputs, "real_input_block", lambda steal=False: "the user's window 'Juego' is in front")
+    d = object.__new__(uia.Desk)
+    w = SimpleNamespace(NativeWindowHandle=42, Name="Bloc de notas")
+    with pytest.raises(uia.inputs.ForegroundBlocked, match="Juego"):
+        d._front(w)
+    assert calls == []                                        # the game keeps the screen
+
+
+def test_app_never_leaves_the_users_window_behind_the_new_one(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+
+    class Win:
+        NativeWindowHandle, Name, ProcessId = 9, "Bloc de notas", 1
+    fg, spawned, given, below = [77], [], [], []
+    d, calls = object.__new__(uia.Desk), []
+    d._wins = lambda: {9: Win()} if calls else (calls.append(1) or {})
+    d._usable, d._guard, d.stop = (lambda w: True), (lambda w: None), (lambda: None)
+    d._spawn = lambda cmd, show=None: (spawned.append(show), fg.__setitem__(0, 9))  # the app grabs the screen
+    d.win, d.hidden = None, set()
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "consent", False)
+    monkeypatch.setattr(uia, "_user_window", lambda h: h == 77)       # the user's game
+    monkeypatch.setattr(uia, "_give_foreground", lambda h: (given.append(h), fg.__setitem__(0, h)))
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetForegroundWindow=lambda: fg[0], IsWindow=lambda h: 1, IsIconic=lambda h: 0,
+        SetWindowPos=lambda h, after, *a: below.append((h, after))))
+    out = d.app("notepad")
+    assert spawned == [4] and given == [77] and below == [(9, 77)] and "behind the user's window" in out
+    monkeypatch.setattr(uia.inputs, "consent", True)                  # the user asked to see it: it may come up
+    fg[0], spawned[:], given[:], calls[:] = 77, [], [], []
+    assert d.app("notepad") == "Bloc de notas" and spawned == [None] and given == []

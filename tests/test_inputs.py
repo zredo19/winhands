@@ -126,3 +126,98 @@ def test_enter_in_a_dialog_without_default_sends_idok(monkeypatch):
     inputs.vkey("Enter", times=2, hwnd=42)
     assert posted == [(42, 0x0111, 1, 901)] * 2
 
+
+
+def _fg_fakes(monkeypatch, fg, target=42, consent=False):
+    """Foreground `fg`, winhands' target `target`; GA_ROOTOWNER of 43 is 42 (a dialog of the target)."""
+    from types import SimpleNamespace
+    sent, posted = [], []
+    fake = SimpleNamespace(GetForegroundWindow=lambda: fg, GetAncestor=lambda h, f: 42 if h == 43 else h,
+                           GetWindowTextW=lambda h, buf, n: setattr(buf, "value", "Juego") or 5)
+    monkeypatch.setattr(inputs, "_u32", fake)
+    monkeypatch.setattr(inputs, "_foreground", lambda: fg)
+    monkeypatch.setattr(inputs, "virtual", True)
+    monkeypatch.setattr(inputs, "consent", consent)
+    monkeypatch.setattr(inputs, "target_hwnd", (lambda: target) if target else None)
+    monkeypatch.setattr(inputs, "_raw", lambda *a: sent.append(a))
+    monkeypatch.setattr(inputs, "guard", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+    monkeypatch.setattr(inputs, "_cursor", lambda: (0, 0))
+    monkeypatch.setattr(inputs, "vkey", lambda spec, times=1, hwnd=None: posted.append(("key", spec, times, hwnd)))
+    monkeypatch.setattr(inputs, "vtext", lambda s, hwnd=None: posted.append(("text", s, hwnd)))
+    return sent, posted
+
+
+def test_real_input_never_lands_in_the_users_window(monkeypatch):
+    import pytest
+    sent, posted = _fg_fakes(monkeypatch, fg=99)              # the user's game is in front
+    assert "Juego" in inputs.real_input_block()
+    inputs.press("ctrl+s")                                    # goes to the target in the background instead
+    inputs.text("hola")
+    inputs.type_keys("w")
+    assert posted == [("key", "ctrl+s", 1, 42), ("text", "hola", 42), ("text", "w", 42)] and sent == []
+    with pytest.raises(inputs.ForegroundBlocked):            # no background twin: refused, nothing sent
+        inputs.key_down("w")
+    with pytest.raises(inputs.ForegroundBlocked):
+        inputs.move_rel(30, 0)
+    assert sent == []
+
+
+def test_real_input_goes_ahead_into_winhands_own_window_or_with_consent(monkeypatch):
+    sent, posted = _fg_fakes(monkeypatch, fg=42)              # a game winhands plays, in front
+    assert inputs.real_input_block() is None and inputs.real_input_block(steal=True)
+    inputs.press("w")
+    assert sent and posted == []
+    sent, posted = _fg_fakes(monkeypatch, fg=43)              # its own dialog in front
+    assert inputs.real_input_block() is None
+    sent, posted = _fg_fakes(monkeypatch, fg=99, consent=True)  # the user said yes for this run
+    assert inputs.real_input_block() is None and inputs.real_input_block(steal=True) is None
+
+
+def test_no_target_and_the_user_in_front_refuses(monkeypatch):
+    import pytest
+    sent, posted = _fg_fakes(monkeypatch, fg=99, target=None)
+    with pytest.raises(inputs.ForegroundBlocked):
+        inputs.text("hola")
+    assert sent == [] and posted == []
+
+
+def test_user_idle_does_not_count_our_own_input(monkeypatch):
+    from types import SimpleNamespace
+
+    def li(when):
+        def get(p):
+            p._obj.dwTime = when
+            return 1
+        return get
+    monkeypatch.setattr(inputs, "_k32", SimpleNamespace(GetTickCount=lambda: 10_000))
+    monkeypatch.setattr(inputs, "last_tick", [9_950])
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(GetLastInputInfo=li(9_960)))
+    assert inputs.user_idle() == float("inf")                 # that input was our own SendInput
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(GetLastInputInfo=li(9_700)))
+    assert abs(inputs.user_idle() - 0.3) < 1e-9               # the user, 0.3 s ago
+
+
+def test_keys_without_a_click_point_go_where_the_keyboard_would(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    classes = {1: "Notepad", 2: "Edit", 3: "msctls_statusbar32", 4: "Edit"}
+    kids = [2, 3]
+    focus = [0]
+
+    def gti(tid, p):
+        ctypes.cast(p, ctypes.POINTER(inputs.GUITHREADINFO))[0].hwndFocus = focus[0]
+        return 1
+
+    def enum(h, cb, lp):
+        for k in kids:
+            cb(k, 0)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: classes[h])
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        GetGUIThreadInfo=gti, GetWindowThreadProcessId=lambda h, p: 7, IsChild=lambda a, b: b in kids,
+        EnumChildWindows=enum, IsWindowVisible=lambda h: 1))
+    assert inputs._keyboard_child(1) == 2        # never activated: the only text box
+    focus[0] = 3
+    assert inputs._keyboard_child(1) == 3        # the control that has the focus
+    focus[0], kids[:] = 0, [2, 4]
+    assert inputs._keyboard_child(1) == 1        # two text boxes: no guessing
