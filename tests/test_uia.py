@@ -193,12 +193,26 @@ def test_after_action_skips_tree_diff_on_canvas_windows(monkeypatch):
     class Win:
         NativeWindowHandle, Name = 42, "Minecraft"
     d.win, d.before, d.canvas = Win(), {42}, {42: True}
-    d._wins = lambda: {42: Win()}
+    d.ghosts, d.hidden, d.acted = {}, set(), True
     d._alive = lambda w: True
     d.observe = lambda *a, **k: (_ for _ in ()).throw(AssertionError("tree diff on a canvas window"))
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [42])
+    monkeypatch.setattr(uia, "_title", lambda h: "Minecraft")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     out = d.after_action()
     assert "Minecraft" in out and "skipped" in out
+
+
+def test_after_action_without_ui_action_skips_validation(monkeypatch):
+    from winhands import uia
+    d = object.__new__(uia.Desk)
+
+    class Win:
+        NativeWindowHandle, Name = 42, "Notepad"
+    d.win, d.ghosts, d.acted = Win(), {}, False
+    d._alive = lambda w: True
+    d.observe = lambda *a, **k: (_ for _ in ()).throw(AssertionError("validated a run that did not act"))
+    assert d.after_action() == 'window "Notepad" hwnd=42 (no UI action)'
 
 
 def test_is_chat_matches_exe_or_window_title():
@@ -291,8 +305,10 @@ def test_app_notes_when_window_could_not_be_brought_to_front(monkeypatch):
         d._wins = lambda: {9: Win()} if calls else (calls.append(1) or {})
         d._usable, d._guard, d.stop, d._spawn, d._front = (lambda w: True), (lambda w: None), (lambda: None), \
             (lambda cmd: None), front
-        d.win = None
+        d.win, d.hidden = None, set()
         return d
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(uia.inputs, "virtual", False)              # real input: the window is brought to front
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     def boom(w=None):
@@ -310,6 +326,7 @@ def test_focus_accepts_hwnd_and_title_keywords():
         NativeWindowHandle, Name = 1, "Chrome"
     d.resolve = lambda target=None: (seen.append(target), W())[1]
     d._front = lambda w=None: None
+    d.ghosts = {}
     assert d.focus(5) == "Chrome"
     d.focus(hwnd=6)
     d.focus(title="Chrome")
@@ -336,6 +353,18 @@ class _U32:
     def IsWindowEnabled(self, h):
         return h != 1 or self.owner_enabled
 
+    def IsWindow(self, h):
+        return True
+
+    def IsIconic(self, h):
+        return False
+
+
+def _fake_titles(monkeypatch, titles={1: "Chrome", 2: "Abrir"}):
+    from winhands import uia
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [2, 1])
+    monkeypatch.setattr(uia, "_title", lambda h: titles.get(h, ""))
+
 
 def test_wins_lists_owned_dialogs_that_uia_nests_under_their_owner(monkeypatch):
     from winhands import uia
@@ -349,7 +378,7 @@ def test_wins_lists_owned_dialogs_that_uia_nests_under_their_owner(monkeypatch):
             return {1: owner, 2: picker}[h]
     d = object.__new__(uia.Desk)
     d.auto, d.hidden = Auto(), set()
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: [2, 1])
+    _fake_titles(monkeypatch)
     monkeypatch.setattr(uia, "_modal", lambda h: h == 2)
     assert d._wins() == {1: owner, 2: picker}
     d.hidden = {2}
@@ -361,9 +390,11 @@ def test_after_action_targets_a_new_file_picker_with_its_full_tree(monkeypatch):
     owner, picker = _Win(1, "Chrome"), _Win(2, "Abrir", "#32770")
     d = object.__new__(uia.Desk)
     d.win, d.before, d.canvas = owner, {1}, {}
-    d._wins = lambda: {1: owner, 2: picker}
+    d.ghosts, d.hidden, d.acted = {}, set(), True
+    d.auto = type("A", (), {"ControlFromHandle": lambda s, h: {1: owner, 2: picker}[h]})()
     d._alive = lambda w: True
     d.observe = lambda *a, **k: {"text": f'window "{d.win.Name}"\n1 edit "Nombre de archivo"'}
+    _fake_titles(monkeypatch)
     monkeypatch.setattr(uia, "_u32", _U32())
     monkeypatch.setattr(uia, "_modal", lambda h: h == 2)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
@@ -376,9 +407,11 @@ def test_after_action_keeps_diffing_owned_menus(monkeypatch):
     owner, menu = _Win(1, "Chrome"), _Win(2, "", "#32768")
     d = object.__new__(uia.Desk)
     d.win, d.before, d.canvas = owner, {1}, {}
-    d._wins = lambda: {1: owner, 2: menu}
+    d.ghosts, d.hidden, d.acted = {}, set(), True
+    d.auto = type("A", (), {"ControlFromHandle": lambda s, h: {1: owner, 2: menu}[h]})()
     d._alive = lambda w: True
     d.observe = lambda target=None, mode="tree": {"text": f"mode={mode}"}
+    _fake_titles(monkeypatch, {1: "Chrome", 2: ""})
     monkeypatch.setattr(uia, "_u32", _U32(fg=1, owner_enabled=True))
     monkeypatch.setattr(uia, "_modal", lambda h: False)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
@@ -389,7 +422,7 @@ def test_resolve_redirects_a_blocked_target_to_its_modal_dialog(monkeypatch):
     from winhands import uia
     owner, picker = _Win(1, "Chrome"), _Win(2, "Abrir", "#32770")
     d = object.__new__(uia.Desk)
-    d.win, d.deny = owner, []
+    d.win, d.deny, d.ghosts = owner, [], {}
     d._alive = lambda w: True
     d.auto = type("A", (), {"ControlFromHandle": lambda s, h: {1: owner, 2: picker}[h]})()
     monkeypatch.setattr(uia, "_dialog_of", lambda h: 2 if h == 1 else None)
