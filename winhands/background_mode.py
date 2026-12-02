@@ -520,6 +520,13 @@ def _posted_session(hwnd, pid, ticks, reason, process_wide=False):
     return PostedSession(hwnd, expected_pid=pid, expected_start_ticks=ticks, reason=reason)
 
 
+def isolation_refused(error):
+    """The target refused or never acknowledged arming the isolation filter: the posted route survives that. An
+    explicit incompatibility (DirectInput, ...) still fails closed: posted messages would not reach it either."""
+    return (isinstance(error, BackgroundRemoteError) and error.code not in ('paused', 'invalid_argument')
+            and 'incompatible' not in str(error).lower())
+
+
 def _attach_window(host, hwnd):
     """Own native lease first (robust private cursor/keyboard/focus); when the native host is missing or this
     window/process refuses it, the posted-message route keeps the window usable in the background."""
@@ -541,7 +548,19 @@ def _attach_window(host, hwnd):
             session._closed = session._failed = True  # the host disposed the lease; a close would poison it
             session = None
             return _posted_session(hwnd, pid, ticks, f'native attach refused: {error}')
-        _arm_stage_b(session, attach_result)
+        try:
+            _arm_stage_b(session, attach_result)
+        except BackgroundRemoteError as error:
+            if not isolation_refused(error):
+                raise
+            # The lease attached but the target refused its isolation filter (a modal dialog holds the input, or an
+            # earlier rejection left the DLL inert in that process): stop the host like a mid-session rejection
+            # and give the whole process the posted route instead of failing the activation.
+            session._closed = session._failed = True
+            session = None
+            why = f'native isolation refused: {error}'
+            _stop_native_host(why)
+            return _posted_session(hwnd, pid, ticks, why, process_wide=True)
         if identify(int(hwnd)) != (pid, ticks) or not _check_pin(hwnd):
             raise RuntimeError('Target process or window generation changed during activation')
         return session
@@ -627,6 +646,43 @@ def prune_closed():
         return True
 
 
+def _stop_native_host(reason, failed=None):
+    """Stop the own native host (owner death disarms the DLL in every target, so an inert DLL's isolation filter
+    stops swallowing the user's keys) and move every native lease to the posted route. `failed` is the lease the
+    target refused: its whole process takes the posted route. Returns the keys/buttons still held on it."""
+    host = _state['host']
+    if host is not None:
+        try:
+            host._poison(f'native input rejected; posted route takes over: {reason}')
+        except Exception:
+            pass
+        _state['host'], _state['leftover'] = None, host
+        time.sleep(0.15)  # the DLL notices its owner died on its 100 ms timer
+    from .background_actions import _held
+    replay = []
+    for h, old in list(_state['sessions'].items()):
+        if getattr(old, 'route', 'native') == 'posted':
+            continue
+        old._closed = old._failed = True  # its host is gone: nothing left to close
+        is_failed = old is failed
+        new = _posted_session(h, old.identity.target_pid, old.identity.start_ticks,
+                              f'native input rejected: {reason}' if is_failed else 'native host stopped after another target failed',
+                              process_wide=is_failed)
+        new._epoch = getattr(old, '_epoch', 0)
+        _state['sessions'][h] = new
+        held = _held.pop(old.identity.session, [])
+        if is_failed:
+            replay = held
+        elif held:
+            for method, ident in held:  # never leave another target's keys down
+                try:
+                    new.request('key' if method == 'key' else 'button',
+                                {'vkey': ident, 'action': 'up'} if method == 'key' else {'button': ident, 'action': 'up'})
+                except Exception:
+                    pass
+    return replay
+
+
 def degrade_to_posted(session, reason):
     """A native input was rejected mid-session. The DLL then stays loaded and inert in that process, and its
     physical-isolation filter would keep swallowing every key (the user's too) until its owner dies: stop the own
@@ -637,36 +693,7 @@ def degrade_to_posted(session, reason):
         cur = _state['sessions'].get(hwnd)
         if cur is not None and cur is not session and getattr(cur, 'route', None) == 'posted':
             return cur
-        host = _state['host']
-        if host is not None:
-            try:
-                host._poison(f'native input rejected; posted route takes over: {reason}')
-            except Exception:
-                pass
-            _state['host'], _state['leftover'] = None, host
-            time.sleep(0.15)  # the DLL notices its owner died on its 100 ms timer
-        from .background_actions import _held
-        replay = []
-        for h, old in list(_state['sessions'].items()):
-            if getattr(old, 'route', 'native') == 'posted':
-                continue
-            old._closed = old._failed = True  # its host is gone: nothing left to close
-            failed = old is session
-            new = _posted_session(h, old.identity.target_pid, old.identity.start_ticks,
-                                  f'native input rejected: {reason}' if failed else 'native host stopped after another target failed',
-                                  process_wide=failed)
-            new._epoch = getattr(old, '_epoch', 0)
-            _state['sessions'][h] = new
-            held = _held.pop(old.identity.session, [])
-            if failed:
-                replay = held
-            elif held:
-                for method, ident in held:  # never leave another target's keys down
-                    try:
-                        new.request('key' if method == 'key' else 'button',
-                                    {'vkey': ident, 'action': 'up'} if method == 'key' else {'button': ident, 'action': 'up'})
-                    except Exception:
-                        pass
+        replay = _stop_native_host(reason, failed=session)
         posted = _state['sessions'][hwnd]
         for method, ident in replay:
             if method == 'key':
@@ -674,6 +701,7 @@ def degrade_to_posted(session, reason):
             elif method == 'button':
                 posted.request('button', {'button': ident, 'action': 'down'})
         if replay:
+            from .background_actions import _held
             _held[posted.identity.session] = list(replay)
         _state['problem'] = None
         return posted

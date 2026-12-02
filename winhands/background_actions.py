@@ -199,6 +199,7 @@ def _native_chord(session, specs, times, hold, gap):
                                                        expected_start_ticks=session.identity.start_ticks,
                                                        reason='chord on a native lease')
     snapshot = background_capture._published.get(session.identity.session)
+    degraded = False
     with mode._pause_lock:
         session.pause()
         try:
@@ -217,8 +218,20 @@ def _native_chord(session, specs, times, hold, gap):
                     time.sleep(gap)
             time.sleep(.05)  # the target drains the posted chord while the hooks still pass through
         finally:
-            result = session.resume()
-            mode._arm_stage_b(session, result)
+            try:
+                result = session.resume()
+                mode._arm_stage_b(session, result)
+            except Exception as error:
+                # A chord that opens a modal dialog (Ctrl+S on a new file, Ctrl+O; Ctrl+A is "Abrir" in Spanish
+                # Notepad) already landed, but the target then refuses the lease's isolation filter. Keep the
+                # window usable on the posted route instead of failing the whole session.
+                if not (_degradable(error) and 'incompatible' not in str(error).lower()):
+                    raise
+                mode.degrade_to_posted(session, f'after chord: {type(error).__name__}: {error}')
+                degraded = True
+    if degraded:  # the old lease's observation does not carry over; the posted session needs none to act
+        _last_action[0] = time.monotonic()
+        return
     if snapshot is not None:
         background_capture._published[session.identity.session] = replace(snapshot, epoch=session._epoch)
     _last_action[0] = time.monotonic()

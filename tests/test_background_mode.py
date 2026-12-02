@@ -315,6 +315,8 @@ mode = sys.argv[1]
 LEASE = 'a' * 32
 active_rf = {'mode': 'disabled', 'active': False, 'supported': True, 'physicalFilter': 'disabled',
              'enabled': False, 'filterDisabled': True, 'subclassInstalled': False, 'faulted': False}
+REFUSED = 'Target attachment rejected input or focus/raw delivery failed; outcome unknown; no automatic retry'
+arms = 0
 for line in sys.stdin:
     req = json.loads(line)
     ident, method, params = req['id'], req['method'], req.get('params', {})
@@ -328,6 +330,11 @@ for line in sys.stdin:
     elif method == 'raw_filter':
         if mode == 'unsupported' and params.get('enabled'):
             sys.stdout.write(json.dumps({'id': ident, 'error': {'code': 'native_error', 'message': 'Physical isolation incompatible (directinput-unsupported); no silent shared fallback'}}) + '\n')
+            sys.stdout.flush()
+            continue
+        arms += bool(params.get('enabled'))
+        if params.get('enabled') and (mode == 'refused' or mode == 'refused_after_resume' and arms > 1):
+            sys.stdout.write(json.dumps({'id': ident, 'error': {'code': 'native_error', 'message': REFUSED}}) + '\n')
             sys.stdout.flush()
             continue
         en = bool(params.get('enabled'))
@@ -415,6 +422,62 @@ def test_stage_b_incompatibility_fails_closed_and_stays_disarmed(tmp_path, monke
     assert status['mode'] == 'disarmed' and status['targets'] == [] and 'incompatible' in status['lastProblem']
     assert background_mode._state['pins'] == {} and background_mode._state['host'] is None
     background_mode.input_mode('normal')
+
+
+def _stage_b_lab(tmp_path, monkeypatch, host_mode):
+    from types import SimpleNamespace
+    from winhands import overlay
+    script = tmp_path / 'stage_b_refused.py'
+    script.write_text(STAGE_B_LIFECYCLE_HOST, encoding='utf8')
+    fake_ov = SimpleNamespace(show_target=lambda hwnd, **kw: None, set_provider=lambda p: None, hide=lambda: None)
+    monkeypatch.setattr(overlay, 'window_overlay', lambda: fake_ov, raising=False)
+    monkeypatch.setattr(background_mode, 'identify', lambda hwnd: (456, '789'))
+    monkeypatch.setattr(background_mode, '_pin', lambda hwnd: None)
+    monkeypatch.setattr(background_mode, '_check_pin', lambda hwnd: True)
+    monkeypatch.setattr(background_mode, 'PauseHotkey', lambda cb: PauseHotkey(cb, vk=0x87, modifiers=UNLIKELY))
+    monkeypatch.setitem(background_mode._state, 'posted_pids', set())
+    monkeypatch.setitem(background_mode._state, 'fallbacks', {})
+    monkeypatch.setenv('WINHANDS_NATIVE_HOST', r'C:\lab\BackgroundMouse.exe')
+    monkeypatch.setattr(background_mode, 'NativeHost', lambda path, *, timeout=5: _JsonLineProcess([sys.executable, str(script), host_mode], timeout=timeout))
+
+
+def test_stage_b_refusal_on_attach_takes_the_posted_route(tmp_path, monkeypatch):
+    # A target that refuses the isolation filter (a modal dialog up, or the DLL left inert there by an earlier
+    # rejection) must not fail the whole activation: the process takes the posted route.
+    _stage_b_lab(tmp_path, monkeypatch, 'refused')
+    try:
+        status = background_mode.input_mode('background', targets=[123])
+        assert status['mode'] == 'background' and status['state'] == 'ACTIVE' and status['route'] == 'posted'
+        assert 'isolation refused' in background_mode._state['sessions']['123'].reason
+        assert (456, '789') in background_mode._state['posted_pids']
+        assert background_mode._state['host'] is None  # the host stopped, so an inert DLL disarms its filter
+    finally:
+        background_mode.input_mode('normal')
+
+
+def test_chord_that_breaks_the_lease_degrades_to_posted_instead_of_failing(tmp_path, monkeypatch):
+    # Ctrl+A in Spanish Notepad ("Abrir") opens a modal dialog: the chord lands, then re-arming the filter on
+    # resume is refused. The window must stay usable on the posted route, not leave the session broken.
+    from types import SimpleNamespace
+    from winhands import background_actions as actions
+    _stage_b_lab(tmp_path, monkeypatch, 'refused_after_resume')
+    sent = []
+    helper = SimpleNamespace(identity=SimpleNamespace(target_pid=456), _state=None,
+                             request=lambda method, params: sent.append((method, params['vkey'], params['action'])))
+    monkeypatch.setitem(actions._chord_helpers, '123', helper)
+    try:
+        background_mode.input_mode('background', targets=[123])
+        session = background_mode._state['sessions']['123']
+        assert background_mode.input_status()['route'] == 'native'
+        with background_mode._lifecycle:  # as press() holds it through _action()
+            actions._native_chord(session, [(0x11, False), (0x41, False)], 1, 0, 0)
+        assert sent == [('key', 0x11, 'down'), ('key', 0x41, 'down'), ('key', 0x41, 'up'), ('key', 0x11, 'up')]
+        current = background_mode._state['sessions']['123']
+        assert current.route == 'posted' and current.state == 'ACTIVE' and 'after chord' in current.reason
+        assert (456, '789') in background_mode._state['posted_pids'] and background_mode._state['host'] is None
+        assert background_mode.input_status()['mode'] == 'background'
+    finally:
+        background_mode.input_mode('normal')
 
 
 def test_derive_physical_isolation_reports_unsupported_honestly():
