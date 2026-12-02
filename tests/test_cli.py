@@ -214,3 +214,14 @@ def test_main_exo_runs_the_widget_or_makes_shortcuts(monkeypatch):
     monkeypatch.setattr(app, "main", lambda: seen.append("app"))
     assert cli.main(["exo", "--shortcut"]) == 0 and cli.main(["exo"]) == 0
     assert seen == ["shortcut", "app"]
+
+
+def test_server_starts_when_a_winhands_folder_shadows_the_package(tmp_path):
+    """MCP clients launch `python -m winhands` in the session's folder; D:/Workspace holds the repo folder `winhands`,
+    which Python then imports as a namespace package (no __init__.py run). The CLI must not need __init__ to start."""
+    import subprocess, sys
+    (tmp_path / "winhands").mkdir()
+    r = subprocess.run([sys.executable, "-m", "winhands", "--version"], cwd=tmp_path, capture_output=True, text=True,
+                       timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.startswith("winhands ")

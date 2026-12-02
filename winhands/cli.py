@@ -6,7 +6,17 @@ No arguments: run the MCP stdio server (what MCP clients launch; argparse is nev
 import json, pathlib, shutil, subprocess, sys
 from importlib import resources
 
-from . import __version__
+
+def _version():
+    """Read here, not imported at the top: a folder named `winhands` in the working directory (the repo checked
+    out next to the session, e.g. D:/Workspace/winhands) shadows the package as a namespace that never runs
+    __init__.py, and a top-level `from . import __version__` then kills the MCP server before it starts."""
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version("winhands")
+    except PackageNotFoundError:
+        return "unknown"
+
 
 SKILL_PARTS = (".claude", "skills", "winhands")
 
@@ -131,7 +141,7 @@ def main(argv=None, serve=None):
     e.add_argument("--shortcut", action="store_true", help="create Start Menu and Desktop shortcuts instead")
     a = p.parse_args(argv)
     if a.version:
-        print(f"winhands {__version__}")
+        print(f"winhands {_version()}")
         return 0
     if a.cmd == "setup":
         return setup(remove=a.remove, dry_run=a.dry_run)
