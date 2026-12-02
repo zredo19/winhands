@@ -26,6 +26,9 @@ for _f, _a, _r in (
     (_u32.AttachThreadInput, (W.DWORD, W.DWORD, W.BOOL), W.BOOL),
     (_u32.GetKeyboardState, (ctypes.POINTER(ctypes.c_ubyte),), W.BOOL),
     (_u32.SetKeyboardState, (ctypes.POINTER(ctypes.c_ubyte),), W.BOOL),
+    (_u32.SendMessageTimeoutW, (W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, ctypes.POINTER(ctypes.c_size_t)),
+     W.LPARAM),
+    (_u32.GetDlgItem, (W.HWND, ctypes.c_int), W.HWND),
     (_k32.GetCurrentThreadId, (), W.DWORD),
 ):
     _f.argtypes, _f.restype = _a, _r
@@ -392,6 +395,16 @@ def _vk_of(k):
     raise ValueError(f"unknown key {k!r}")
 
 
+def _dialog_default(h):
+    """Enter in a Win32 dialog (#32770: Open/Save, message boxes). Dialogs take Enter through IsDialogMessage,
+    which ignores posted keys, so post what Enter would send: WM_COMMAND of the default button (DM_GETDEFID),
+    IDOK when the dialog names none."""
+    res = ctypes.c_size_t(0)
+    ok = _u32.SendMessageTimeoutW(h, 0x0400, 0, 0, 0x0002, 200, ctypes.byref(res))  # DM_GETDEFID, SMTO_ABORTIFHUNG
+    cid = res.value & 0xFFFF if ok and (res.value >> 16) & 0xFFFF == 0x534B else 1  # DC_HASDEFID, else IDOK
+    _u32.PostMessageW(h, 0x0111, cid, _u32.GetDlgItem(h, cid) or 0)  # WM_COMMAND(id, BN_CLICKED), button hwnd
+
+
 def vkey(spec, times=1, hwnd=None):
     """Send key or shortcut ('enter', 'ctrl+t', 'ctrl+w', 'pgdn', etc.) directly to the target window
     in the background via PostMessageW (+ AttachThreadInput/SetKeyboardState for modifiers)."""
@@ -401,9 +414,13 @@ def vkey(spec, times=1, hwnd=None):
     h = _resolve_hwnd_at(hwnd=hwnd)
     if not h:
         return
-    ch = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
     parts = [p.strip() for p in spec.split("+")] if isinstance(spec, str) else [spec]
     mods, main_k = parts[:-1], parts[-1]
+    if not mods and isinstance(main_k, str) and main_k.lower() in ("enter", "return") and _class_name(h) == "#32770":
+        for _ in range(times):
+            _dialog_default(h)
+        return
+    ch = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
     vk, sc = _vk_of(main_k)
     ext = (1 << 24) if sc > 0xFF else 0
     sc_b = (sc & 0xFF) << 16

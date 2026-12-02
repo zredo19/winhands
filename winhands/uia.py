@@ -5,7 +5,7 @@ the control view and on-screen elements); pure functions prune, collapse and ren
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
 live element and fails closed (StaleTarget) if it vanished or changed.
 """
-import ctypes, logging, os, re, subprocess, time
+import ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, time
 
 from . import inputs
 
@@ -340,6 +340,113 @@ class _WP(ctypes.Structure):
                 ("ptMin", ctypes.wintypes.POINT), ("ptMax", ctypes.wintypes.POINT), ("rcNorm", ctypes.wintypes.RECT)]
 
 
+# classic Win32 menus (menu()): a private user32 so these argtypes never clash with windll.user32 users
+_mu = ctypes.WinDLL("user32", use_last_error=True)
+_W = ctypes.wintypes
+for _f, _a, _r in ((_mu.GetMenu, (_W.HWND,), _W.HMENU), (_mu.GetSubMenu, (_W.HMENU, ctypes.c_int), _W.HMENU),
+                   (_mu.GetMenuItemCount, (_W.HMENU,), ctypes.c_int),
+                   (_mu.GetMenuItemID, (_W.HMENU, ctypes.c_int), _W.UINT),
+                   (_mu.GetMenuStringW, (_W.HMENU, _W.UINT, _W.LPWSTR, ctypes.c_int, _W.UINT), ctypes.c_int),
+                   (_mu.PostMessageW, (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM), _W.BOOL)):
+    _f.argtypes, _f.restype = _a, _r
+
+
+def _menu_text(t):
+    """Menu item text as people say it: no '&' mnemonic, no shortcut after the tab, no trailing '...', any case."""
+    return t.split("\t")[0].replace("&", "").strip().rstrip(".…").lower()
+
+
+# ---------- ghost journal: windows a killed winhands left off-screen get their place back ----------
+
+_GHOST_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home()) / "winhands"
+
+
+def _ghost_file(pid=None):
+    return _GHOST_DIR / f"ghosts-{pid or os.getpid()}.json"
+
+
+def _alive_pid(pid):
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+    finally:
+        k.CloseHandle(h)
+
+
+def _wp_row(wp):
+    return [wp.flags, wp.showCmd, wp.ptMin.x, wp.ptMin.y, wp.ptMax.x, wp.ptMax.y,
+            wp.rcNorm.left, wp.rcNorm.top, wp.rcNorm.right, wp.rcNorm.bottom]
+
+
+class GhostBook(dict):
+    """hwnd -> original WINDOWPLACEMENT of the windows parked off-screen, mirrored to a file per process: if this
+    server dies mid-run (session closed, crash), the next winhands puts those windows back (recover_ghosts)."""
+
+    def _save(self):
+        try:
+            if self:
+                _GHOST_DIR.mkdir(parents=True, exist_ok=True)
+                _ghost_file().write_text(json.dumps({str(h): _wp_row(wp) for h, wp in self.items()
+                                                     if isinstance(wp, _WP)}), encoding="utf-8")
+            else:
+                _ghost_file().unlink(missing_ok=True)
+        except OSError:
+            pass  # the journal is a safety net: never break an action over it
+
+    def __setitem__(self, h, wp):
+        super().__setitem__(h, wp)
+        self._save()
+
+    def __delitem__(self, h):
+        super().__delitem__(h)
+        self._save()
+
+    def pop(self, h, *default):
+        had = h in self
+        out = super().pop(h, *default)
+        if had:
+            self._save()
+        return out
+
+
+def recover_ghosts():
+    """Put back the windows that a dead winhands left parked off-screen at (-16000, 0), minimized where they were.
+    A window the user already moved back on screen is left alone. Returns how many were restored."""
+    n = 0
+    for f in _GHOST_DIR.glob("ghosts-*.json"):
+        try:
+            pid = int(f.stem.split("-", 1)[1])
+        except ValueError:
+            continue
+        if pid == os.getpid() or _alive_pid(pid):
+            continue
+        try:
+            rows = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rows = {}
+        for hs, v in rows.items():
+            h = int(hs)
+            r = ctypes.wintypes.RECT()
+            if not _u32.IsWindow(h) or not _u32.GetWindowRect(h, ctypes.byref(r)) or r.left > -15000:
+                continue
+            P = ctypes.wintypes.POINT
+            wp = _WP(ctypes.sizeof(_WP), v[0], 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
+            _u32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE: back to the taskbar, never steals focus
+            _u32.SetWindowPlacement(h, ctypes.byref(wp))
+            try:
+                _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(0)), 4)  # uncloak
+                _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(0)), 4)   # animations back on
+            except Exception:
+                pass
+            n += 1
+        f.unlink(missing_ok=True)
+    return n
+
+
 class Desk:
     def __init__(self, deny=()):
         import uiautomation as auto
@@ -349,7 +456,7 @@ class Desk:
         self.last = {}          # hwnd -> {id: line} at last observe (diff baseline)
         self.flat = {}          # hwnd -> nodes of the latest snapshot (find() cache)
         self.canvas = {}        # hwnd -> canvas-like at the latest observe (after_action skips its diff)
-        self.ghosts = {}        # hwnd -> original _WP (WINDOWPLACEMENT) for minimized windows kept active off-screen
+        self.ghosts = GhostBook()  # hwnd -> original _WP (WINDOWPLACEMENT) for minimized windows kept active off-screen
         self.win = None         # current target window (uiautomation Control)
         self.before = set()     # top-level windows before the current action
         self.hidden = set()     # our own overlay windows
@@ -1042,6 +1149,44 @@ class Desk:
             return
         self._front()
         inputs.press(spec, times)
+
+    def menu(self, *path, target=None):
+        """Run a classic Win32 menu command by its item names, e.g. menu("Archivo", "Abrir..."): reads the window's
+        menu bar and posts WM_COMMAND, so it needs no focus, no visible menu and no locale-dependent shortcut
+        (works on a covered or minimized window). Names match ignoring '&', the shortcut text and case (a prefix
+        is enough). Returns the command text. Raises LookupError when the window has no such menu."""
+        if not path:
+            raise ValueError('menu() needs the item names, e.g. menu("File", "Open...")')
+        h = self.resolve(target).NativeWindowHandle
+        menu, item_id, label = _mu.GetMenu(h), None, ""
+        if not menu:
+            raise LookupError(f"window {h} has no classic menu bar; use click(name=..., role='menu item')")
+        for depth, want in enumerate(path):
+            want_c = _menu_text(want)
+            items = []
+            for i in range(_mu.GetMenuItemCount(menu)):
+                buf = ctypes.create_unicode_buffer(256)
+                _mu.GetMenuStringW(menu, i, buf, 256, 0x400)  # MF_BYPOSITION
+                items.append((i, buf.value))
+            hit = (next((x for x in items if _menu_text(x[1]) == want_c), None)
+                   or next((x for x in items if want_c and _menu_text(x[1]).startswith(want_c)), None))
+            if hit is None:
+                raise LookupError(f"no menu item {want!r}; items: {[_menu_text(t) for _, t in items if t]}")
+            label = hit[1]
+            if depth < len(path) - 1:
+                menu = _mu.GetSubMenu(menu, hit[0])
+                if not menu:
+                    raise LookupError(f"menu item {want!r} has no submenu")
+            else:
+                item_id = _mu.GetMenuItemID(menu, hit[0])
+                if item_id in (0, 0xFFFFFFFF):
+                    raise LookupError(f"menu item {want!r} opens a submenu; name its item too")
+        if risky(_menu_text(label)) and not self.confirmed:
+            raise GuardBlocked(f"menu {label!r} is risky: ask the user, then run(..., confirm=True)")
+        self.acted = True
+        if not _mu.PostMessageW(h, 0x0111, item_id, 0):  # WM_COMMAND, as the menu itself would send
+            raise RuntimeError(f"could not post the menu command to window {h}")
+        return _menu_text(label)
 
     def scroll(self, id=None, dir="down", n=3, name=None, role=None, real=False):
         self.acted = True

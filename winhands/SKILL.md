@@ -46,6 +46,9 @@ show()                                    # attach a screenshot to this result
 ```
 - Tree targets: `click(id|name=,role=)` (Invoke when available, works in background), `type(text, id=)`
   (SetValue when settable), `set_value`, `action(id, "expand"|"toggle"|"select"|...)`, `key("ctrl+s")`.
+- Classic Win32 menus (Notepad, Paint, MMC, old apps): `menu("Archivo", "Abrir...")` posts the menu command
+  (WM_COMMAND): no focus, no visible menu, no shortcut that may differ by language; works covered or minimized.
+  Names ignore `&`, case and the trailing `...`; a prefix is enough. `LookupError` lists the items it saw.
 - Pixels: `click_at(x, y)`, `drag(path)`, `click_xy(x, y, shot=id)` (image coords of a shot), `click_text("Play")`.
 - Launchers / slow apps: `wait_window(title=..., exe=...)` blocks until the window exists and targets it.
 - Signatures: `focus(target=None, hwnd=None, title=None)`; `show(what=None, max_edge=1280, grid=False, caption="",
@@ -121,5 +124,7 @@ show()                                    # attach a screenshot to this result
   history dropdown). Folder first (Enter navigates), then the file names (several: `"a.png" "b.png"`):
   `i = find(role="edit", name="Nombre:", raw=True)[0]; type(r"C:\path\folder", id=i); key("enter")` →
   `type('"a.png" "b.png"', id=i); key("enter")` → "target window closed" in the state = files accepted.
+  In a Win32 dialog `key("enter")` presses its default button (Abrir/Guardar/Aceptar) directly: dialogs ignore
+  a background Enter key.
 - Multi-monitor: screen coords can be negative (a monitor left of the primary, e.g. `[-1929,-9,9,1029]`); `region`,
   `click_at` and shots use those virtual-desktop coords (a shot reports its screen box).

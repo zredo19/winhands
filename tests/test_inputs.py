@@ -92,3 +92,37 @@ def test_where_follows_the_latest_real_input_then_the_target(monkeypatch):
     assert inputs.where(target=5, since=90.0) == 77                    # typed: the foreground window, even long after
     assert inputs.where(target=5, since=120.0) == 5                    # no input yet in this run: the target window
     assert inputs.where(target=None, since=120.0) == 77
+
+
+def _dialog_fakes(monkeypatch, defid):
+    """vkey on a Win32 dialog (#32770) with a fake user32: DM_GETDEFID answers `defid` (None = no default)."""
+    from types import SimpleNamespace
+    posted = []
+
+    def send_timeout(h, msg, wp, lp, flags, ms, res):
+        assert msg == 0x0400  # DM_GETDEFID
+        if defid is None:
+            return 1
+        res._obj.value = (0x534B << 16) | defid  # DC_HASDEFID
+        return 1
+    fake = SimpleNamespace(SendMessageTimeoutW=send_timeout, GetDlgItem=lambda h, i: 900 + i,
+                           PostMessageW=lambda h, m, wp, lp: posted.append((h, m, wp, lp)) or 1)
+    monkeypatch.setattr(inputs, "_u32", fake)
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: 42)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "#32770")
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+    return posted
+
+
+def test_enter_in_a_dialog_presses_its_default_button(monkeypatch):
+    posted = _dialog_fakes(monkeypatch, defid=6)  # IDYES of a Yes/No box
+    inputs.vkey("enter", hwnd=42)
+    assert posted == [(42, 0x0111, 6, 906)]       # WM_COMMAND(IDYES) from the Yes button
+
+
+def test_enter_in_a_dialog_without_default_sends_idok(monkeypatch):
+    posted = _dialog_fakes(monkeypatch, defid=None)
+    inputs.vkey("Enter", times=2, hwnd=42)
+    assert posted == [(42, 0x0111, 1, 901)] * 2
+

@@ -446,3 +446,104 @@ def test_foreground_info_reports_a_targeted_dialog_itself(monkeypatch):
     assert info["hwnd"] == 2 and "MISMATCH" not in uia.route_line(d._info(picker), info)
     d.win = _Win(1, "Chrome")                       # targeting the owner: the dialog still counts as it
     assert d.foreground_info()["hwnd"] == 1
+
+
+def _menu_desk(monkeypatch, bar):
+    """Desk whose target window has the classic menu `bar`: {"&Archivo": {"&Nuevo\tCtrl+N": 101, ...}}."""
+    from types import SimpleNamespace
+    from winhands import uia
+    menus, posted = {1: bar}, []
+
+    def handle(m):
+        menus[id(m)] = m
+        return id(m)
+
+    def items(hm):
+        return list(menus[hm].items())
+
+    def get_string(hm, i, buf, n, flags):
+        buf.value = items(hm)[i][0]
+        return len(buf.value)
+    fake = SimpleNamespace(
+        GetMenu=lambda h: 1, GetMenuItemCount=lambda hm: len(menus[hm]), GetMenuStringW=get_string,
+        GetSubMenu=lambda hm, i: handle(items(hm)[i][1]) if isinstance(items(hm)[i][1], dict) else 0,
+        GetMenuItemID=lambda hm, i: 0xFFFFFFFF if isinstance(items(hm)[i][1], dict) else items(hm)[i][1],
+        PostMessageW=lambda h, m, wp, lp: posted.append((h, m, wp, lp)) or 1)
+    monkeypatch.setattr(uia, "_mu", fake)
+    d = object.__new__(uia.Desk)
+    d.confirmed, d.acted = False, False
+    d.resolve = lambda target=None: SimpleNamespace(NativeWindowHandle=77)
+    return d, posted
+
+
+BAR = {"&Archivo": {"&Nuevo\tCtrl+N": 101, "&Abrir...\tCtrl+A": 102, "&Eliminar": 103},
+       "&Edición": {"&Deshacer\tCtrl+Z": 201}}
+
+
+def test_menu_posts_the_command_of_the_named_item(monkeypatch):
+    d, posted = _menu_desk(monkeypatch, BAR)
+    assert d.menu("Archivo", "Abrir...") == "abrir"
+    assert posted == [(77, 0x0111, 102, 0)] and d.acted
+
+
+def test_menu_matches_a_prefix_ignoring_case_and_mnemonics(monkeypatch):
+    d, posted = _menu_desk(monkeypatch, BAR)
+    d.menu("edic", "DESHACER")
+    assert posted == [(77, 0x0111, 201, 0)]
+
+
+def test_menu_lists_the_items_it_saw_when_one_is_missing(monkeypatch):
+    import pytest
+    d, posted = _menu_desk(monkeypatch, BAR)
+    with pytest.raises(LookupError, match="abrir"):
+        d.menu("Archivo", "Guardar")
+    with pytest.raises(LookupError, match="submenu"):
+        d.menu("Archivo")
+    assert posted == []
+
+
+def test_risky_menu_needs_confirm(monkeypatch):
+    import pytest
+    from winhands import uia
+    d, posted = _menu_desk(monkeypatch, BAR)
+    with pytest.raises(uia.GuardBlocked):
+        d.menu("Archivo", "Eliminar")
+    d.confirmed = True
+    d.menu("Archivo", "Eliminar")
+    assert posted == [(77, 0x0111, 103, 0)]
+
+
+def test_ghost_book_mirrors_parked_windows_to_a_file(monkeypatch, tmp_path):
+    from winhands import uia
+    monkeypatch.setattr(uia, "_GHOST_DIR", tmp_path)
+    book = uia.GhostBook()
+    wp = uia._WP(uia.ctypes.sizeof(uia._WP), 2, 2)
+    wp.rcNorm.left, wp.rcNorm.top, wp.rcNorm.right, wp.rcNorm.bottom = 10, 20, 810, 620
+    book[5] = wp
+    saved = uia.json.loads(uia._ghost_file().read_text(encoding="utf-8"))
+    assert saved == {"5": [2, 2, 0, 0, 0, 0, 10, 20, 810, 620]}
+    book.pop(5, None)
+    assert not uia._ghost_file().exists()
+
+
+def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from winhands import uia
+    monkeypatch.setattr(uia, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(uia, "_alive_pid", lambda pid: pid == 222)
+    left = {5: -16000, 6: 100, 7: -16000}  # 6 was already moved back by the user; 7 belongs to a live winhands
+    placed = []
+
+    def rect(h, r):
+        r._obj.left = left[h]
+        return 1
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetWindowRect=rect,
+                                                       ShowWindow=lambda h, c: 1,
+                                                       SetWindowPlacement=lambda h, wp: placed.append(h) or 1))
+    monkeypatch.setattr(uia, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    row = [0, 2, 0, 0, 0, 0, 10, 20, 810, 620]
+    (tmp_path / "ghosts-111.json").write_text(uia.json.dumps({"5": row, "6": row}), encoding="utf-8")
+    (tmp_path / "ghosts-222.json").write_text(uia.json.dumps({"7": row}), encoding="utf-8")
+    assert uia.recover_ghosts() == 1
+    assert placed == [5]
+    assert not (tmp_path / "ghosts-111.json").exists() and (tmp_path / "ghosts-222.json").exists()
