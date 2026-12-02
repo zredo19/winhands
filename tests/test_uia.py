@@ -552,13 +552,108 @@ def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, t
     def rect(h, r):
         r._obj.left = left[h]
         return 1
+    moved = []
     monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetWindowRect=rect,
                                                        ShowWindow=lambda h, c: 1,
-                                                       SetWindowPlacement=lambda h, wp: placed.append(h) or 1))
+                                                       SetWindowPlacement=lambda h, wp: placed.append(h) or 1,
+                                                       SetWindowPos=lambda h, *a: moved.append((h, a[1], a[2])) or 1))
+    monkeypatch.setattr(uia, "_owned_offscreen", lambda h: [9] if h == 5 else [])  # its parked "Guardar como"
     monkeypatch.setattr(uia, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     row = [0, 2, 0, 0, 0, 0, 10, 20, 810, 620]
     (tmp_path / "ghosts-111.json").write_text(uia.json.dumps({"5": row, "6": row}), encoding="utf-8")
     (tmp_path / "ghosts-222.json").write_text(uia.json.dumps({"7": row}), encoding="utf-8")
     assert uia.recover_ghosts() == 1
     assert placed == [5]
+    assert moved == [(9, 70, 80)]  # the dialog goes back on screen, near where its owner returns
     assert not (tmp_path / "ghosts-111.json").exists() and (tmp_path / "ghosts-222.json").exists()
+
+
+def test_window_entry_picks_the_original_browser_window():
+    from winhands.uia import window_entry
+    names = ["Nueva ventana", "PruebaUno y 1 pestaña más", "Correo - Outlook y 5 pestañas más"]
+    assert window_entry(names, "Correo - Outlook - Brave") == 2
+    assert window_entry(names, "PruebaUno - Brave") == 1
+    assert window_entry(["New window", "Inbox and 2 more tabs"], "Inbox - Google Chrome") == 0 + 1
+    assert window_entry(["Nueva ventana", "Un título muy largo que Chromium cort…"],
+                        "Un título muy largo que Chromium corta al final - Brave") == 1
+    assert window_entry(["Nueva ventana", "Solo"], "Otra cosa - Brave") == 1   # the only other window
+    assert window_entry(names, "Otra cosa - Brave") is None                    # ambiguous: do not guess
+    assert window_entry(["Nueva ventana"], "PruebaUno - Brave") is None
+
+
+
+def _parking_desk(monkeypatch, owner_enabled=False, cls="#32770", left=0):
+    from types import SimpleNamespace
+    from winhands import uia
+    moves = []
+
+    def rect(h, r):
+        r._obj.left, r._obj.top = (-16000, 0) if h == 1 else (left, 63)
+        return 1
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: 1, IsWindowEnabled=lambda h: owner_enabled, GetWindowRect=rect, IsWindow=lambda h: 1,
+        SetWindowPos=lambda h, after, x, y, *a: moves.append((h, x, y)) or 1))
+    monkeypatch.setattr(uia, "_class_name", lambda h: cls)
+    d = object.__new__(uia.Desk)
+    d.ghosts, d.parked = {1: object()}, {}
+    d._park_lock = uia.threading.Lock()
+    return d, moves
+
+
+def test_a_dialog_of_a_parked_window_is_moved_off_screen_and_back(monkeypatch):
+    d, moves = _parking_desk(monkeypatch)
+    d._park_dialog(2)                      # "Guardar como" showed at (0, 63) on the user's screen
+    assert moves == [(2, -15940, 60)] and d.parked == {2: (1, 0, 63)}
+    d._unpark(1)                           # the owner leaves the parking: the dialog goes back to (0, 63)
+    assert moves[-1] == (2, 0, 63) and d.parked == {}
+
+
+def test_only_dialogs_of_parked_windows_are_moved(monkeypatch):
+    d, moves = _parking_desk(monkeypatch, owner_enabled=True, cls="Chrome_WidgetWin_2")
+    d._park_dialog(2)                      # a menu / tooltip of the parked window: left alone
+    d.ghosts = {}
+    d._park_dialog(3)                      # owner not parked: left alone
+    assert moves == []
+
+
+def test_browser_action_maps_only_the_browsers_own_shortcuts():
+    from winhands.uia import browser_action
+    assert browser_action("ctrl+t") == ("button", "new_tab")
+    assert browser_action("Control+W") == ("close_tab", None)
+    assert browser_action("ctrl+shift+tab") == ("tab", "prev") and browser_action("ctrl+3") == ("tab", 2)
+    assert browser_action("ctrl+9") == ("tab", "last") and browser_action("f5") == ("button", "reload")
+    for page_key in ("ctrl+a", "ctrl+c", "ctrl+v", "ctrl+s", "enter", "ctrl+enter"):
+        assert browser_action(page_key) is None  # the page / web app handles these: they go as keys
+
+
+def _browser_desk(monkeypatch, exe="brave.exe"):
+    from types import SimpleNamespace
+    from winhands import uia
+    tree = n("window", "Brave", rect=(0, 0, 1000, 700), children=[
+        n("tab item", "Correo", rect=(0, 0, 200, 40), selected=False),
+        n("tab item", "Power Apps", rect=(200, 0, 400, 40), selected=True,
+          children=[n("button", "Cerrar", rect=(370, 10, 390, 30))]),
+        n("button", "Nueva pestaña", rect=(400, 0, 440, 40)),
+        n("button", "Volver a cargar", rect=(80, 50, 110, 80))])
+    clicks = []
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_exe", lambda pid: exe)
+    monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **k: clicks.append((x, y)))
+    d = object.__new__(uia.Desk)
+    d.ghosts, d._tree = {}, (lambda w, ghost=False: tree)
+    w = SimpleNamespace(NativeWindowHandle=5, ProcessId=1)
+    return d, w, clicks
+
+
+def test_browser_shortcuts_are_done_on_the_browsers_own_buttons(monkeypatch):
+    d, w, clicks = _browser_desk(monkeypatch)
+    assert d._browser_key(w, "ctrl+t") and clicks[-1] == (420, 20)    # "Nueva pestaña"
+    assert d._browser_key(w, "ctrl+w") and clicks[-1] == (380, 20)    # "Cerrar" of the selected tab
+    assert d._browser_key(w, "ctrl+tab") and clicks[-1] == (100, 20)  # next tab wraps to the first
+    assert d._browser_key(w, "ctrl+1") and clicks[-1] == (100, 20)
+    assert not d._browser_key(w, "ctrl+a") and len(clicks) == 4       # page keys are not touched
+
+
+def test_electron_apps_keep_their_shortcuts_as_keys(monkeypatch):
+    d, w, clicks = _browser_desk(monkeypatch, exe="Discord.exe")
+    assert not d._browser_key(w, "ctrl+t") and clicks == []

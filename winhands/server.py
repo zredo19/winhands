@@ -248,7 +248,7 @@ HOOKS = Hooks()
 # ---------- REPL ----------
 
 DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find",
-                "wait_for", "wait_window", "focus", "minimize", "app", "windows", "sh")
+                "wait_for", "wait_window", "focus", "minimize", "app", "windows", "sh", "reattach_tabs")
 INPUT_HELPERS = ("key_down", "key_up", "press", "hold", "type_keys", "move", "move_rel", "mouse_down",
                  "mouse_up", "click_at", "drag", "wheel", "vclick_at", "vmove", "vdrag", "vwheel",
                  "vkey", "vtext", "release_all", "cursor", "sleep")
@@ -396,12 +396,23 @@ def _exec(code, confirm):
     text = out.getvalue()
     if len(text) > 3000:
         text = text[:3000] + f"\n... [{len(text) - 3000} chars cut]"
+    tabs = ""
+    if d.detached and state["done"]:  # task over: the tabs click() moved out go back to the user's window
+        try:
+            tabs = d.reattach_tabs()
+        except Exception as e:
+            tabs = f"tabs: could not move them back ({e})"
+    elif d.detached:
+        tabs = (f"{len(d.detached)} browser tab(s) moved to their own minimized window so the user's tab never "
+                "changes; done() at the end moves them back")
     try:
         after = d.after_action()
     except Exception as e:
         after = f"(validate failed: {e})"
     finally:
         d.release_ghosts()
+    if tabs:
+        after += "\n" + (tabs if tabs.startswith("tabs:") else "tabs: " + tabs)
     try:
         route = d.route_note(t0)  # where the real input went: target vs actual foreground window
     except Exception as e:

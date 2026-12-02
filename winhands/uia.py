@@ -5,7 +5,7 @@ the control view and on-screen elements); pure functions prune, collapse and ren
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
 live element and fails closed (StaleTarget) if it vanished or changed.
 """
-import ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, time
+import ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, threading, time
 
 from . import inputs
 
@@ -356,6 +356,80 @@ def _menu_text(t):
     return t.split("\t")[0].replace("&", "").strip().rstrip(".…").lower()
 
 
+# ---------- dialogs of parked windows: keep them off the user's screen ----------
+
+_WINEVENTPROC = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_long,
+                                   ctypes.c_long, ctypes.c_uint, ctypes.c_uint)
+_mu.SetWinEventHook.argtypes = (_W.UINT, _W.UINT, _W.HMODULE, _WINEVENTPROC, _W.DWORD, _W.DWORD, _W.UINT)
+_mu.SetWinEventHook.restype = ctypes.c_void_p
+_mu.UnhookWinEvent.argtypes, _mu.UnhookWinEvent.restype = (ctypes.c_void_p,), _W.BOOL
+_mu.PostThreadMessageW.argtypes = (_W.DWORD, _W.UINT, _W.WPARAM, _W.LPARAM)
+
+
+class DialogParker:
+    """Windows puts every new dialog on a visible monitor, so a dialog opened by a parked window (Guardar como,
+    a message box) pops up on the user's screen. While there are parked windows, an out-of-context WinEvent hook
+    (EVENT_OBJECT_SHOW: no input hook, no DLL) hands each shown top-level window to on_show, which moves the
+    dialogs of parked owners off-screen next to them."""
+
+    def __init__(self, on_show):
+        self.on_show, self.thread, self.tid = on_show, None, None
+        self.ready = threading.Event()
+        self._proc = _WINEVENTPROC(self._event)  # kept alive: the hook calls it from its own thread
+
+    def _event(self, hook, event, hwnd, id_object, id_child, tid, ms):
+        if hwnd and id_object == 0 and id_child == 0:  # OBJID_WINDOW: the window itself
+            try:
+                self.on_show(hwnd)
+            except Exception:
+                pass
+
+    def running(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    def start(self):
+        if self.running():
+            return
+        self.ready.clear()
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-dialogs")
+        self.thread.start()
+        self.ready.wait(1)
+
+    def stop(self):
+        if self.running() and self.tid:
+            _mu.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT
+            self.thread.join(1)
+        self.thread = self.tid = None
+
+    def _loop(self):
+        msg = ctypes.wintypes.MSG()
+        _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # create the queue before tid is published
+        self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        hook = _mu.SetWinEventHook(0x8002, 0x8002, None, self._proc, 0, 0, 0x0002)  # SHOW; OUTOFCONTEXT|SKIPOWN
+        self.ready.set()
+        try:
+            while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _u32.TranslateMessage(ctypes.byref(msg))
+                _u32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if hook:
+                _mu.UnhookWinEvent(hook)
+
+
+def _owned_offscreen(owner):
+    """Top-level windows owned by `owner` that sit parked off-screen."""
+    out = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(h, _):
+        r = ctypes.wintypes.RECT()
+        if h != owner and _u32.GetAncestor(h, 3) == owner and _u32.GetWindowRect(h, ctypes.byref(r)) and r.left <= -15000:
+            out.append(h)
+        return True
+    _u32.EnumWindows(cb, None)
+    return out
+
+
 # ---------- ghost journal: windows a killed winhands left off-screen get their place back ----------
 
 _GHOST_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home()) / "winhands"
@@ -435,6 +509,8 @@ def recover_ghosts():
                 continue
             P = ctypes.wintypes.POINT
             wp = _WP(ctypes.sizeof(_WP), v[0], 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
+            for dlg in _owned_offscreen(h):  # its dialogs were parked too: on screen again when it is restored
+                _u32.SetWindowPos(dlg, 0, v[6] + 60, v[7] + 60, 0, 0, 0x0015)  # NOSIZE|NOZORDER|NOACTIVATE
             _u32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE: back to the taskbar, never steals focus
             _u32.SetWindowPlacement(h, ctypes.byref(wp))
             try:
@@ -445,6 +521,50 @@ def recover_ghosts():
             n += 1
         f.unlink(missing_ok=True)
     return n
+
+
+BROWSERS = {"brave.exe", "chrome.exe", "msedge.exe", "opera.exe", "vivaldi.exe", "chromium.exe", "thorium.exe"}
+_BTN = {"new_tab": ("nueva pestaña", "new tab"), "reload": ("volver a cargar", "reload"),
+        "back": ("volver", "back"), "forward": ("adelante", "forward"), "close": ("cerrar", "close")}
+
+
+def browser_action(spec):
+    """What a Chromium browser shortcut does, as ("button", key of _BTN) / ("tab", "next"|"prev"|index|"last") /
+    ("close_tab", None), or None for keys the page should get (ctrl+a/c/v, an app's own ctrl+s...)."""
+    k = "+".join(p.strip().lower().replace("control", "ctrl") for p in spec.split("+"))
+    if k in ("ctrl+t",):
+        return "button", "new_tab"
+    if k in ("ctrl+r", "f5"):
+        return "button", "reload"
+    if k == "alt+left":
+        return "button", "back"
+    if k == "alt+right":
+        return "button", "forward"
+    if k in ("ctrl+w", "ctrl+f4"):
+        return "close_tab", None
+    if k in ("ctrl+tab", "ctrl+pgdn"):
+        return "tab", "next"
+    if k in ("ctrl+shift+tab", "ctrl+pgup"):
+        return "tab", "prev"
+    if k == "ctrl+9":
+        return "tab", "last"
+    if len(k) == 6 and k.startswith("ctrl+") and k[5] in "12345678":
+        return "tab", int(k[5]) - 1
+    return None
+
+
+def window_entry(names, window_title):
+    """Index of the browser window titled window_title in Chromium's "Move tab to another window" submenu, whose
+    entries read "<active tab title> y 2 pestañas más" / "<title> and 2 more tabs" (long titles cut with '…'),
+    plus "Nueva ventana" / "New window". The only other window when the title does not settle it; else None."""
+    title = window_title.rsplit(" - ", 1)[0].strip()  # "Correo - Outlook - Brave" -> "Correo - Outlook"
+    short = lambda t: re.sub(r"\s+(y|and)\s+\d+\s+(pestañas?|more tabs?)(\s+más)?$", "", t).rstrip("…").strip()
+    others = [i for i, n in enumerate(names) if n.strip().lower() not in ("nueva ventana", "new window")]
+    hit = [i for i in others if title and short(names[i]) and (short(names[i]).startswith(title)
+                                                                or title.startswith(short(names[i])))]
+    if len(hit) == 1:
+        return hit[0]
+    return others[0] if len(others) == 1 else None
 
 
 class Desk:
@@ -463,6 +583,10 @@ class Desk:
         self.confirmed = False  # guardian: risky actions allowed for this run
         self.acted = False      # whether this run performed any UI action
         self.done_flag = False  # release ghosts after after_action() when done() was called
+        self.detached = {}      # hwnd of a tab click() moved to its own window -> {"orig": browser hwnd, "tab": name}
+        self.parked = {}        # dialog hwnd -> (parked owner, x, y on screen where Windows had put it)
+        self._park_lock = threading.Lock()
+        self.parker = DialogParker(self._park_dialog)
         self.last_ghost_use = 0.0
         self.stop = lambda: None
         self.ct = dict(auto.ControlTypeNames)
@@ -491,6 +615,8 @@ class Desk:
             return True
         if not _u32.IsIconic(h):
             return False
+        if getattr(self, "parker", None):
+            self.parker.start()  # before the owner shows: its dialogs show with it
         wp0 = self.ghosts.get(h)
         if not isinstance(wp0, _WP):
             wp0 = _WP(ctypes.sizeof(_WP))
@@ -518,6 +644,9 @@ class Desk:
         """Restore a ghost-minimized window to its exact original WINDOWPLACEMENT (re-minimized if minimize=True,
         or restored/maximized onto its original monitor if minimize=False)."""
         wp0 = self.ghosts.pop(h, None)
+        self._unpark(h)
+        if not self.ghosts and getattr(self, "parker", None):
+            self.parker.stop()
         if wp0 is None or not _u32.IsWindow(h):
             return
         if not isinstance(wp0, _WP):
@@ -538,6 +667,34 @@ class Desk:
             _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(0)), 4)
         except Exception:
             pass
+
+    def _park_dialog(self, h):
+        """A window just showed: if it is a dialog of a parked window, move it off-screen next to its owner."""
+        owner = _u32.GetAncestor(h, 3)  # GA_ROOTOWNER: a confirm box owned by a file dialog counts too
+        if not owner or owner == h or owner not in self.ghosts:
+            return
+        if _class_name(h) != "#32770" and _u32.IsWindowEnabled(owner):
+            return  # menus, tooltips, tool windows stay: only Win32 dialogs and windows that block their owner
+        r, o = ctypes.wintypes.RECT(), ctypes.wintypes.RECT()
+        if not _u32.GetWindowRect(h, ctypes.byref(r)) or r.left <= -15000:
+            return
+        if not _u32.GetWindowRect(owner, ctypes.byref(o)):
+            return
+        with self._park_lock:
+            self.parked.setdefault(h, (owner, r.left, r.top))
+        _u32.SetWindowPos(h, 0, o.left + 60, o.top + 60, 0, 0, 0x0015)  # SWP_NOSIZE|NOZORDER|NOACTIVATE
+
+    def _unpark(self, owner):
+        """Put the dialogs of `owner` back where Windows had placed them (the owner leaves the parking)."""
+        if not getattr(self, "parked", None):
+            return
+        with self._park_lock:
+            mine = [(d, x, y) for d, (o, x, y) in self.parked.items() if o == owner or not _u32.IsWindow(d)]
+            for d, _, _ in mine:
+                self.parked.pop(d, None)
+        for d, x, y in mine:
+            if _u32.IsWindow(d):
+                _u32.SetWindowPos(d, 0, x, y, 0, 0, 0x0015)
 
     def check_ghosts(self):
         """Prune closed windows from ghosts."""
@@ -647,6 +804,8 @@ class Desk:
             dlg = _dialog_of(w.NativeWindowHandle)
             if not dlg:
                 break
+            if getattr(self, "parker", None) and self.parker.running():
+                self._park_dialog(dlg)  # already showing when its owner was parked, or missed by the hook
             w = self.auto.ControlFromHandle(dlg)
         self._guard(w)
         self.ensure_ghost(w.NativeWindowHandle)
@@ -983,6 +1142,7 @@ class Desk:
             wp0.flags |= 2
         wp0.showCmd = 2
         self.ghosts[h_new] = wp0
+        self.detached[h_new] = {"orig": h, "tab": rec["name"]}  # reattach_tabs() moves it back on done()
         _u32.ShowWindow(h_new, 6)  # SW_MINIMIZE: hands foreground right back to user's window
         self.ensure_ghost(h_new)
         w_new = self.auto.ControlFromHandle(h_new)
@@ -990,6 +1150,106 @@ class Desk:
             self.win = w_new
             self.before.add(h_new)
             self._snap(w_new)
+        return True
+
+    def _wait_popup(self, h, skip=(), timeout=0.4):
+        """First new popup (menu) of window h not in skip, cloaked so it never flashes on the user's screen."""
+        w = self.auto.ControlFromHandle(h)
+        end = time.perf_counter() + timeout
+        while time.perf_counter() < end:
+            ps = [p for p in self._popups(w) if p.NativeWindowHandle not in skip]
+            if ps:
+                try:
+                    _dwm.DwmSetWindowAttribute(ps[0].NativeWindowHandle, 13, ctypes.byref(ctypes.c_int(1)), 4)
+                except Exception:
+                    pass
+                return ps[0]
+            time.sleep(0.005)
+        return None
+
+    def _tabs(self, h, ghost=False):
+        return [n for n in flatten(self._tree(self.auto.ControlFromHandle(h), ghost)) if n["role"] == "tab item"]
+
+    def reattach_tabs(self):
+        """Move every tab that click() detached back into the browser window it came from (at the end of its tab
+        strip) and give the user back the tab they had active there. Called by done(). Returns a short report."""
+        notes = []
+        for h_new, info in list(self.detached.items()):
+            if not _u32.IsWindow(h_new):
+                self.detached.pop(h_new, None)
+                continue
+            if not _u32.IsWindow(info["orig"]):
+                self.detached.pop(h_new, None)
+                notes.append(f"tab {_clip(info['tab'])!r} stays in its own window: its browser window was closed")
+                continue
+            try:
+                ok = self._move_tab_back(h_new, info["orig"])
+            except Exception as e:
+                ok = False
+                notes.append(f"moving tab {_clip(info['tab'])!r} back failed: {e}")
+            if ok:
+                self.detached.pop(h_new, None)
+                notes.append(f"tab {_clip(info['tab'])!r} moved back to its window")
+            elif not notes or "failed" not in notes[-1]:
+                notes.append(f"tab {_clip(info['tab'])!r} is still in its own window hwnd={h_new}")
+        return "; ".join(notes)
+
+    def _move_tab_back(self, h_new, orig):
+        """Tab context menu > "Mover pestaña a otra ventana" / "Move tab to another window" > the original window
+        (listed by its active tab: "<title> y 2 pestañas más"). Chromium selects the moved tab, so the tab the user
+        was on is clicked again afterwards with the virtual mouse (UIA Select() would bring the browser to front)."""
+        sel = next((i for i, n in enumerate(self._tabs(orig)) if n.get("selected")), None)
+        self.ensure_ghost(h_new)
+        mine = self._tabs(h_new, ghost=True)
+        if not mine:
+            return False
+        x0, y0, x1, y1 = mine[0]["rect"]
+        pt = ctypes.wintypes.POINT((x0 + x1) // 2, (y0 + y1) // 2)
+        _u32.ScreenToClient(h_new, ctypes.byref(pt))
+        lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+        _u32.PostMessageW(h_new, 0x0204, 0x0002, lp)  # WM_RBUTTONDOWN / UP: the tab's context menu
+        _u32.PostMessageW(h_new, 0x0205, 0, lp)
+        menu = self._wait_popup(h_new)
+        if not menu:
+            return False
+        opened, done = [menu.NativeWindowHandle], False
+        try:
+            items = [n for n in flatten(self._tree(menu, ghost=True)) if n["role"] == "menu item"]
+            move = next((n for n in items if any(k in n["name"].lower() for k in ("otra ventana", "another window"))), None)
+            if move is None:
+                return False
+            self._ctl(move).GetExpandCollapsePattern().Expand(waitTime=0)
+            sub = self._wait_popup(h_new, opened, 0.8)
+            if sub is None:
+                return False
+            opened.append(sub.NativeWindowHandle)
+            dests = [n for n in flatten(self._tree(sub, ghost=True)) if n["role"] == "menu item"]
+            i = window_entry([n["name"] for n in dests], _title(orig))
+            if i is None:
+                return False
+            self._ctl(dests[i]).GetInvokePattern().Invoke(waitTime=0)
+            done = True
+        finally:
+            if not done:
+                for ph in reversed(opened):
+                    _u32.PostMessageW(ph, 0x0100, 0x1B, 0)  # VK_ESCAPE closes what we opened
+        end = time.perf_counter() + 2.0
+        while _u32.IsWindow(h_new) and time.perf_counter() < end:
+            time.sleep(0.02)
+        if _u32.IsWindow(h_new):
+            return False
+        self.ghosts.pop(h_new, None)
+        if sel is not None:
+            end = time.perf_counter() + 1.0
+            while time.perf_counter() < end:
+                tabs = self._tabs(orig)
+                if sel < len(tabs) and len(tabs) > sel + 1 and tabs[-1].get("selected"):
+                    x0, y0, x1, y1 = tabs[sel]["rect"]
+                    inputs.vclick_at((x0 + x1) // 2, (y0 + y1) // 2, hwnd=orig)
+                    break
+                if sel < len(tabs) and tabs[sel].get("selected"):
+                    break
+                time.sleep(0.05)
         return True
 
     # --- actions (REPL helpers) ---
@@ -1147,10 +1407,46 @@ class Desk:
         if isinstance(spec, str) and spec.lower().split("+")[-1] in ("enter", "return"):
             self._chat_guard()
         if inputs.virtual and not real:
-            inputs.vkey(spec, times=times, hwnd=self.resolve().NativeWindowHandle)
+            w = self.resolve()
+            if not self._browser_key(w, spec, times):
+                inputs.vkey(spec, times=times, hwnd=w.NativeWindowHandle)
             return
         self._front()
         inputs.press(spec, times)
+
+    def _browser_key(self, w, spec, times=1):
+        """A browser only obeys its own shortcuts (new/close/next tab, reload, back) while its window is active,
+        so in the background key('ctrl+t') would do nothing: do it on the browser's own buttons and tabs with the
+        virtual mouse instead (no focus change). Page shortcuts (ctrl+a/c/v, a web app's ctrl+s) still go as keys."""
+        act = browser_action(spec) if isinstance(spec, str) else None
+        h = w.NativeWindowHandle
+        if act is None or not _class_name(h).startswith("Chrome_WidgetWin_") or _exe(w.ProcessId).lower() not in BROWSERS:
+            return False
+        kind, arg = act
+        center = lambda n: ((n["rect"][0] + n["rect"][2]) // 2, (n["rect"][1] + n["rect"][3]) // 2)
+        for k in range(times):
+            if k:
+                time.sleep(0.15)  # let the tab strip update before the next one
+            nodes = flatten(self._tree(w, h in self.ghosts))
+            tabs = [n for n in nodes if n["role"] == "tab item"]
+            sel = next((i for i, t in enumerate(tabs) if t.get("selected")), None)
+            target = None
+            if kind == "button":
+                target = next((n for n in nodes if n["role"] == "button" and n["name"].strip().lower() in _BTN[arg]), None)
+            elif kind == "close_tab" and sel is not None:
+                r = tabs[sel]["rect"]
+                target = next((n for n in nodes if n["role"] == "button" and n["name"].strip().lower() in _BTN["close"]
+                               and r[0] <= center(n)[0] <= r[2] and r[1] <= center(n)[1] <= r[3]), None)
+            elif kind == "tab" and tabs:
+                i = {"next": ((sel or 0) + 1) % len(tabs), "prev": ((sel or 0) - 1) % len(tabs),
+                     "last": len(tabs) - 1}.get(arg, arg)
+                target = tabs[i] if isinstance(i, int) and 0 <= i < len(tabs) else None
+            if target is None:
+                if k == 0:
+                    return False  # not found (other language, odd layout): send the keys as asked
+                break
+            inputs.vclick_at(*center(target), hwnd=h)
+        return True
 
     def menu(self, *path, target=None):
         """Run a classic Win32 menu command by its item names, e.g. menu("Archivo", "Abrir..."): reads the window's
