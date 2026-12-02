@@ -5,7 +5,7 @@ the control view and on-screen elements); pure functions prune, collapse and ren
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
 live element and fails closed (StaleTarget) if it vanished or changed.
 """
-import ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, sys, threading, time
+import collections, ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, sys, threading, time
 
 from . import inputs
 
@@ -364,6 +364,19 @@ _mu.SetWinEventHook.argtypes = (_W.UINT, _W.UINT, _W.HMODULE, _WINEVENTPROC, _W.
 _mu.SetWinEventHook.restype = ctypes.c_void_p
 _mu.UnhookWinEvent.argtypes, _mu.UnhookWinEvent.restype = (ctypes.c_void_p,), _W.BOOL
 _mu.PostThreadMessageW.argtypes = (_W.DWORD, _W.UINT, _W.WPARAM, _W.LPARAM)
+_mu.CreateWindowExW.argtypes = (_W.DWORD, _W.LPCWSTR, _W.LPCWSTR, _W.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, _W.HWND, _W.HMENU, _W.HINSTANCE, _W.LPVOID)
+_mu.CreateWindowExW.restype = _W.HWND
+_mu.RegisterShellHookWindow.argtypes = _mu.DeregisterShellHookWindow.argtypes = _mu.DestroyWindow.argtypes = (_W.HWND,)
+_mu.RegisterWindowMessageW.argtypes, _mu.RegisterWindowMessageW.restype = (_W.LPCWSTR,), _W.UINT
+
+
+class _FLASHWINFO(ctypes.Structure):
+    _fields_ = [("cbSize", _W.UINT), ("hwnd", _W.HWND), ("dwFlags", _W.DWORD), ("uCount", _W.UINT),
+                ("dwTimeout", _W.DWORD)]
+
+
+_mu.FlashWindowEx.argtypes = (ctypes.POINTER(_FLASHWINFO),)
 
 
 class DialogParker:
@@ -396,8 +409,8 @@ class DialogParker:
         self.ready.clear()
         # the hook runs Python: let it in within 1 ms while the main thread walks a11y trees (default 5 ms),
         # so a new dialog is faded/parked before the screen shows a frame of it
-        self._si = sys.getswitchinterval()
-        sys.setswitchinterval(0.001)
+        _fast_gil(True)
+        self._si = True
         self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-dialogs")
         self.thread.start()
         self.ready.wait(1)
@@ -408,7 +421,7 @@ class DialogParker:
             self.thread.join(1)
         self.thread = self.tid = None
         if self._si:
-            sys.setswitchinterval(self._si)
+            _fast_gil(False)
             self._si = None
 
     def _loop(self):
@@ -607,6 +620,23 @@ SWITCHERS = SHELL_CLASSES | {"XamlExplorerHostIslandWindow", "MultitaskingViewFr
                              "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"}
 
 
+DEBUG_FOCUS = False  # trace every foreground event the guard sees
+_gil_users = [0, None]
+
+
+def _fast_gil(on):
+    """While winhands watches windows, its hook threads get the GIL within 1 ms (default 5 ms)."""
+    if on:
+        if not _gil_users[0]:
+            _gil_users[1] = sys.getswitchinterval()
+            sys.setswitchinterval(0.001)
+        _gil_users[0] += 1
+    elif _gil_users[0]:
+        _gil_users[0] -= 1
+        if not _gil_users[0] and _gil_users[1]:
+            sys.setswitchinterval(_gil_users[1])
+
+
 def _pid_of(h):
     pid = ctypes.wintypes.DWORD()
     _u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
@@ -620,52 +650,111 @@ class FocusGuard:
     Out-of-context WinEvent hook (EVENT_SYSTEM_FOREGROUND): no input hook, no DLL."""
 
     def __init__(self, desk):
-        self.desk, self.user, self.until, self.gave = desk, 0, 0.0, []
+        self.desk, self.user, self.until, self.gave, self.hwnds = desk, 0, 0.0, [], set()
+        self.trace = collections.deque(maxlen=60)  # (time, hwnd, decision): what the guard saw and did
         self.thread = self.tid = None
         self.ready = threading.Event()
         self._proc = _WINEVENTPROC(self._event)
+        self.hk_vk, self._busy, self.block_f22 = 0, False, True
+        self.prev, self.on_summon = 0, None  # on_summon(hwnd): the user picked a parked window (server unparks it)
 
     def arm(self, fg=None):
+        """A run or observe starts: refresh what winhands drives and which window is the user's. A driven window
+        found in front is never taken for the user's: it grabbed the screen after the last step, so the user's
+        window gets it back now. While armed the guard also polls the foreground every 15 ms: restoring a
+        Chromium window can activate it without any foreground WinEvent."""
+        if time.monotonic() > self.until:
+            self.hwnds = set()  # a new task: forget the windows of the last one
+        self.hwnds |= self._driven()
         fg = _u32.GetForegroundWindow() if fg is None else fg
-        self.user = fg if _user_window(fg) else 0
+        root = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
         self.until = float("inf")
+        if root and root in self.hwnds:
+            if self.user and _u32.IsWindow(self.user):
+                self._give_back(fg)
+        else:
+            self.user = fg if _user_window(fg) else 0
+        _fast_gil(True)
         if self.user and not (self.thread and self.thread.is_alive()):
             self.ready.clear()
             self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-focus")
             self.thread.start()
             self.ready.wait(1)
+        elif self.tid:
+            _mu.PostThreadMessageW(self.tid, 0x0400, 0, 0)  # WM_USER: wake the loop so it starts polling
 
-    def disarm(self, grace=1.0):
-        """Keep watching a moment: an app may activate itself just after the step that woke it."""
+    def disarm(self, grace=30.0):
+        """A run ended: keep watching while the agent thinks between steps (Chromium activates itself seconds
+        after the input that woke it). done() ends the task: then only a short tail."""
+        self.hwnds |= self._driven()
         self.until = time.monotonic() + grace
+        _fast_gil(False)
 
     def _event(self, hook, event, hwnd, id_object, id_child, tid, ms):
+        if DEBUG_FOCUS:
+            self.trace.append((round(time.monotonic(), 3), hwnd, f"event busy={self._busy} user={self.user} "
+                               f"until={round(self.until - time.monotonic(), 1)} driven={sorted(self.hwnds)}"))
+        if self._busy:  # reclaiming pumps messages: a nested foreground event is the one we caused
+            return
+        self._busy = True
         try:
             self.check(hwnd)
         except Exception:
             pass
+        finally:
+            self._busy = False
+
+    def _reclaim(self, u):
+        """Chromium beats Windows' focus lock by sending itself a hotkey (the process that got the last input may
+        set the foreground). The guard does the same to hand the screen back: it sends itself F24 (registered as
+        its own hotkey: no app or game ever receives it), waits for the WM_HOTKEY, then sets the foreground."""
+        if not self.hk_vk:
+            return False
+        ev = [inputs.INPUT(1, inputs._U(ki=inputs.KEYBDINPUT(self.hk_vk, 0, up, 0, 0))) for up in (0, 2)]
+        inputs.last_tick[0] = inputs._k32.GetTickCount()  # user_idle() must not take this for the user
+        inputs._raw(*ev)
+        msg, end, got = ctypes.wintypes.MSG(), time.monotonic() + 0.1, False
+        if not (self.thread and threading.get_ident() == self.thread.ident):
+            time.sleep(0.03)  # the WM_HOTKEY lands on the guard's thread: our process got the input all the same
+            end = 0
+        while time.monotonic() < end:
+            if _u32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1):  # WM_HOTKEY, PM_REMOVE
+                got = True
+                break
+            time.sleep(0.002)
+        inputs.last_tick[0] = inputs._k32.GetTickCount()
+        _u32.SetForegroundWindow(u)
+        return _u32.GetForegroundWindow() == u
 
     def _driven(self):
+        """Top-level windows winhands drives. Called from the run's thread only: the hook thread must not touch
+        UI Automation (COM objects of another thread fail there, and the guard then mistook the app for the user)."""
         d = self.desk() if callable(self.desk) else self.desk
         hs = list(getattr(d, "ghosts", {}) or {}) + list(getattr(d, "detached", {}) or {})
         w = getattr(d, "win", None)
-        try:
-            if w is not None:
-                hs.append(w.NativeWindowHandle)
+        try:  # the target counts while it is out of the user's sight (minimized / parked): a window the user
+            if w is not None:  # can see stays theirs to click
+                h = w.NativeWindowHandle
+                if h in hs or _u32.IsIconic(h):
+                    hs.append(h)
         except Exception:
             pass
-        return {_pid_of(h) for h in hs if h}
+        return {h for h in hs if h}
 
     @staticmethod
-    def _clicked(root):
-        """The user just clicked this window, its taskbar button or a window switcher."""
-        pt = ctypes.wintypes.POINT()
-        _u32.GetCursorPos(ctypes.byref(pt))
-        w = _u32.WindowFromPoint(pt)
-        r = _u32.GetAncestor(w, 2) if w else 0  # GA_ROOT
-        return bool(r) and (r == root or _u32.GetAncestor(r, 3) == root or _class_name(r) in SWITCHERS)
+    def _picked(prev):
+        """The window came up from the taskbar or the task switcher: the one in front just before was one of
+        them, or the mouse is on one."""
+        if prev and _class_name(_u32.GetAncestor(prev, 2) or prev) in SWITCHERS:
+            return True
+        pt = _W.POINT()
+        if not _u32.GetCursorPos(ctypes.byref(pt)):
+            return False
+        under = _u32.WindowFromPoint(pt)
+        return bool(under) and _class_name(_u32.GetAncestor(under, 2) or under) in SWITCHERS
 
     def check(self, h):
+        prev, self.prev = self.prev, h
         u = self.user
         if not u or not h or h == u or inputs.consent or time.monotonic() > self.until:
             return
@@ -675,32 +764,118 @@ class FocusGuard:
         if not _u32.IsWindow(u):
             self.user = 0
             return
-        if _pid_of(root) not in self._driven():
+        idle = inputs.user_idle() >= 0.6
+        # A window winhands drives is never the user's while it works (it sits off-screen or minimized): Chromium
+        # activates itself now and then on background input, even under Windows' focus lock. Another window of
+        # a driven app (its popup, a new browser window) counts too while the user is not touching anything.
+        mine = root in self.hwnds or (idle and _pid_of(root) in {_pid_of(x) for x in self.hwnds})
+        if mine and root in self.hwnds and not idle and self._picked(prev):
+            # the user clicked a parked window's taskbar button or chose it in Alt+Tab: it is theirs now. It goes
+            # back on screen where it was (it sat off-screen between steps) and the guard follows them.
+            self.hwnds.discard(root)
+            self.user = root
+            self.trace.append((round(time.monotonic(), 3), h, "user picked a parked window"))
+            if self.on_summon:
+                self.on_summon(root)
+            return
+        if not mine and (not idle or self.until != float("inf")):
+            # the user switched windows, or between steps an app of theirs came up by itself (a game that
+            # finished loading): follow, never fight
             if _user_window(h):
-                self.user = h  # the user (or one of their apps) moved on: that window is the one to keep
+                self.user = h
+            self.trace.append((round(time.monotonic(), 3), h, "user"))
             return
-        if inputs.user_idle() < 0.6 and self._clicked(root):
-            self.user = h  # the user clicked the window winhands works on: theirs now
-            return
+        # an app winhands drives jumped up, or something came up during a step with nobody at the keyboard
+        self._give_back(h)
+
+    def _give_back(self, h):
+        u = self.user
         now = time.monotonic()
         self.gave = [t for t in self.gave if now - t < 2] + [now]
         if len(self.gave) > 6:
+            self.trace.append((round(now, 3), h, "too many"))
             return  # something keeps grabbing it: do not fight forever
-        _give_foreground(u)
+        # plain SetForegroundWindow first; Windows' lock refuses it, so earn the right the way Chromium does (F24
+        # hotkey, ~1 ms); attaching to the app's thread is the last resort: it waits while that thread is busy
+        ok = bool(_u32.SetForegroundWindow(u)) and _u32.GetForegroundWindow() == u
+        for i in range(3):
+            if ok:
+                break
+            ok = self._reclaim(u) or (i == 2 and _give_foreground(u))
+        ms = round((time.monotonic() - now) * 1000)
+        self.trace.append((round(now, 3), h, f"given back in {ms} ms" if ok else f"give back FAILED ({ms} ms)"))
 
     def _loop(self):
         msg = ctypes.wintypes.MSG()
         _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
-        hook = _mu.SetWinEventHook(0x0003, 0x0003, None, self._proc, 0, 0, 0x0002)  # FOREGROUND; OUTOFCONTEXT|SKIPOWN
+        hook = _mu.SetWinEventHook(0x0003, 0x0003, None, self._proc, 0, 0, 0x0000)  # FOREGROUND; OUTOFCONTEXT: our own calls count too
+        for vk in (0x87, 0x86):  # F24, F23: keys no keyboard has; another winhands may hold one
+            if _u32.RegisterHotKey(None, 0x5A00 + vk, 0x4000, vk):  # MOD_NOREPEAT, thread hotkey
+                self.hk_vk = vk
+                break
+        # a driven window whose bid for the front was refused flashes its taskbar button for seconds: a hidden,
+        # never shown window hears the shell's HSHELL_FLASH and stops it at once
+        shell_msg = _mu.RegisterWindowMessageW("SHELLHOOK")
+        shell_win = _mu.CreateWindowExW(0x80, "Static", None, 0x80000000, 0, 0, 0, 0, None, None, None, None)
+        if shell_win:
+            _mu.RegisterShellHookWindow(shell_win)
         self.ready.set()
+        last, blocking = 0, False
         try:
-            while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                _u32.TranslateMessage(ctypes.byref(msg))
-                _u32.DispatchMessageW(ctypes.byref(msg))
+            while True:
+                armed = bool(self.user) and time.monotonic() <= self.until
+                if armed != blocking:
+                    # Chromium (Chrome, Edge, Brave, Electron apps) brings itself to the front past Windows' focus
+                    # lock with a hotkey it sends itself (ForegroundHelper: RegisterHotKey F22 + SendInput F22).
+                    # Holding F22 while winhands works makes that trick fail: no self-activation over the user's
+                    # window. Released when the guard rests, so links the user opens bring their browser up.
+                    if armed:
+                        blocking = self.block_f22 and bool(_u32.RegisterHotKey(None, 0x5B85, 0, 0x85))
+                    else:
+                        _u32.UnregisterHotKey(None, 0x5B85)
+                        blocking = False
+                _u32.MsgWaitForMultipleObjects(0, None, False, 15 if armed else 0xFFFFFFFF, 0x04FF)  # QS_ALLINPUT
+                while _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE (also runs WinEvents)
+                    if msg.message == 0x0012:  # WM_QUIT
+                        return
+                    if msg.message == 0x0312 and msg.wParam == 0x5B85:  # WM_HOTKEY F22: an app tried to jump up
+                        self.trace.append((round(time.monotonic(), 3), 0, "blocked a self-activation (F22)"))
+                        continue
+                    if shell_win and msg.message == shell_msg and msg.wParam == 0x8006:  # HSHELL_FLASH
+                        self._unflash(msg.lParam)
+                        continue
+                    _u32.TranslateMessage(ctypes.byref(msg))
+                    _u32.DispatchMessageW(ctypes.byref(msg))
+                if armed and not self._busy:
+                    fg = _u32.GetForegroundWindow()
+                    if fg != last:
+                        last = fg
+                        self._busy = True
+                        try:
+                            self.check(fg)
+                        except Exception:
+                            pass
+                        finally:
+                            self._busy = False
         finally:
             if hook:
                 _mu.UnhookWinEvent(hook)
+            if self.hk_vk:
+                _u32.UnregisterHotKey(None, 0x5A00 + self.hk_vk)
+            if blocking:
+                _u32.UnregisterHotKey(None, 0x5B85)
+            if shell_win:
+                _mu.DeregisterShellHookWindow(shell_win)
+                _mu.DestroyWindow(shell_win)
+
+    def _unflash(self, h):
+        """Stop the taskbar flash of a window winhands drives (a refused self-activation), while the guard works."""
+        if not h or time.monotonic() > self.until or (_u32.GetAncestor(h, 3) or h) not in self.hwnds:
+            return
+        fw = _FLASHWINFO(ctypes.sizeof(_FLASHWINFO), h, 0, 0, 0)  # FLASHW_STOP
+        _mu.FlashWindowEx(ctypes.byref(fw))
+        self.trace.append((round(time.monotonic(), 3), h, "stopped a taskbar flash"))
 
 
 def _in_front(h):
@@ -721,16 +896,17 @@ def _user_window(h):
 
 
 def _give_foreground(h):
-    """Give the foreground back to the user's window h (they had it before we opened something)."""
-    if _u32.SetForegroundWindow(h):
-        return
+    """Give the foreground back to the user's window h (they had it before something of ours took it)."""
+    if _u32.SetForegroundWindow(h) and _u32.GetForegroundWindow() == h:
+        return True
     fg_tid = _u32.GetWindowThreadProcessId(_u32.GetForegroundWindow(), None)
     me = inputs._k32.GetCurrentThreadId()
     if fg_tid and fg_tid != me and _u32.AttachThreadInput(me, fg_tid, True):
-        try:
+        try:  # sharing the current foreground thread's input state lets us hand the foreground on
             _u32.SetForegroundWindow(h)
         finally:
             _u32.AttachThreadInput(me, fg_tid, False)
+    return _u32.GetForegroundWindow() == h
 
 
 def window_entry(names, window_title):
@@ -857,6 +1033,8 @@ class Desk:
             return
         if _u32.GetAncestor(h, 1) != _u32.GetDesktopWindow():  # GA_PARENT: top-level windows only
             return
+        if _class_name(h) != "#32770":
+            return  # Win32 dialogs only: restyling an app's own popup (Chromium's autofill list) activates the app
         if _fade(h):
             with self._park_lock:
                 self.faded.add(h)
@@ -910,8 +1088,18 @@ class Desk:
             if not _u32.IsWindow(h):
                 self.ghosts.pop(h, None)
 
+    def release_idle(self, idle):
+        """Parked windows stay parked between the steps of a task: re-minimizing and restoring a browser on every
+        step made Chromium re-activate itself over the user's window. They go back once the agent has not used
+        them for `idle` seconds (done() releases them at once)."""
+        if self.ghosts and time.monotonic() - self.last_ghost_use > idle:
+            self.release_ghosts()
+            return True
+        return False
+
     def release_ghosts(self):
         """Re-minimize all ghosted windows back to their original WINDOWPLACEMENT."""
+        inputs.release_page_focus()
         for h in list(self.ghosts):
             self.unghost(h, minimize=True)
 
@@ -1129,11 +1317,35 @@ class Desk:
         h = w.NativeWindowHandle
         self.ensure_ghost(h)
         g = h in self.ghosts
-        trees = [self._tree(w, g)] + [self._tree(p, g) for p in self._popups(w)]
+        main = self._tree(w, g)
+        if g and self._wake_page(h, main):
+            for _ in range(4):
+                time.sleep(0.15)
+                main = self._tree(w, g)
+                if not any(n.get("canvas") for n in flatten(main)):
+                    break
+        trees = [main] + [self._tree(p, g) for p in self._popups(w)]
         flat = [n for t in trees for n in flatten(t)]
         self.reg.assign(h, flat)
         self.flat[h] = flat
         return trees, flat
+
+    def _wake_page(self, h, tree):
+        """Chromium (Chrome, Edge, Brave, Electron apps) builds a page's tree only while it counts its window as
+        visible, and a window parked off-screen counts as covered: the page area comes back as one blank canvas
+        pane. Minimizing and parking it again gives Chromium that visible moment (never activated). Once per
+        window and page title: it also drops the page's own keyboard focus, so it is not repeated while the
+        agent works on the same page (a page that is really a canvas, a browser game, stays as it is)."""
+        if _class_name(h) != "Chrome_WidgetWin_1" or not any(n.get("canvas") for n in flatten(tree)):
+            return False
+        woken = self.__dict__.setdefault("woken", set())
+        key = (h, _title(h))
+        if key in woken:
+            return False
+        woken.add(key)
+        self.unghost(h, minimize=True)
+        self.ensure_ghost(h)
+        return True
 
     def observe(self, target=None, mode="tree"):
         """-> dict(text, canvas, hwnd, rect, exe)."""
@@ -1192,8 +1404,9 @@ class Desk:
                 return f'window "{_clip(self.win.Name or "")}" (canvas: tree diff skipped, use show() / ocr())'
             return self.observe(mode="diff")["text"]
         finally:
+            if getattr(self, "done_flag", False):
+                self.release_ghosts()
             self.done_flag = False
-            self.release_ghosts()
 
     # --- element access (fail closed) ---
     def _rec(self, i):

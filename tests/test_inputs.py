@@ -221,3 +221,20 @@ def test_keys_without_a_click_point_go_where_the_keyboard_would(monkeypatch):
     assert inputs._keyboard_child(1) == 3        # the control that has the focus
     focus[0], kids[:] = 0, [2, 4]
     assert inputs._keyboard_child(1) == 1        # two text boxes: no guessing
+
+
+def test_a_background_chromium_window_hears_it_is_active_before_input(monkeypatch):
+    from types import SimpleNamespace
+    sent, posted = [], []
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: h, GetForegroundWindow=lambda: 77, IsWindow=lambda h: 1,
+        SendMessageTimeoutW=lambda h, m, w, l, f, t, r: sent.append((h, m, w)),
+        PostMessageW=lambda h, m, w, l: posted.append((h, m, w))))
+    monkeypatch.setattr(inputs, "_class_name", lambda h: {5: "Chrome_WidgetWin_1", 6: "Notepad"}.get(h, ""))
+    monkeypatch.setattr(inputs, "fake_active", set())
+    inputs._page_focus(5)                                  # parked Brave: WM_ACTIVATE(WA_ACTIVE) to it only
+    inputs._page_focus(6)                                  # not Chromium: nothing
+    inputs._page_focus(77)                                 # (never the user's window in front)
+    assert sent == [(5, 0x0006, 1)]
+    inputs.release_page_focus()                            # task over: it hears it is inactive again
+    assert posted == [(5, 0x0006, 0)] and inputs.fake_active == set()

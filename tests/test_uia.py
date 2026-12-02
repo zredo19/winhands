@@ -735,10 +735,10 @@ def _guard(monkeypatch, fg_user=77, driven_pid=500, idle=5.0, under_cursor=0, co
     from types import SimpleNamespace
     from winhands import uia
     gave = []
-    pids = {77: 100, 78: 300, 9: 500, 10: 500}             # 77 user's game, 78 another app, 9/10 driven (Notepad)
+    pids = {77: 100, 78: 300, 9: 500, 10: 500, 11: 500}    # 77 user's game, 78 another app, 9/10/11 driven (Notepad)
     monkeypatch.setattr(uia, "_pid_of", lambda h: pids.get(h, 0))
-    monkeypatch.setattr(uia, "_user_window", lambda h: h in (77, 78))
-    monkeypatch.setattr(uia, "_give_foreground", gave.append)
+    monkeypatch.setattr(uia, "_user_window", lambda h: h in (77, 78, 9, 10))
+    monkeypatch.setattr(uia, "_give_foreground", lambda h: gave.append(h) or True)
     monkeypatch.setattr(uia, "_class_name", lambda h: "Shell_TrayWnd" if h == 1 else "X")
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle)
     monkeypatch.setattr(uia.inputs, "consent", consent)
@@ -747,10 +747,11 @@ def _guard(monkeypatch, fg_user=77, driven_pid=500, idle=5.0, under_cursor=0, co
         return under_cursor
     monkeypatch.setattr(uia, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: (h if f == 2 else {10: 9}.get(h, h)), IsWindow=lambda h: 1,
-        GetCursorPos=lambda p: 1, WindowFromPoint=cursor_root))
+        GetCursorPos=lambda p: 1, WindowFromPoint=cursor_root, SetForegroundWindow=lambda h: 0))
     d = SimpleNamespace(ghosts={9: object()}, detached={}, win=None)
     g = uia.FocusGuard(d)
-    g.user, g.until = fg_user, float("inf")
+    g.user, g.until, g.hwnds = fg_user, float("inf"), {9}  # read on the run's thread, never by the hook
+    g.thread = SimpleNamespace(is_alive=lambda: True, ident=-1)  # no real hook thread in unit tests
     return g, gave
 
 
@@ -762,18 +763,24 @@ def test_focus_guard_gives_the_screen_back_when_a_driven_app_takes_it(monkeypatc
 
 
 def test_focus_guard_follows_the_user(monkeypatch):
-    g, gave = _guard(monkeypatch)
+    g, gave = _guard(monkeypatch, idle=0.1)
     g.check(78)                                            # the user alt-tabbed to another app of theirs
     assert gave == [] and g.user == 78
-    g, gave = _guard(monkeypatch, idle=0.1, under_cursor=9)  # the user clicked the window winhands works on
-    g.check(9)
-    assert gave == [] and g.user == 9
-    g, gave = _guard(monkeypatch, idle=0.1, under_cursor=1)  # ... or its taskbar button
-    g.check(9)
-    assert gave == []
+    g, gave = _guard(monkeypatch)
+    g.check(78)                                            # nobody touched anything: not the user, give it back
+    assert gave == [77] and g.user == 77
+    g, gave = _guard(monkeypatch, idle=0.1, under_cursor=9)  # a driven window is never the user's while it works:
+    g.check(9)                                               # Chromium activates itself on background input
+    assert gave == [77] and g.user == 77
     g, gave = _guard(monkeypatch, consent=True)            # the user OK'd taking the screen for this run
     g.check(9)
     assert gave == []
+
+
+def test_focus_guard_gives_back_a_driven_app_even_while_the_user_plays(monkeypatch):
+    g, gave = _guard(monkeypatch, idle=0.05)               # the user is pressing keys in their game
+    g.check(9)                                             # Brave (driven) jumped up: not clicked by the user
+    assert gave == [77] and g.user == 77
 
 
 def test_focus_guard_does_not_fight_forever(monkeypatch):
@@ -793,6 +800,7 @@ def test_a_dialog_of_a_parked_window_is_faded_until_parked(monkeypatch):
         GetWindowLongW=lambda h, i: ex[h], SetWindowLongW=lambda h, i, v: ex.__setitem__(h, v),
         SetLayeredWindowAttributes=lambda h, k, a, f: calls.append(("alpha", a)),
         RedrawWindow=lambda *a: calls.append("redraw")))
+    monkeypatch.setattr(uia, "_class_name", lambda h: "#32770")         # a Win32 dialog (Guardar como)
     d = object.__new__(uia.Desk)
     d.ghosts, d.faded, d._park_lock = {5: object()}, set(), threading.Lock()
     d._park = lambda h: calls.append("parked")
@@ -800,3 +808,70 @@ def test_a_dialog_of_a_parked_window_is_faded_until_parked(monkeypatch):
     assert ex[20] & 0x80000 and calls == [("alpha", 0)] and d.faded == {20}
     d._park_dialog(20)                                     # shown: off-screen first, then visible again
     assert calls[1:] == ["parked", "redraw"] and not ex[20] & 0x80000 and d.faded == set()
+
+
+def test_a_driven_window_in_front_when_a_step_starts_is_never_taken_for_the_users(monkeypatch):
+    from winhands import uia
+    g, gave = _guard(monkeypatch)
+    monkeypatch.setattr(uia, "_fast_gil", lambda on: None)
+    g._driven = lambda: {9}
+    fg = [9]
+    uia._u32.GetForegroundWindow = lambda: fg[0]
+    g.arm()                                                # Brave grabbed the screen after the last step
+    assert gave == [77] and g.user == 77                   # the user's window gets it back, and stays theirs
+    fg[0] = 78
+    g.arm()                                                # the user moved to another window of theirs
+    assert g.user == 78 and gave == [77]
+
+
+def test_parked_windows_wait_for_the_next_step_and_go_back_when_idle(monkeypatch):
+    from winhands import uia
+    d = object.__new__(uia.Desk)
+    released = []
+    d.ghosts, d.last_ghost_use = {5: object()}, uia.time.monotonic()
+    d.release_ghosts = lambda: released.append(1)
+    assert not d.release_idle(30) and released == []        # the agent is between steps: stays parked
+    d.last_ghost_use -= 31
+    assert d.release_idle(30) and released == [1]           # unused for 30 s: back to the taskbar
+
+
+def test_an_apps_own_popup_is_never_restyled(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from winhands import uia
+    calls = []
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetAncestor=lambda h, f: {3: 5, 1: 1}[f], GetDesktopWindow=lambda: 1))
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")  # Chromium's autofill list
+    monkeypatch.setattr(uia, "_fade", lambda h: calls.append(h) or True)
+    d = object.__new__(uia.Desk)
+    d.ghosts, d.faded, d._park_lock = {5: object()}, set(), threading.Lock()
+    d._fade_new(20)
+    assert calls == [] and d.faded == set()
+
+
+def test_focus_guard_lets_an_app_of_the_user_come_up_between_steps(monkeypatch):
+    g, gave = _guard(monkeypatch)
+    g.until = uia_time() + 30                              # between steps: the agent is thinking
+    g.check(78)                                            # the user's game finished loading by itself
+    assert gave == [] and g.user == 78
+    g, gave = _guard(monkeypatch)
+    g.until = uia_time() + 30
+    g.check(11)                                            # another window of the driven app (pid 500)
+    assert gave == [77] and g.user == 77
+
+
+def uia_time():
+    from winhands import uia
+    return uia.time.monotonic()
+
+
+def test_focus_guard_lets_the_user_pick_a_parked_window(monkeypatch):
+    g, gave = _guard(monkeypatch, idle=0.1)
+    picked = []
+    g.on_summon = picked.append
+    g.check(1)                                             # the user clicked the taskbar...
+    g.check(9)                                             # ...on the parked window's button: theirs now
+    assert gave == [] and picked == [9] and g.user == 9 and 9 not in g.hwnds
+    g, gave = _guard(monkeypatch, idle=0.1)
+    g.check(9)                                             # Brave jumped up while the user plays: back
+    assert gave == [77] and g.user == 77

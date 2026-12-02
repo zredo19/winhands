@@ -322,6 +322,33 @@ def _resolve_hwnd_at(x=None, y=None, hwnd=None):
     return th or _foreground()
 
 
+fake_active = set()  # Chromium windows told they are active by _page_focus (undone by release_page_focus)
+
+
+def _page_focus(h):
+    """Chromium (Chrome, Edge, Brave, Electron apps) hands keys to the page only while it believes its window is
+    active, and a click on an inactive window makes it try to jump to the front. WM_ACTIVATE(WA_ACTIVE) sent to the
+    window itself (the real foreground is untouched) gives the page its keyboard focus back and the click no
+    reason to jump up. Measured on a parked Brave: typed text landed 3/3 with it, 0/1 without."""
+    try:
+        root = _u32.GetAncestor(h, 2) or h  # GA_ROOT
+        if not _class_name(root).startswith("Chrome_WidgetWin_") or _u32.GetForegroundWindow() == root:
+            return
+        _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)  # WM_ACTIVATE WA_ACTIVE, SMTO_ABORTIFHUNG
+        fake_active.add(root)
+    except Exception:
+        pass  # best effort: the input still goes
+
+
+def release_page_focus():
+    """Work on those windows is over: they hear they are inactive again (posted, so it lands after the input
+    already queued for them)."""
+    for h in list(fake_active):
+        if _u32.IsWindow(h) and _u32.GetForegroundWindow() != h:
+            _u32.PostMessageW(h, 0x0006, 0, 0)  # WM_ACTIVATE WA_INACTIVE
+    fake_active.clear()
+
+
 def _child_target(hwnd, x=None, y=None):
     """Resolve the HWND inside `hwnd` that handles messages at screen (x, y). Chromium/Electron/WebView2 route
     all web + UI messages through their Chrome_WidgetWin_1 window; Win32 apps route to the deepest child."""
@@ -410,6 +437,7 @@ def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
     h = _resolve_hwnd_at(x, y, hwnd)
     if not h:
         return
+    _page_focus(h)
     ch = _child_target(h, x, y)
     lp = _client_lp(ch, x, y)
     down_m, up_m, dbl_m, mk = VBTN[btn]
@@ -510,6 +538,7 @@ def vkey(spec, times=1, hwnd=None):
     h = _resolve_hwnd_at(hwnd=hwnd)
     if not h:
         return
+    _page_focus(h)
     parts = [p.strip() for p in spec.split("+")] if isinstance(spec, str) else [spec]
     mods, main_k = parts[:-1], parts[-1]
     if not mods and isinstance(main_k, str) and main_k.lower() in ("enter", "return") and _class_name(h) == "#32770":
@@ -573,6 +602,7 @@ def vtext(s, hwnd=None):
     h = _resolve_hwnd_at(hwnd=hwnd)
     if not h:
         return
+    _page_focus(h)
     ch_hwnd = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
     for ch in s:
         if check:

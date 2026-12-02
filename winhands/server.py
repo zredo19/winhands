@@ -8,7 +8,7 @@ shared mode, the default: the user may keep working while a run acts through UIA
 collides when the run drives the real mouse/keyboard),
 takeover overlay, held-input release, Guardian-lite confirmations, window denylist.
 """
-import ast, atexit, ctypes, ctypes.wintypes as wt, io, os, threading, time, traceback
+import ast, atexit, ctypes, ctypes.wintypes as wt, io, os, pathlib, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 
 from mcp.server.mcpserver import Context, Image, MCPServer
@@ -16,6 +16,7 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from . import inputs, memory, vision
 from .uia import INTERACTIVE, Desk, FocusGuard, recover_ghosts
 
+GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))  # s parked windows wait for the next step
 LINGER = float(os.environ.get("WINHANDS_LINGER", "3"))   # s the cursor stays up between actions (thinking)
 SHARED = os.environ.get("WINHANDS_SHARED", "1") != "0"   # 0 = strict: any user input aborts a run
 VIRTUAL = os.environ.get("WINHANDS_VIRTUAL", "1") != "0" # 1 = own virtual mouse + background input (default)
@@ -55,6 +56,8 @@ def _init():
         inputs.guard = _guard
     state["desk"] = d
     atexit.register(d.release_ghosts)
+    threading.Thread(target=_ghost_reaper, daemon=True, name="winhands-ghost-reaper").start()
+    threading.Thread(target=_start_watchdog, daemon=True, name="winhands-watchdog").start()
     try:
         recover_ghosts()  # windows a killed winhands left parked off-screen go back to the taskbar
     except Exception:
@@ -354,7 +357,46 @@ def _exe_of(d):
     return _exe(d.resolve().ProcessId)
 
 
+def _u32_ancestor(h):
+    import ctypes
+    return ctypes.windll.user32.GetAncestor(h, 3) if h else 0  # GA_ROOTOWNER
+
+
 FOCUS = FocusGuard(lambda: state.get("desk"))  # gives the user's window the foreground back if a driven app takes it
+
+
+def _unpark_picked(h):
+    """The user picked a parked window (taskbar / Alt+Tab): back on screen where it was, theirs to use."""
+    d = state.get("desk")
+    inputs.fake_active.discard(h)
+    if d and h in d.ghosts:
+        d.unghost(h, minimize=False)
+
+
+FOCUS.on_summon = lambda h: EXEC.submit(_unpark_picked, h)
+
+
+def _start_watchdog():
+    """A detached pythonw (no console, outside the MCP client's job) that puts parked windows back on the taskbar
+    if this server is killed while they wait off-screen between steps (see winhands/watchdog.py)."""
+    if os.environ.get("WINHANDS_WATCHDOG", "1") == "0":
+        return
+    import sys
+    exe = pathlib.Path(sys.executable).with_name("pythonw.exe")
+    if exe.exists():
+        Desk._spawn(f'"{exe}" -m winhands.watchdog {os.getpid()}', show=0)
+
+
+def _ghost_reaper():
+    """Gives parked windows back to the taskbar once the agent stopped using them (GHOST_IDLE s)."""
+    while True:
+        time.sleep(2)
+        d = state.get("desk")
+        try:
+            if d and d.ghosts and not state.get("busy") and time.monotonic() - d.last_ghost_use > GHOST_IDLE:
+                EXEC.submit(d.release_idle, GHOST_IDLE)
+        except Exception:
+            pass
 
 
 def _exec(code, confirm):
@@ -376,11 +418,11 @@ def _exec(code, confirm):
     d.confirmed = inputs.consent = bool(confirm)
     vision.pending.clear()
     d.mark()
+    if not inputs.consent:
+        FOCUS.arm()  # first: a window that grabbed the screen since the last step goes back behind the user's
     _overlay_on(d)
     err = ""
     HOOKS.start()
-    if not inputs.consent:
-        FOCUS.arm()
     try:
         state["acting"] = True
         tree = ast.parse(code)
@@ -416,8 +458,9 @@ def _exec(code, confirm):
     except Exception as e:
         after = f"(validate failed: {e})"
     finally:
-        d.release_ghosts()
-        FOCUS.disarm()  # still watching ~1 s: an app may activate itself just after
+        if state["done"]:
+            d.release_ghosts()  # task over; otherwise they stay parked between steps (see Desk.release_idle)
+        FOCUS.disarm(1.5 if state["done"] else GHOST_IDLE + 5)  # keeps watching while the agent thinks
     if tabs:
         after += "\n" + (tabs if tabs.startswith("tabs:") else "tabs: " + tabs)
     try:
@@ -460,8 +503,9 @@ def _tint(ctx):
 
 
 def _ov():
-    """The overlay, or None while overlay(False) turned it off (silent mode)."""
-    return None if state.get("overlay_off") else state["overlay"]
+    """The overlay, or None while overlay(False) turned it off (silent mode) or while winhands works on a window
+    the user does not have in front (nothing of it to show: the border would only flash over their screen)."""
+    return None if state.get("overlay_off") or state.get("overlay_quiet") else state["overlay"]
 
 
 def _overlay_state(ov, s):
@@ -489,7 +533,20 @@ def _overlay_end(ov, stopped, done):
 
 def _overlay_on(d):
     """Border on the monitor the agent acts on, followed in real time: the point of its latest click, the
-    foreground window after keys (where they land), else the target window."""
+    foreground window after keys (where they land), else the target window. Only while the user has the target
+    window in front (or OK'd taking the screen): background work never draws over the user's screen."""
+    try:
+        h = d.win.NativeWindowHandle if d.win else 0
+    except Exception:
+        h = 0
+    fg = inputs._foreground()
+    seen = bool(h) and (fg == h or _u32_ancestor(fg) == h)
+    state["overlay_quiet"] = not (seen or inputs.consent or not inputs.virtual)
+    if state["overlay_quiet"] and state.get("overlay") and not state.get("overlay_off"):
+        try:
+            state["overlay"].hide(0)  # a lingering border of an earlier run goes away now
+        except Exception:
+            pass
     ov = _ov()
     if ov:
         _overlay_state(ov, "acting")
@@ -510,7 +567,7 @@ def _observe(target, mode, region, grid, marks, frames, interval, scale):
     try:
         return _observe_body(target, mode, region, grid, marks, frames, interval, scale)
     finally:
-        FOCUS.disarm()
+        FOCUS.disarm(GHOST_IDLE + 5)
 
 
 def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
@@ -573,9 +630,7 @@ def observe(target: str | int | None = None, mode: str = "auto", region: list[in
     try:
         return _submit(_observe, target, mode, region, grid, marks, frames, interval, min(scale, 2576))
     finally:
-        if state["desk"]:
-            EXEC.submit(state["desk"].release_ghosts)
-        _overlay_end(_ov(), False, False)
+        _overlay_end(_ov(), False, False)  # parked windows stay parked between steps (released when idle)
 
 
 @mcp.tool()
