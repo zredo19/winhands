@@ -323,13 +323,26 @@ def _namespace(d):
     def note(text, app=None):
         memory.note(text, app or _exe_of(d))
 
+    def overlay(on=True):
+        """Show (True) or hide (False) the overlay (border, banner, agent cursor) for this session: silent mode."""
+        state["overlay_off"] = not on
+        ov = state["overlay"]
+        if ov and not on:
+            try:
+                ov.hide(0)
+            except Exception:
+                pass
+        elif ov:
+            _overlay_on(d)
+        return bool(on and ov)
+
     def done():
         """Task finished: drop the overlay and restore any ghost-minimized windows after validation."""
         state["done"] = True
         d.done_flag = True
 
     ns.update(show=show, click_xy=click_xy, click_text=click_text, note=note, notes=memory.notes,
-              save_skill=memory.save_skill, skills=memory.skills, done=done)
+              save_skill=memory.save_skill, skills=memory.skills, done=done, overlay=overlay)
     loaded = memory.load_skills(ns)
     state["skills_loaded"] = loaded
     return ns
@@ -359,7 +372,6 @@ def _exec(code, confirm):
     d.confirmed = bool(confirm)
     vision.pending.clear()
     d.mark()
-    ov = state["overlay"]
     _overlay_on(d)
     err = ""
     HOOKS.start()
@@ -380,7 +392,7 @@ def _exec(code, confirm):
         state["acting"] = False
         HOOKS.stop()
         d.confirmed = False
-        _overlay_end(ov, state["killed"] or state["user"], state["done"])
+        _overlay_end(_ov(), state["killed"] or state["user"], state["done"])
     text = out.getvalue()
     if len(text) > 3000:
         text = text[:3000] + f"\n... [{len(text) - 3000} chars cut]"
@@ -420,13 +432,18 @@ def _submit(fn, *a, timeout=60):
 
 def _tint(ctx):
     """Colour the overlay for the MCP client calling us (claude orange, antigravity blue, codex gray)."""
-    ov = state["overlay"]
+    ov = _ov()
     if ov:
         try:
             from .overlay import provider_for
             ov.set_provider(provider_for(ctx.session.client_params.client_info.name))
         except Exception:
             pass  # cosmetic only
+
+
+def _ov():
+    """The overlay, or None while overlay(False) turned it off (silent mode)."""
+    return None if state.get("overlay_off") else state["overlay"]
 
 
 def _overlay_state(ov, s):
@@ -455,7 +472,7 @@ def _overlay_end(ov, stopped, done):
 def _overlay_on(d):
     """Border on the monitor the agent acts on, followed in real time: the point of its latest click, the
     foreground window after keys (where they land), else the target window."""
-    ov = state["overlay"]
+    ov = _ov()
     if ov:
         _overlay_state(ov, "acting")
 
@@ -532,7 +549,7 @@ def observe(target: str | int | None = None, mode: str = "auto", region: list[in
     finally:
         if state["desk"]:
             EXEC.submit(state["desk"].release_ghosts)
-        _overlay_end(state["overlay"], False, False)
+        _overlay_end(_ov(), False, False)
 
 
 @mcp.tool()
@@ -554,6 +571,7 @@ def run(code: str, timeout: int = 30, confirm: bool = False, ctx: Context | None
       pixel fonts) find_text click_text
       click_xy(x,y,shot) wait_change wait_stable
     Memory: note(text) notes(app|query=) save_skill(name, code, doc) skills()
+    overlay(False) hides the overlay for this session (silent mode); overlay(True) brings it back.
     Returns printed output, images from show(), the UI diff after running, and (when the run sent real
     input) an `input:` line with the target vs the actual foreground window."""
     _tint(ctx)
@@ -566,7 +584,8 @@ def main():
         ov = Overlay()
         if ov.ready.wait(5) and ov.hwnd:
             state["overlay"] = ov
-            inputs.on_move, inputs.on_click = ov.point, lambda btn: ov.click()
+            inputs.on_move = lambda x, y: None if state.get("overlay_off") else ov.point(x, y)
+            inputs.on_click = lambda btn: None if state.get("overlay_off") else ov.click()
             EXEC.submit(lambda: state["desk"].hidden.update(ov.windows))
     mcp.run()
 

@@ -639,6 +639,8 @@ class Desk:
                 w = self.auto.ControlFromHandle(fg) if fg else next(iter(self._wins().values()), None)
                 if not w:
                     raise LookupError("no foreground window found; specify target")
+        self._guard(w)
+        self.ensure_ghost(w.NativeWindowHandle)  # first: a minimized owner hides its dialogs until it is parked again
         for _ in range(4):  # a modal dialog disables its owner: act on the dialog (pickers can nest a confirm box)
             if _u32.IsWindowEnabled(w.NativeWindowHandle):
                 break

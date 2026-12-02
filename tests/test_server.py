@@ -75,3 +75,21 @@ def test_overlay_failures_are_cosmetic():
             raise OSError("window gone")
     server._overlay_state(Bad(), "acting")
     server._overlay_end(Bad(), stopped=False, done=False)
+
+
+def test_overlay_false_silences_the_overlay_for_the_session(monkeypatch):
+    from winhands import server
+    calls = []
+
+    class Ov:
+        def hide(self, linger=0.0):
+            calls.append(("hide", linger))
+
+        def set_state(self, s):
+            calls.append(("state", s))
+    monkeypatch.setattr(server, "state", {**server.state, "overlay": Ov(), "overlay_off": False})
+    assert server._ov() is server.state["overlay"]
+    server.state["overlay_off"] = True
+    assert server._ov() is None
+    server._overlay_end(server._ov(), False, False)  # a run ending in silent mode touches nothing
+    assert calls == []

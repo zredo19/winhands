@@ -433,6 +433,21 @@ def test_resolve_redirects_a_blocked_target_to_its_modal_dialog(monkeypatch):
     assert d.resolve() is owner                        # modeless dialogs (Find) never hijack
 
 
+def test_resolve_finds_the_dialog_of_a_minimized_owner(monkeypatch):
+    """A dialog opened by a parked (ghost) window is hidden with it once the run re-minimizes the owner:
+    resolve parks the owner again first, so the dialog shows up and is the target."""
+    from winhands import uia
+    owner, picker = _Win(1, "Bloc de notas"), _Win(2, "Guardar como", "#32770")
+    d = object.__new__(uia.Desk)
+    d.win, d.deny, d.ghosts = owner, [], {}
+    d._alive = lambda w: True
+    d.auto = type("A", (), {"ControlFromHandle": lambda s, h: {1: owner, 2: picker}[h]})()
+    parked = []
+    d.ensure_ghost = parked.append
+    monkeypatch.setattr(uia, "_dialog_of", lambda h: 2 if h == 1 and parked else None)
+    monkeypatch.setattr(uia, "_u32", _U32())
+    assert d.resolve() is picker and parked[0] == 1
+
 def test_foreground_info_reports_a_targeted_dialog_itself(monkeypatch):
     from winhands import uia
     picker = _Win(2, "Abrir", "#32770")
