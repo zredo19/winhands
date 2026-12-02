@@ -5,7 +5,7 @@ the control view and on-screen elements); pure functions prune, collapse and ren
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
 live element and fails closed (StaleTarget) if it vanished or changed.
 """
-import ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, threading, time
+import ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, sys, threading, time
 
 from . import inputs
 
@@ -372,15 +372,18 @@ class DialogParker:
     (EVENT_OBJECT_SHOW: no input hook, no DLL) hands each shown top-level window to on_show, which moves the
     dialogs of parked owners off-screen next to them."""
 
-    def __init__(self, on_show):
-        self.on_show, self.thread, self.tid = on_show, None, None
+    def __init__(self, on_show, on_create=None):
+        self.on_show, self.on_create, self.thread, self.tid = on_show, on_create, None, None
         self.ready = threading.Event()
         self._proc = _WINEVENTPROC(self._event)  # kept alive: the hook calls it from its own thread
+        self._si = None
 
     def _event(self, hook, event, hwnd, id_object, id_child, tid, ms):
         if hwnd and id_object == 0 and id_child == 0:  # OBJID_WINDOW: the window itself
+            fn = self.on_show if event == 0x8002 else self.on_create if event == 0x8000 else None
             try:
-                self.on_show(hwnd)
+                if fn:
+                    fn(hwnd)
             except Exception:
                 pass
 
@@ -391,6 +394,10 @@ class DialogParker:
         if self.running():
             return
         self.ready.clear()
+        # the hook runs Python: let it in within 1 ms while the main thread walks a11y trees (default 5 ms),
+        # so a new dialog is faded/parked before the screen shows a frame of it
+        self._si = sys.getswitchinterval()
+        sys.setswitchinterval(0.001)
         self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-dialogs")
         self.thread.start()
         self.ready.wait(1)
@@ -400,12 +407,15 @@ class DialogParker:
             _mu.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT
             self.thread.join(1)
         self.thread = self.tid = None
+        if self._si:
+            sys.setswitchinterval(self._si)
+            self._si = None
 
     def _loop(self):
         msg = ctypes.wintypes.MSG()
         _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # create the queue before tid is published
         self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
-        hook = _mu.SetWinEventHook(0x8002, 0x8002, None, self._proc, 0, 0, 0x0002)  # SHOW; OUTOFCONTEXT|SKIPOWN
+        hook = _mu.SetWinEventHook(0x8000, 0x8002, None, self._proc, 0, 0, 0x0002)  # CREATE..SHOW; OUTOFCONTEXT|SKIPOWN
         self.ready.set()
         try:
             while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -414,6 +424,43 @@ class DialogParker:
         finally:
             if hook:
                 _mu.UnhookWinEvent(hook)
+
+
+def _owned(owner):
+    """Top-level windows owned (directly or not) by `owner`."""
+    out = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(h, _):
+        if h != owner and _u32.GetAncestor(h, 3) == owner:
+            out.append(h)
+        return True
+    _u32.EnumWindows(cb, None)
+    return out
+
+
+def _fade(h):
+    """Make a window of another app fully transparent (WS_EX_LAYERED, alpha 0); False if it is layered already."""
+    ex = _u32.GetWindowLongW(h, -20)  # GWL_EXSTYLE
+    if ex & 0x80000:
+        return False
+    _u32.SetWindowLongW(h, -20, ex | 0x80000)
+    _u32.SetLayeredWindowAttributes(h, 0, 0, 2)  # LWA_ALPHA, 0
+    return True
+
+
+def _unfade_window(h):
+    if _u32.IsWindow(h):
+        _u32.SetWindowLongW(h, -20, _u32.GetWindowLongW(h, -20) & ~0x80000)
+        _u32.RedrawWindow(h, None, None, 0x0485)  # INVALIDATE|ERASE|FRAME|ALLCHILDREN
+
+
+def _restore_alpha(h):
+    """A window left fully transparent (by a winhands that died between creating and parking it) shows again."""
+    alpha, flags = ctypes.c_ubyte(), ctypes.wintypes.DWORD()
+    if _u32.GetWindowLongW(h, -20) & 0x80000 and _u32.GetLayeredWindowAttributes(
+            h, None, ctypes.byref(alpha), ctypes.byref(flags)) and flags.value & 2 and alpha.value == 0:
+        _unfade_window(h)
 
 
 def _owned_offscreen(owner):
@@ -511,6 +558,8 @@ def recover_ghosts():
             wp = _WP(ctypes.sizeof(_WP), v[0], 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
             for dlg in _owned_offscreen(h):  # its dialogs were parked too: on screen again when it is restored
                 _u32.SetWindowPos(dlg, 0, v[6] + 60, v[7] + 60, 0, 0, 0x0015)  # NOSIZE|NOZORDER|NOACTIVATE
+            for dlg in _owned(h):
+                _restore_alpha(dlg)
             _u32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE: back to the taskbar, never steals focus
             _u32.SetWindowPlacement(h, ctypes.byref(wp))
             try:
@@ -554,6 +603,104 @@ def browser_action(spec):
 
 
 SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+SWITCHERS = SHELL_CLASSES | {"XamlExplorerHostIslandWindow", "MultitaskingViewFrame", "TaskListThumbnailWnd",
+                             "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"}
+
+
+def _pid_of(h):
+    pid = ctypes.wintypes.DWORD()
+    _u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+    return pid.value
+
+
+class FocusGuard:
+    """Safety net for "never take the user's screen". While winhands acts, a window of an app it drives that comes
+    to the front without the user clicking it (an app activating itself, a UIA call, a dialog) hands the foreground
+    straight back to the window the user had in front. The user switching windows is followed, never fought.
+    Out-of-context WinEvent hook (EVENT_SYSTEM_FOREGROUND): no input hook, no DLL."""
+
+    def __init__(self, desk):
+        self.desk, self.user, self.until, self.gave = desk, 0, 0.0, []
+        self.thread = self.tid = None
+        self.ready = threading.Event()
+        self._proc = _WINEVENTPROC(self._event)
+
+    def arm(self, fg=None):
+        fg = _u32.GetForegroundWindow() if fg is None else fg
+        self.user = fg if _user_window(fg) else 0
+        self.until = float("inf")
+        if self.user and not (self.thread and self.thread.is_alive()):
+            self.ready.clear()
+            self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-focus")
+            self.thread.start()
+            self.ready.wait(1)
+
+    def disarm(self, grace=1.0):
+        """Keep watching a moment: an app may activate itself just after the step that woke it."""
+        self.until = time.monotonic() + grace
+
+    def _event(self, hook, event, hwnd, id_object, id_child, tid, ms):
+        try:
+            self.check(hwnd)
+        except Exception:
+            pass
+
+    def _driven(self):
+        d = self.desk() if callable(self.desk) else self.desk
+        hs = list(getattr(d, "ghosts", {}) or {}) + list(getattr(d, "detached", {}) or {})
+        w = getattr(d, "win", None)
+        try:
+            if w is not None:
+                hs.append(w.NativeWindowHandle)
+        except Exception:
+            pass
+        return {_pid_of(h) for h in hs if h}
+
+    @staticmethod
+    def _clicked(root):
+        """The user just clicked this window, its taskbar button or a window switcher."""
+        pt = ctypes.wintypes.POINT()
+        _u32.GetCursorPos(ctypes.byref(pt))
+        w = _u32.WindowFromPoint(pt)
+        r = _u32.GetAncestor(w, 2) if w else 0  # GA_ROOT
+        return bool(r) and (r == root or _u32.GetAncestor(r, 3) == root or _class_name(r) in SWITCHERS)
+
+    def check(self, h):
+        u = self.user
+        if not u or not h or h == u or inputs.consent or time.monotonic() > self.until:
+            return
+        root = _u32.GetAncestor(h, 3) or h  # GA_ROOTOWNER: a dialog of the user's own window is theirs
+        if root == u:
+            return
+        if not _u32.IsWindow(u):
+            self.user = 0
+            return
+        if _pid_of(root) not in self._driven():
+            if _user_window(h):
+                self.user = h  # the user (or one of their apps) moved on: that window is the one to keep
+            return
+        if inputs.user_idle() < 0.6 and self._clicked(root):
+            self.user = h  # the user clicked the window winhands works on: theirs now
+            return
+        now = time.monotonic()
+        self.gave = [t for t in self.gave if now - t < 2] + [now]
+        if len(self.gave) > 6:
+            return  # something keeps grabbing it: do not fight forever
+        _give_foreground(u)
+
+    def _loop(self):
+        msg = ctypes.wintypes.MSG()
+        _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        hook = _mu.SetWinEventHook(0x0003, 0x0003, None, self._proc, 0, 0, 0x0002)  # FOREGROUND; OUTOFCONTEXT|SKIPOWN
+        self.ready.set()
+        try:
+            while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _u32.TranslateMessage(ctypes.byref(msg))
+                _u32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if hook:
+                _mu.UnhookWinEvent(hook)
 
 
 def _in_front(h):
@@ -619,7 +766,8 @@ class Desk:
         self.detached = {}      # hwnd of a tab click() moved to its own window -> {"orig": browser hwnd, "tab": name}
         self.parked = {}        # dialog hwnd -> (parked owner, x, y on screen where Windows had put it)
         self._park_lock = threading.Lock()
-        self.parker = DialogParker(self._park_dialog)
+        self.faded = set()       # windows made transparent at creation, until they are parked
+        self.parker = DialogParker(self._park_dialog, self._fade_new)
         self.last_ghost_use = 0.0
         self.stop = lambda: None
         self.ct = dict(auto.ControlTypeNames)
@@ -701,8 +849,35 @@ class Desk:
         except Exception:
             pass
 
+    def _fade_new(self, h):
+        """A window was just created: if a parked window owns it (a dialog on its way: Guardar como, a message box),
+        make it fully transparent until it is parked off-screen, so the user never sees a frame of it."""
+        owner = _u32.GetAncestor(h, 3)
+        if not owner or owner == h or owner not in self.ghosts:
+            return
+        if _u32.GetAncestor(h, 1) != _u32.GetDesktopWindow():  # GA_PARENT: top-level windows only
+            return
+        if _fade(h):
+            with self._park_lock:
+                self.faded.add(h)
+
+    def _unfade(self, h):
+        faded = getattr(self, "faded", None)
+        if not faded or h not in faded:
+            return
+        with self._park_lock:
+            faded.discard(h)
+        _unfade_window(h)
+
     def _park_dialog(self, h):
-        """A window just showed: if it is a dialog of a parked window, move it off-screen next to its owner."""
+        """A window just showed: if it is a dialog of a parked window, move it off-screen next to its owner.
+        Either way a window faded at creation is made visible again (off-screen if parked)."""
+        try:
+            self._park(h)
+        finally:
+            self._unfade(h)
+
+    def _park(self, h):
         owner = _u32.GetAncestor(h, 3)  # GA_ROOTOWNER: a confirm box owned by a file dialog counts too
         if not owner or owner == h or owner not in self.ghosts:
             return
@@ -1356,7 +1531,23 @@ class Desk:
         rec, _ = self._checked(self._id(id, name, role))
         if not rec.get("settable"):
             raise ValueError(f"id {id} is not settable")
-        self._ctl(rec).GetValuePattern().SetValue(value, waitTime=0)
+        self._set_text(rec, value)
+
+    def _set_text(self, rec, text):
+        """Replace a field's text without bringing its window up. UIA SetValue on a Win32 edit activates the window
+        (measured: Notepad jumped in front of the user's), so in background mode a Win32 edit gets EM_SETSEL(all) and
+        WM_CHAR (also keeps undo and the modified flag). Anything else gets SetValue, and if that pulled its window
+        up, the user's window gets the foreground back."""
+        ctl = self._ctl(rec)
+        eh = ctl.NativeWindowHandle if inputs.virtual else 0
+        if eh and _class_name(eh) in inputs.EDIT_CLASSES:
+            inputs._u32.SendMessageTimeoutW(eh, 0x00B1, 0, -1, 0x0002, 300, None)  # EM_SETSEL all, SMTO_ABORTIFHUNG
+            inputs.vtext(text, hwnd=eh)
+            return
+        fg0 = _u32.GetForegroundWindow()
+        ctl.GetValuePattern().SetValue(text, waitTime=0)
+        if inputs.virtual and not inputs.consent and _user_window(fg0) and _u32.GetForegroundWindow() != fg0:
+            _give_foreground(fg0)
 
     def action(self, id=None, what="invoke", name=None, role=None):
         """Semantic action: invoke | toggle | select | expand | collapse | scroll_into_view | focus."""
@@ -1364,6 +1555,8 @@ class Desk:
         rec, _ = self._checked(self._id(id, name, role))
         c = self._ctl(rec)
         if what == "focus":
+            if not _in_front(rec["hwnd"]):
+                _may_take_front()  # UIA SetFocus brings the window to the front
             return c.SetFocus()
         get, meth = {"invoke": ("GetInvokePattern", "Invoke"), "toggle": ("GetTogglePattern", "Toggle"),
                      "select": ("GetSelectionItemPattern", "Select"),
@@ -1398,7 +1591,7 @@ class Desk:
                 try:
                     if enter and inputs.virtual and not real:
                         inputs.vclick_at(cx, cy, hwnd=h)
-                    self._ctl(rec).GetValuePattern().SetValue(text, waitTime=0)
+                    self._set_text(rec, text)
                     if enter:
                         if inputs.virtual and not real:
                             time.sleep(0.03)

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import inputs, memory, vision
-from .uia import INTERACTIVE, Desk, recover_ghosts
+from .uia import INTERACTIVE, Desk, FocusGuard, recover_ghosts
 
 LINGER = float(os.environ.get("WINHANDS_LINGER", "3"))   # s the cursor stays up between actions (thinking)
 SHARED = os.environ.get("WINHANDS_SHARED", "1") != "0"   # 0 = strict: any user input aborts a run
@@ -354,6 +354,9 @@ def _exe_of(d):
     return _exe(d.resolve().ProcessId)
 
 
+FOCUS = FocusGuard(lambda: state.get("desk"))  # gives the user's window the foreground back if a driven app takes it
+
+
 def _exec(code, confirm):
     d = state["desk"]
     first = state["ns"] is None
@@ -376,6 +379,8 @@ def _exec(code, confirm):
     _overlay_on(d)
     err = ""
     HOOKS.start()
+    if not inputs.consent:
+        FOCUS.arm()
     try:
         state["acting"] = True
         tree = ast.parse(code)
@@ -412,6 +417,7 @@ def _exec(code, confirm):
         after = f"(validate failed: {e})"
     finally:
         d.release_ghosts()
+        FOCUS.disarm()  # still watching ~1 s: an app may activate itself just after
     if tabs:
         after += "\n" + (tabs if tabs.startswith("tabs:") else "tabs: " + tabs)
     try:
@@ -500,6 +506,14 @@ def _overlay_on(d):
 
 
 def _observe(target, mode, region, grid, marks, frames, interval, scale):
+    FOCUS.arm()  # looking ghosts windows too: same guard as run()
+    try:
+        return _observe_body(target, mode, region, grid, marks, frames, interval, scale)
+    finally:
+        FOCUS.disarm()
+
+
+def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
     d = state["desk"]
     _overlay_on(d)  # looking is working too: keep the border up
     if isinstance(target, str) and target.isdigit():

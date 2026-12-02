@@ -558,6 +558,9 @@ def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, t
                                                        SetWindowPlacement=lambda h, wp: placed.append(h) or 1,
                                                        SetWindowPos=lambda h, *a: moved.append((h, a[1], a[2])) or 1))
     monkeypatch.setattr(uia, "_owned_offscreen", lambda h: [9] if h == 5 else [])  # its parked "Guardar como"
+    restored = []
+    monkeypatch.setattr(uia, "_owned", lambda h: [9] if h == 5 else [])
+    monkeypatch.setattr(uia, "_restore_alpha", restored.append)          # left transparent: visible again
     monkeypatch.setattr(uia, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     row = [0, 2, 0, 0, 0, 0, 10, 20, 810, 620]
     (tmp_path / "ghosts-111.json").write_text(uia.json.dumps({"5": row, "6": row}), encoding="utf-8")
@@ -565,6 +568,7 @@ def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, t
     assert uia.recover_ghosts() == 1
     assert placed == [5]
     assert moved == [(9, 70, 80)]  # the dialog goes back on screen, near where its owner returns
+    assert restored == [9]
     assert not (tmp_path / "ghosts-111.json").exists() and (tmp_path / "ghosts-222.json").exists()
 
 
@@ -701,3 +705,98 @@ def test_app_never_leaves_the_users_window_behind_the_new_one(monkeypatch):
     monkeypatch.setattr(uia.inputs, "consent", True)                  # the user asked to see it: it may come up
     fg[0], spawned[:], given[:], calls[:] = 77, [], [], []
     assert d.app("notepad") == "Bloc de notas" and spawned == [None] and given == []
+
+
+def test_typing_into_a_field_never_brings_its_window_up(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    calls, fg = [], [77]
+    ctl = SimpleNamespace(NativeWindowHandle=5, GetValuePattern=lambda: SimpleNamespace(
+        SetValue=lambda v, waitTime=0: (calls.append(("SetValue", v)), fg.__setitem__(0, 9))))
+    d = object.__new__(uia.Desk)
+    d._ctl = lambda rec: ctl
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "consent", False)
+    monkeypatch.setattr(uia.inputs, "_u32", SimpleNamespace(SendMessageTimeoutW=lambda h, m, w, l, *a: calls.append(("msg", h, m, l))))
+    monkeypatch.setattr(uia.inputs, "vtext", lambda s, hwnd=None: calls.append(("vtext", s, hwnd)))
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: fg[0]))
+    monkeypatch.setattr(uia, "_user_window", lambda h: h == 77)
+    monkeypatch.setattr(uia, "_give_foreground", lambda h: (calls.append(("give", h)), fg.__setitem__(0, h)))
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Edit")                 # classic Win32 edit (Notepad)
+    d._set_text({}, "hola")
+    assert calls == [("msg", 5, 0x00B1, -1), ("vtext", "hola", 5)] and fg == [77]
+    calls.clear()
+    monkeypatch.setattr(uia, "_class_name", lambda h: "HwndWrapper")          # WPF/UWP field: UIA, then give back
+    d._set_text({}, "chao")
+    assert calls == [("SetValue", "chao"), ("give", 77)] and fg == [77]
+
+
+def _guard(monkeypatch, fg_user=77, driven_pid=500, idle=5.0, under_cursor=0, consent=False):
+    from types import SimpleNamespace
+    from winhands import uia
+    gave = []
+    pids = {77: 100, 78: 300, 9: 500, 10: 500}             # 77 user's game, 78 another app, 9/10 driven (Notepad)
+    monkeypatch.setattr(uia, "_pid_of", lambda h: pids.get(h, 0))
+    monkeypatch.setattr(uia, "_user_window", lambda h: h in (77, 78))
+    monkeypatch.setattr(uia, "_give_foreground", gave.append)
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Shell_TrayWnd" if h == 1 else "X")
+    monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle)
+    monkeypatch.setattr(uia.inputs, "consent", consent)
+
+    def cursor_root(p):
+        return under_cursor
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: (h if f == 2 else {10: 9}.get(h, h)), IsWindow=lambda h: 1,
+        GetCursorPos=lambda p: 1, WindowFromPoint=cursor_root))
+    d = SimpleNamespace(ghosts={9: object()}, detached={}, win=None)
+    g = uia.FocusGuard(d)
+    g.user, g.until = fg_user, float("inf")
+    return g, gave
+
+
+def test_focus_guard_gives_the_screen_back_when_a_driven_app_takes_it(monkeypatch):
+    g, gave = _guard(monkeypatch)
+    g.check(9)                                             # Notepad activated itself
+    g.check(10)                                            # its dialog too
+    assert gave == [77, 77] and g.user == 77
+
+
+def test_focus_guard_follows_the_user(monkeypatch):
+    g, gave = _guard(monkeypatch)
+    g.check(78)                                            # the user alt-tabbed to another app of theirs
+    assert gave == [] and g.user == 78
+    g, gave = _guard(monkeypatch, idle=0.1, under_cursor=9)  # the user clicked the window winhands works on
+    g.check(9)
+    assert gave == [] and g.user == 9
+    g, gave = _guard(monkeypatch, idle=0.1, under_cursor=1)  # ... or its taskbar button
+    g.check(9)
+    assert gave == []
+    g, gave = _guard(monkeypatch, consent=True)            # the user OK'd taking the screen for this run
+    g.check(9)
+    assert gave == []
+
+
+def test_focus_guard_does_not_fight_forever(monkeypatch):
+    g, gave = _guard(monkeypatch)
+    for _ in range(10):
+        g.check(9)
+    assert len(gave) == 6
+
+
+def test_a_dialog_of_a_parked_window_is_faded_until_parked(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from winhands import uia
+    ex, calls = {20: 0}, []
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: {3: 5, 1: 1}[f], GetDesktopWindow=lambda: 1, IsWindow=lambda h: 1,
+        GetWindowLongW=lambda h, i: ex[h], SetWindowLongW=lambda h, i, v: ex.__setitem__(h, v),
+        SetLayeredWindowAttributes=lambda h, k, a, f: calls.append(("alpha", a)),
+        RedrawWindow=lambda *a: calls.append("redraw")))
+    d = object.__new__(uia.Desk)
+    d.ghosts, d.faded, d._park_lock = {5: object()}, set(), threading.Lock()
+    d._park = lambda h: calls.append("parked")
+    d._fade_new(20)                                        # created: invisible before it can show
+    assert ex[20] & 0x80000 and calls == [("alpha", 0)] and d.faded == {20}
+    d._park_dialog(20)                                     # shown: off-screen first, then visible again
+    assert calls[1:] == ["parked", "redraw"] and not ex[20] & 0x80000 and d.faded == set()
