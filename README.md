@@ -16,12 +16,9 @@ uv tool install winhands
 winhands setup
 ```
 
-`winhands setup` registers the MCP server in Claude Code (user scope), removes any legacy `winhands-silencioso`
-server entry, and installs both the `winhands` and `winhands-silencioso` skills into `~/.claude` (plus
-`$CLAUDE_CONFIG_DIR` if set), as well as `.gemini` and `.agents` (keeping Antigravity schema notes there).
-Pass `--config-dir DIR` (repeatable) for extra Claude profiles, or `--all-profiles` to include every
-`~/.claude-*` directory containing `.claude.json`. If `claude` is not on your PATH it prints the config
-snippet for other MCP clients instead. Then restart Claude Code and ask it: "open Notepad and type hello".
+`winhands setup` registers the MCP server in Claude Code (user scope) and installs the skill into
+`~/.claude/skills/winhands`. If `claude` is not on your PATH it prints the config snippet for other MCP clients instead.
+Then restart Claude Code and ask it: "open Notepad and type hello".
 
 Already have Python 3.11+? `pip install winhands`, then `winhands setup`.
 
@@ -71,21 +68,18 @@ Its design follows the computer-use harness of OpenAI's GPT-6 Astra in the Codex
 and goes past it where that harness is weak (no key holds, no raw mouse, no local control loops):
 
 1. **Accessibility tree first, pixels when needed.** A Codex-style UI Automation tree
-   (`12 button "Save" (focused)`), plus automatic settled screenshots when a window is canvas-like
+   (`12 button "Save" (focused)`), plus screenshots automatically when a window is canvas-like
    (games, Paint), OCR, grid rulers, Set-of-Marks and burst montages.
 2. **Code mode.** The model writes Python in a persistent REPL and batches many actions per turn,
    including local perceive→act loops that run at 10–30 Hz without model round-trips.
-3. **Built-in validation.** Every `run` waits up to `settle` s (default 0.3, `WINHANDS_SETTLE`) for the UI to settle (`settle=0`
-   disables it for game loops) and returns a UI diff (or the full tree of a new dialog). On canvas
-   windows, `run` attaches one settled auto-shot (or reports `(pixels unchanged)`).
+3. **Built-in validation.** Every `run` returns a UI diff (or the full tree of a new dialog).
 4. **Fail closed.** Element ids are bound to the latest snapshot; changed or vanished targets raise
    `StaleTarget` instead of clicking the wrong thing.
 5. **Takeover UX and safety.** An animated edge glow and status banner (acting, thinking, stopped; with the Ctrl+Alt+Q hint)
    on the controlled monitor, plus an agent cursor with a motion trail and click ripple where real input lands, all in the
-   client's colour and excluded from screenshots. Call `overlay(False)` / `overlay(True)` in `run` to toggle silent mode
-   on the fly (no second MCP server needed).
+   client's colour and excluded from screenshots.
    Ctrl+LeftAlt+Q kill switch, and an automatic abort when the user touches mouse or keyboard.
-   Held inputs are released on abort, risky actions need confirmation, and denylisted windows (`WINHANDS_DENY` extends the list) are blocked.
+   Held inputs are released on abort, risky actions need confirmation, and some windows are denylisted.
 6. **Memory.** Per-app notes and reusable skills (Voyager-style) that persist across sessions.
 
 ## Tools (2, ~815 tokens of schema)
@@ -93,12 +87,11 @@ and goes past it where that harness is weak (no key holds, no raw mouse, no loca
 | Tool | Modes / helpers |
 |---|---|
 | `observe(target, mode, region, grid, marks, frames, scale)` | `auto` (tree + shot if canvas-like), `tree`, `both`, `diff`, `shot`, `ocr`, `burst`, `windows` |
-| `run(code, timeout, confirm, settle)` | UIA: `click set_value action type key scroll find wait_for(gone=) wait_window focus app windows sh` · Input: `press hold key_down key_up type_keys move move_rel click_at drag wheel release_all` · Vision: `show grab pixel find_color locate save_template ocr find_text click_text click_xy wait_text wait_change wait_stable` · Overlay: `overlay(on)` · Memory: `note notes save_skill skills` |
+| `run(code, timeout, confirm)` | UIA: `click set_value action type key scroll find wait_for focus app windows sh` · Input: `press hold key_down key_up type_keys move move_rel click_at drag wheel release_all` · Vision: `show grab pixel find_color locate save_template ocr find_text click_text click_xy wait_change wait_stable` · Memory: `note notes save_skill skills` |
 
 Input uses `SendInput` with scan codes (DirectInput/raw-input games see real keys) and raw relative
-mouse for game cameras. Foreground non-minimized window capture uses fast screen grabs (clipped to the virtual
-desktop); covered windows use `PrintWindow(PW_RENDERFULLCONTENT)`. Without `region`, `wait_text`, `wait_stable`, and
-`wait_change` read the target window. Apps launched with `app()` survive the MCP session (launched through WMI,
+mouse for game cameras. Window capture uses `PrintWindow(PW_RENDERFULLCONTENT)`, so covered windows
+are read correctly. Apps launched with `app()` survive the MCP session (launched through WMI,
 outside the client's kill-on-close job).
 
 ## End-to-end results (real desktop, Windows 10, Spanish UI)
@@ -134,19 +127,6 @@ Notes on method:
   calculator result needs a screenshot. Its failed rep missed the calculator in that snapshot.
 - Windows-MCP dropped rapid consecutive clicks. A 1 s pause between its clicks, not counted, mimics agent pacing.
 
-### Latency profiler
-
-Read-only profiler for measuring regressions without sending input or touching user apps:
-
-```powershell
-python bench/latency.py          # formatted table
-python bench/latency.py --json   # machine-readable output
-```
-
-Measures window enumeration, per-window UIA tree / `observe`, fixed empty `run` overhead, `find(fresh=True)`,
-capture (`PrintWindow` vs screen grab, downscale, JPEG), OCR, and cold stdio startup (`initialize`, 1st & 2nd call).
-Measured with `bench/latency.py` on Windows 10 (live desktop): `UIA root.GetChildren()` 197.8 ms → `Win32 EnumWindows` 0.37 ms (`Desk.windows()` 1.0 ms), `Program Manager` tree 3,948 ms → 0.53 ms, empty `run('1+1')` 49–100 ms (terminal/browser), foreground capture (`1938×1038 → 1280×686`) `PrintWindow` 47.6 ms → screen grab 28.2 ms + `HAMMING` downscale 15.7 ms (`LANCZOS` 32.1 ms), private memory 289 MB → 64 MB (`OPENBLAS_NUM_THREADS=1`), and cold stdio `initialize` 1.31–1.46 s (`observe(windows)` 168–183 ms first / 3.5 ms warm).
-
 ## Manual install
 
 Windows 10 2004+ / 11, Python 3.11+. To run the development version from GitHub with [uv](https://docs.astral.sh/uv/):
@@ -156,17 +136,13 @@ uv tool install --compile-bytecode git+https://github.com/zredo19/winhands
 winhands setup
 ```
 
-`winhands setup` registers the MCP server and installs the skills (normal + [`winhands/SKILL_SILENT.md`](winhands/SKILL_SILENT.md),
-stripping client-only blocks for Claude Code while keeping them for `.gemini` / `.agents`). To install manually:
-`claude mcp add winhands --scope user -- python -m winhands`, and copy [`winhands/SKILL.md`](winhands/SKILL.md) to
-`~/.claude/skills/winhands/SKILL.md` (and [`winhands/SKILL_SILENT.md`](winhands/SKILL_SILENT.md) to
-`~/.claude/skills/winhands-silencioso/SKILL.md`).
+`winhands setup` registers the MCP server and installs the skill (perceive → batch → validate, game guidance, safety
+rules). To do those two steps yourself: `claude mcp add winhands --scope user -- winhands`, and copy
+[`winhands/SKILL.md`](winhands/SKILL.md) to `~/.claude/skills/winhands/SKILL.md`.
 
-Any MCP client works: the server command is `python -m winhands` (stdio). Environment variables:
-`WINHANDS_OVERLAY=0` starts with the overlay off (`overlay(True)` re-enables it), `WINHANDS_AUTOSHOT=1280` sets the
-max edge in px for canvas auto-shots (`0` disables), `WINHANDS_DENY="a,b"` appends comma-separated title substrings to
-the denylist, `WINHANDS_LINGER=45` sets how long the overlay stays up between actions, and `WINHANDS_SHARED=0` enables
-strict mode. From source: `pip install -e .` in a venv, then point the client at `python -m winhands`.
+Any MCP client works: the server command is just `winhands` (stdio). Set `WINHANDS_OVERLAY=0` to hide the
+overlay, `WINHANDS_LINGER=45` for how long it stays up between actions and `WINHANDS_SHARED=0` for strict mode. From source:
+`pip install -e .` in a venv, then point the client at `python -m winhands`.
 
 ## Exo, the voice assistant (experimental)
 
@@ -201,9 +177,8 @@ winhands exo                       # or just run it
 - The low-level keyboard/mouse hooks behind both features exist only while a `run` is acting. Nothing hooks
   system input while the server idles in a Claude Code session.
 - Keys are only sent to a verified foreground target. All held keys and buttons are released on any abort.
-- `sh()`, clicks on elements named like Send, Buy, Pay, Delete, Install or Allow, and Enter in chat apps
-  (`type(enter=True)`, `key`, `press`, `hold`, `key_down`, `type_keys` with Enter) require `run(..., confirm=True)`.
-- Denylisted windows (password managers, banking, plus `WINHANDS_DENY`) are refused.
+- `sh()` and clicks on elements named like Send, Buy, Pay, Delete, Install or Allow require `run(..., confirm=True)`.
+- Denylisted windows (password managers, banking) are refused.
 - `run` executes arbitrary Python: the same privilege as Claude Code's shell tool, gated by the client's permission prompts.
 - Online games with anti-cheat: automation may violate their terms and risk a ban. winhands makes
   no attempt to hide or evade detection.

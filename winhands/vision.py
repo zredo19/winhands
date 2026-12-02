@@ -7,7 +7,6 @@ All coordinates in and out are physical screen px unless a function says otherwi
 import ctypes, io, math, os, re, threading, time
 from ctypes import wintypes as W
 from dataclasses import dataclass
-from . import input_policy
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -19,7 +18,6 @@ try:
 except Exception:
     pass
 for _f, _a, _r in ((_u32.GetWindowRect, (W.HWND, ctypes.POINTER(W.RECT)), W.BOOL),
-                   (_u32.GetForegroundWindow, (), W.HWND), (_u32.IsIconic, (W.HWND,), W.BOOL),
                    (_u32.GetWindowDC, (W.HWND,), W.HDC), (_u32.ReleaseDC, (W.HWND, W.HDC), ctypes.c_int),
                    (_u32.PrintWindow, (W.HWND, W.HDC, W.UINT), W.BOOL),
                    (_gdi.CreateCompatibleDC, (W.HDC,), W.HDC),
@@ -59,7 +57,6 @@ class Shot:
     scale: float        # screen px per image px
     margin: int         # ruler margin (grid) added at left/top of the image
     size: tuple         # image (w, h)
-    background: object = None  # immutable pinned provenance; absent for ordinary desktop shots
 
     def to_screen(self, x, y):
         return (round(self.box[0] + (x - self.margin) * self.scale),
@@ -107,9 +104,6 @@ def _sig(arr, k=8):
 def changed(a, b, thr=12, k=8):
     """Changed k x k cells between two RGB frames -> (cells, bbox or None). Counting cells
     (not mean diff) ignores caret blinks (~3 cells) but catches hovers (~76) and dialogs."""
-    if a.shape[:2] != b.shape[:2]:
-        h, w = b.shape[:2]
-        return max(1, math.ceil(w / k) * math.ceil(h / k)), (0, 0, w, h)
     d = np.abs(_sig(a, k) - _sig(b, k))
     ys, xs = np.nonzero(d > thr)
     if xs.size == 0:
@@ -206,7 +200,6 @@ _tls = threading.local()
 
 
 def _sct():
-    input_policy.require_normal('desktop capture')
     s = getattr(_tls, "sct", None)
     if s is None:
         import mss
@@ -215,7 +208,6 @@ def _sct():
 
 
 def desktop():
-    input_policy.require_normal('desktop bounds read')
     m = _sct().monitors[0]
     return m["left"], m["top"], m["left"] + m["width"], m["top"] + m["height"]
 
@@ -226,7 +218,6 @@ def _box(region):
 
 
 def _screen(region=None):
-    input_policy.require_normal('desktop capture')
     raw = _sct().grab(_box(region))
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
@@ -234,7 +225,6 @@ def _screen(region=None):
 def grab_img(region=None):
     """PIL RGB image of a screen region (x0, y0, x1, y1); None = whole virtual desktop.
     A region inside a covered target window is read from that window (PrintWindow), not the screen."""
-    input_policy.require_normal('legacy region capture')
     h = cover(region) if region and cover else None
     if not h:
         return _screen(region)
@@ -243,23 +233,8 @@ def grab_img(region=None):
     return img.crop((x0 - wb[0], y0 - wb[1], x1 - wb[0], y1 - wb[1]))
 
 
-def _bg_capture(region=None, hwnd=None):
-    if input_policy.is_normal() or input_policy._mode != 'background':
-        return None
-    from . import background_mode as mode, background_capture
-    session = mode._state['sessions'].get(mode._state['current'])
-    if session is None:
-        return None
-    if hwnd is not None and str(hwnd) != session.identity.target_hwnd:
-        raise input_policy.BackgroundBlockedError('Capture hwnd differs from current authorized target')
-    return background_capture.grab_pinned(tuple(map(round, region)) if region is not None else None)
-
-
 def grab(region=None):
     """numpy RGB array (H, W, 3) of a screen region."""
-    bg = _bg_capture(region)
-    if bg is not None:
-        return np.asarray(bg[0])
     return np.asarray(grab_img(region))
 
 
@@ -267,7 +242,6 @@ def grab_window(hwnd):
     """(PIL image, window rect) via PrintWindow(PW_RENDERFULLCONTENT): works while the window is
     covered and never changes focus. Black result (exclusive fullscreen, some GL/DX games) ->
     falls back to the on-screen pixels of the rect."""
-    input_policy.require_normal('unpinned window capture')
     u, g = _u32, _gdi
     r = W.RECT()
     u.GetWindowRect(hwnd, ctypes.byref(r))
@@ -294,29 +268,10 @@ def grab_window(hwnd):
     return img, rect
 
 
-def _fg_box(hwnd, region=None):
-    """Screen rect of hwnd (or region) clipped to the virtual desktop when foreground and not minimized."""
-    fg = _u32.GetForegroundWindow()
-    if not fg or fg != hwnd or _u32.IsIconic(hwnd):
-        return None
-    r = W.RECT()
-    if not _u32.GetWindowRect(hwnd, ctypes.byref(r)) or r.right <= r.left or r.bottom <= r.top:
-        return None
-    dx0, dy0, dx1, dy1 = desktop()
-    if max(r.left, dx0) >= min(r.right, dx1) or max(r.top, dy0) >= min(r.bottom, dy1):
-        return None
-    x0, y0, x1, y1 = map(round, region) if region else (r.left, r.top, r.right, r.bottom)
-    box = (max(x0, dx0), max(y0, dy0), min(x1, dx1), min(y1, dy1))
-    return box if box[2] > box[0] and box[3] > box[1] else None
-
-
 def capture(region=None, hwnd=None):
-    """-> (PIL image, screen box). hwnd: screen grab when foreground (fast, includes popups),
-    else PrintWindow (covered-safe); region: screen box (cropped from window when covered)."""
-    input_policy.require_normal('legacy capture')
+    """-> (PIL image, screen box). hwnd: window pixels (covered-safe); region: screen box
+    (cropped from the window capture when both are given)."""
     if hwnd:
-        if (box := _fg_box(hwnd, region)) is not None:
-            return _screen(box), box
         img, wb = grab_window(hwnd)
         if not region:
             return img, wb
@@ -338,14 +293,9 @@ def _jpeg(img, quality=60):
 def make_shot(region, max_edge=1280, with_grid=False, mark_items=None, quality=60, hwnd=None):
     """Capture region / window -> (Shot, jpeg). mark_items = [(label, screen box)] drawn as SoM."""
     img, box = capture(region, hwnd)
-    return _image_shot(img, box, max_edge, with_grid, mark_items, quality)
-
-
-def _image_shot(img, box, max_edge=1280, with_grid=False, mark_items=None, quality=60):
-    """Format already captured pixels; callers own capture authorization and provenance."""
     w2, h2, s = fit(img.width, img.height, max_edge)
     if s > 1:
-        img = img.resize((w2, h2), Image.Resampling.HAMMING)
+        img = img.resize((w2, h2), Image.Resampling.LANCZOS)
     if mark_items:
         to_img = lambda b: ((b[0] - box[0]) / s, (b[1] - box[1]) / s, (b[2] - box[0]) / s, (b[3] - box[1]) / s)
         img = marks(img, [(lab, to_img(b)) for lab, b in mark_items])
@@ -448,8 +398,7 @@ def ocr_image(img, scale=2.0, lang=None, pixel=False):
 
 
 def _ocr_raw(region=None, scale=None, lang=None, hwnd=None, pixel=False):
-    bg = _bg_capture(region, hwnd)
-    img, box = bg if bg is not None else capture(region, hwnd)
+    img, box = capture(region, hwnd)
     if scale is None:
         scale = 2.0 if img.width * img.height <= 1_000_000 else 1.0
     return ocr_image(img, scale, lang, pixel), box[:2]
@@ -489,13 +438,9 @@ def _tpl_path(name):
 
 
 def save_template(name, region):
-    bg = _bg_capture(region)
-    if bg is None and not input_policy.is_normal():
-        input_policy.require_normal('legacy region capture')
-    img = bg[0] if bg is not None else grab_img(region)
     os.makedirs(os.path.join(HOME, "templates"), exist_ok=True)
     p = _tpl_path(name)
-    img.save(p)
+    grab_img(region).save(p)
     return p
 
 
@@ -507,140 +452,49 @@ def locate(tpl, region=None, threshold=0.85):
         t = np.asarray(Image.open(_tpl_path(tpl)).convert("L"))
     else:
         t = np.asarray((tpl if isinstance(tpl, Image.Image) else Image.fromarray(tpl)).convert("L"))
-    bg = _bg_capture(region)
-    img, box = bg if bg is not None else (grab_img(region), (tuple(map(round, region)) if region else desktop()))
-    hay = np.asarray(img.convert("L"))
+    hay = np.asarray(grab_img(region).convert("L"))
     if t.shape[0] > hay.shape[0] or t.shape[1] > hay.shape[1]:
         return None
     res = cv2.matchTemplate(hay, t, cv2.TM_CCOEFF_NORMED)
     _, score, _, (x, y) = cv2.minMaxLoc(res)
     if score < threshold:
         return None
-    ox, oy = box[:2]
+    ox, oy = (tuple(map(round, region)) if region else desktop())[:2]
     return ox + x + t.shape[1] // 2, oy + y + t.shape[0] // 2, round(float(score), 3)
 
 
 def find_color(rgb, tol=30, region=None, min_px=20):
     """Blobs of a color on screen -> [(x, y, n_px)] screen centres, largest first."""
-    bg = _bg_capture(region)
-    arr, (ox, oy) = (np.asarray(bg[0]), bg[1][:2]) if bg is not None else (
-        grab(region), (tuple(map(round, region)) if region else desktop())[:2])
-    return [(round(x + ox), round(y + oy), n) for x, y, n in color_blobs(arr, rgb, tol, min_px)]
+    ox, oy = (tuple(map(round, region)) if region else desktop())[:2]
+    return [(round(x + ox), round(y + oy), n) for x, y, n in color_blobs(grab(region), rgb, tol, min_px)]
 
 
 # ---------- change waits ----------
 
-def _grab_frame(region=None, hwnd=None):
-    """-> (numpy RGB array, screen box). Uses capture() when hwnd is given."""
-    if hwnd is None:
-        bg = _bg_capture(region)
-        if bg is not None:
-            return np.asarray(bg[0]), bg[1]
-        return grab(region), (tuple(map(round, region)) if region else desktop())
-    bg = _bg_capture(region, hwnd)
-    img, box = bg if bg is not None else capture(region, hwnd)
-    return np.asarray(img), box
-
-
-def wait_change(region=None, timeout=5.0, min_cells=5, interval=0.05, hwnd=None):
-    """Block until the region or window visibly changes -> changed bbox (screen) or None on timeout."""
-    if check:
-        check()
-    base, box = _grab_frame(region, hwnd)
-    end = time.monotonic() + timeout
+def wait_change(region=None, timeout=5.0, min_cells=5, interval=0.05):
+    """Block until the region visibly changes -> changed bbox (screen) or None on timeout."""
+    base, end = grab(region), time.monotonic() + timeout
+    ox, oy = (tuple(map(round, region)) if region else desktop())[:2]
     while time.monotonic() < end:
         if check:
             check()
-        left = end - time.monotonic()
-        if left <= 0:
-            break
-        time.sleep(min(interval, left))
-        if check:
-            check()
-        cur, cbox = (grab(region), box) if hwnd is None else _grab_frame(region, hwnd)
-        if cur.shape[:2] != base.shape[:2]:
-            return cbox
-        cells, bb = changed(base, cur)
+        time.sleep(interval)
+        cells, bb = changed(base, grab(region))
         if cells >= min_cells:
-            ox, oy = cbox[:2]
-            return bb[0] + ox, bb[1] + oy, min(cbox[2], bb[2] + ox), min(cbox[3], bb[3] + oy)
+            return bb[0] + ox, bb[1] + oy, bb[2] + ox, bb[3] + oy
     return None
 
 
-def wait_stable(region=None, timeout=5.0, interval=0.1, max_cells=4, n=3, hwnd=None):
+def wait_stable(region=None, timeout=5.0, interval=0.1, max_cells=4, n=3):
     """Block until n consecutive frames barely change (animations/loading done) -> bool."""
-    if check:
-        check()
-    prev = grab(region) if hwnd is None else _grab_frame(region, hwnd)[0]
-    calm, end = 0, time.monotonic() + timeout
+    prev, calm, end = grab(region), 0, time.monotonic() + timeout
     while time.monotonic() < end:
         if check:
             check()
-        left = end - time.monotonic()
-        if left <= 0:
-            break
-        time.sleep(min(interval, left))
-        if check:
-            check()
-        cur = grab(region) if hwnd is None else _grab_frame(region, hwnd)[0]
-        calm = calm + 1 if cur.shape[:2] == prev.shape[:2] and changed(prev, cur)[0] <= max_cells else 0
+        time.sleep(interval)
+        cur = grab(region)
+        calm = calm + 1 if changed(prev, cur)[0] <= max_cells else 0
         prev = cur
         if calm >= n:
             return True
     return False
-
-
-def settle(hwnd, base=None, timeout=1.0, interval=0.06, calm=2, max_cells=4):
-    """Wait until the window's pixels stop changing (`calm` consecutive frames `interval` apart differing
-    in <= max_cells 8x8 cells) or timeout. base = (img, box) from capture(None, hwnd) taken BEFORE the
-    action, or None. -> (img, box, changed): last frame, its screen box, and the screen bbox of what
-    differs from base; changed is None only when base is given, has the same size, and nothing changed.
-    timeout=0: one capture, no waiting."""
-    input_policy.require_normal('pixel settle')
-    if check:
-        check()
-    prev_img, box = capture(None, hwnd)
-    prev = np.asarray(prev_img)
-    end, streak = time.monotonic() + timeout, 0
-    while timeout > 0 and streak < calm:
-        if check:
-            check()
-        left = end - time.monotonic()
-        if left <= 0:
-            break
-        time.sleep(min(interval, left))
-        if check:
-            check()
-        cur_img, box = capture(None, hwnd)
-        cur = np.asarray(cur_img)
-        if cur.shape[:2] == prev.shape[:2] and changed(prev, cur)[0] <= max_cells:
-            streak += 1
-        else:
-            streak = 0
-        prev_img, prev = cur_img, cur
-    if base is None:
-        return prev_img, box, box
-    b_arr = np.asarray(base[0])
-    if b_arr.shape[:2] != prev.shape[:2]:
-        return prev_img, box, box
-    _, bb = changed(b_arr, prev)
-    if bb is None:
-        return prev_img, box, None
-    ox, oy = box[:2]
-    return prev_img, box, (ox + bb[0], oy + bb[1], min(box[2], ox + bb[2]), min(box[3], oy + bb[3]))
-
-
-def wait_text(text, region=None, timeout=10.0, gone=False, hwnd=None, interval=0.25, pixel=False):
-    """Poll OCR until text is on screen -> its screen centre (x, y); gone=True: until it is no longer
-    found -> True. Raises TimeoutError."""
-    end = time.monotonic() + timeout
-    while True:
-        if check:
-            check()
-        p = find_text(text, region, hwnd=hwnd, pixel=pixel)
-        if (p is None) if gone else (p is not None):
-            return True if gone else p
-        left = end - time.monotonic()
-        if left <= 0:
-            raise TimeoutError(f"text {text!r} {'still present' if gone else 'not found'} in {timeout}s")
-        time.sleep(min(interval, left))

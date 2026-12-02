@@ -8,7 +8,7 @@ Token estimate: text = chars / 3.5; images = ceil(w/28) * ceil(h/28) (Anthropic 
 
 Usage: python bench.py <path-to-windows-mcp.exe> [reps]
 """
-import asyncio, ctypes, ctypes.wintypes as W, io, json, math, os, re, subprocess, sys, tempfile, time
+import asyncio, io, json, math, os, re, subprocess, sys, tempfile, time
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -51,52 +51,11 @@ class Meter:
         return text_of(res.content)
 
 
-_WM_CLOSE = 0x0010
-_BENCH_EXES = {"notepad.exe", "calculatorapp.exe", "applicationframehost.exe"}
-_u32 = ctypes.WinDLL("user32", use_last_error=True)
-_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_u32.IsWindowVisible.argtypes, _u32.IsWindowVisible.restype = (W.HWND,), W.BOOL
-_u32.IsWindow.argtypes, _u32.IsWindow.restype = (W.HWND,), W.BOOL
-_u32.PostMessageW.argtypes, _u32.PostMessageW.restype = (W.HWND, W.UINT, W.WPARAM, W.LPARAM), W.BOOL
-_u32.GetWindowThreadProcessId.argtypes = (W.HWND, ctypes.POINTER(W.DWORD))
-_k32.OpenProcess.argtypes, _k32.OpenProcess.restype = (W.DWORD, W.BOOL, W.DWORD), W.HANDLE
-_k32.QueryFullProcessImageNameW.argtypes = (W.HANDLE, W.DWORD, W.LPWSTR, ctypes.POINTER(W.DWORD))
-_k32.CloseHandle.argtypes = (W.HANDLE,)
-_WNDENUMPROC = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
-_u32.EnumWindows.argtypes, _u32.EnumWindows.restype = (_WNDENUMPROC, W.LPARAM), W.BOOL
-
-
-def _top_hwnds():
-    out = []
-    cb = _WNDENUMPROC(lambda h, _: (out.append(h) if _u32.IsWindowVisible(h) else None, True)[1])
-    _u32.EnumWindows(cb, 0)
-    return out
-
-
-def _exe_of(hwnd):
-    pid = W.DWORD()
-    _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    hp = _k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not hp:
-        return ""
-    try:
-        buf, n = ctypes.create_unicode_buffer(260), W.DWORD(260)
-        ok = _k32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(n))
-        return os.path.basename(buf.value).lower() if ok else ""
-    finally:
-        _k32.CloseHandle(hp)
-
-
-def cleanup(before=None):
-    """Close only windows opened by the benchmark since `before`, via WM_CLOSE (never by process name)."""
-    if not before:
-        return
-    opened = [h for h in _top_hwnds() if h not in before and _exe_of(h) in _BENCH_EXES]
-    for h in opened:
-        _u32.PostMessageW(h, _WM_CLOSE, 0, 0)
-    end = time.monotonic() + 2.0
-    while opened and time.monotonic() < end and any(_u32.IsWindow(h) for h in opened):
-        time.sleep(0.05)
+def cleanup():
+    subprocess.run(["powershell", "-NoProfile", "-Command",
+                    "Get-Process notepad,CalculatorApp -ErrorAction SilentlyContinue | Stop-Process -Force"],
+                   capture_output=True)
+    time.sleep(1)
 
 
 def loc(tree, name):
@@ -177,7 +136,7 @@ async def run_suite(params, tasks, label, reps):
                      for t in (await s.list_tools()).tools)
         for rep in range(reps):
             for name, fn in tasks:
-                before = set(_top_hwnds())
+                cleanup()
                 m = Meter(s)
                 path = os.path.join(OUT, f"bench_{label}_{rep}.txt")
                 if os.path.exists(path):
@@ -186,12 +145,11 @@ async def run_suite(params, tasks, label, reps):
                     ok = await (fn(m, path) if "notepad" in name else fn(m))
                 except Exception as e:
                     ok, m.log = False, m.log + [("ERROR", repr(e)[:80], 0)]
-                finally:
-                    cleanup(before)
                 check = CHECKS.pop() if CHECKS else None
                 rows.append(dict(server=label, task=name, rep=rep, ok=ok, check=check, calls=m.calls,
                                  ms=round(m.ms), tokens=round(m.tok), log=m.log))
                 print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
+    cleanup()
     return schema, rows
 
 
