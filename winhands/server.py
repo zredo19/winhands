@@ -54,7 +54,9 @@ def _init():
     def _on_input_action():
         d.acted = True
         if d.win and d._alive(d.win):
-            d._reset_wake(d.win.NativeWindowHandle)
+            h = d.win.NativeWindowHandle
+            d.lock_window(h)
+            d._reset_wake(h)
 
     inputs.on_action = _on_input_action
     vision.cover = lambda region: _covered_target(d, region)
@@ -64,6 +66,7 @@ def _init():
     state["desk"] = d
     state["cdp"] = c
     atexit.register(d.release_ghosts)
+    atexit.register(lambda: d.unlock_windows(clear_claims=True))
     atexit.register(c.close)
     threading.Thread(target=_ghost_reaper, daemon=True, name="winhands-ghost-reaper").start()
     threading.Thread(target=_start_watchdog, daemon=True, name="winhands-watchdog").start()
@@ -702,23 +705,25 @@ def _exec(code, confirm):
         _overlay_end(_ov_raw(), state["killed"] or state["user"], state["done"])
     text = _clip_run_output(out.getvalue())
     tabs = ""
-    if d.detached and state["done"]:  # task over: the tabs click() moved out go back to the user's window
-        try:
-            tabs = d.reattach_tabs()
-        except Exception as e:
-            tabs = f"tabs: could not move them back ({e})"
-    elif d.detached:
-        tabs = (f"{len(d.detached)} browser tab(s) moved to their own minimized window so the user's tab never "
-                "changes; done() at the end moves them back")
     try:
-        after = c.after_action() if (c and (c.active or c.acted)) else d.after_action()
-    except Exception as e:
-        after = f"(validate failed: {e})"
+        if d.detached and state["done"]:  # task over: the tabs click() moved out go back to the user's window
+            try:
+                tabs = d.reattach_tabs()
+            except Exception as e:
+                tabs = f"tabs: could not move them back ({e})"
+        elif d.detached:
+            tabs = (f"{len(d.detached)} browser tab(s) moved to their own minimized window so the user's tab never "
+                    "changes; done() at the end moves them back")
+        try:
+            after = c.after_action() if (c and (c.active or c.acted)) else d.after_action()
+        except Exception as e:
+            after = f"(validate failed: {e})"
     finally:
         if state["done"]:
             if c and c.active:
                 c.done()
             d.release_ghosts()  # task over; otherwise they stay parked between steps (see Desk.release_idle)
+        d.unlock_windows(clear_claims=bool(state["done"]))
         FOCUS.disarm(1.5 if state["done"] else GHOST_IDLE + 5)  # keeps watching while the agent thinks
     if tabs:
         after += "\n" + (tabs if tabs.startswith("tabs:") else "tabs: " + tabs)
@@ -842,6 +847,7 @@ def _observe(target, mode, region, grid, marks, frames, interval, scale):
     try:
         return _observe_body(target, mode, region, grid, marks, frames, interval, scale)
     finally:
+        state["desk"].unlock_windows(clear_claims=False)
         FOCUS.disarm(GHOST_IDLE + 5)
 
 

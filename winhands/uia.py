@@ -5,7 +5,7 @@ the control view and on-screen elements); pure functions prune, collapse and ren
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
 live element and fails closed (StaleTarget) if it vanished or changed.
 """
-import collections, ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, sys, threading, time
+import atexit, collections, contextlib, ctypes, ctypes.wintypes, json, logging, os, pathlib, re, subprocess, sys, threading, time, weakref
 
 from . import inputs
 
@@ -37,6 +37,10 @@ class StaleTarget(Exception):
 
 class GuardBlocked(Exception):
     """Risky action needs run(..., confirm=True) after asking the user."""
+
+
+class WindowBusy(RuntimeError):
+    """Another live winhands session holds the exclusive lock on this window or clipboard."""
 
 
 # ---------- pure logic (unit tested) ----------
@@ -437,11 +441,93 @@ for _f, _a, _r in ((_mu.GetMenu, (_W.HWND,), _W.HMENU), (_mu.GetSubMenu, (_W.HME
                    (_mu.EmptyClipboard, (), _W.BOOL), (_mu.IsClipboardFormatAvailable, (_W.UINT,), _W.BOOL),
                    (_mu.GetClipboardData, (_W.UINT,), ctypes.c_void_p),
                    (_mu.SetClipboardData, (_W.UINT, ctypes.c_void_p), ctypes.c_void_p),
+                   (_mu.EnumClipboardFormats, (_W.UINT,), _W.UINT),
+                   (_mu.GetClipboardFormatNameW, (_W.UINT, _W.LPWSTR, ctypes.c_int), ctypes.c_int),
+                   (_mu.RegisterClipboardFormatW, (_W.LPCWSTR,), _W.UINT),
                    (_mk.GlobalAlloc, (_W.UINT, ctypes.c_size_t), ctypes.c_void_p),
+                   (_mk.GlobalSize, (ctypes.c_void_p,), ctypes.c_size_t),
                    (_mk.GlobalLock, (ctypes.c_void_p,), ctypes.c_void_p),
                    (_mk.GlobalUnlock, (ctypes.c_void_p,), _W.BOOL),
-                   (_mk.GlobalFree, (ctypes.c_void_p,), ctypes.c_void_p)):
+                   (_mk.GlobalFree, (ctypes.c_void_p,), ctypes.c_void_p),
+                   (_mk.CreateMutexW, (ctypes.c_void_p, _W.BOOL, _W.LPCWSTR), ctypes.c_void_p),
+                   (_mk.WaitForSingleObject, (ctypes.c_void_p, _W.DWORD), _W.DWORD),
+                   (_mk.ReleaseMutex, (ctypes.c_void_p,), _W.BOOL),
+                   (_mk.CloseHandle, (ctypes.c_void_p,), _W.BOOL)):
     _f.argtypes, _f.restype = _a, _r
+
+
+_CLIP_STANDARD_HGLOBAL = frozenset({1, 7, 8, 13, 15, 16, 17})  # TEXT, OEMTEXT, DIB, UNICODETEXT, HDROP, LOCALE, DIBV5
+_CLIP_SKIP_NAMES = frozenset({"DataObject", "Ole Private Data", "Embed Source", "Embedded Object",
+                              "Link Source", "ObjectLink", "OwnerLink"})
+_CLIP_MAX_FORMAT_BYTES = 32 * 1024 * 1024
+_CLIP_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_CLIP_MUTEX_NAME = "Local\\winhands-clipboard"
+_CLIP_HISTORY_FORMATS = None
+
+
+def _clip_history_formats():
+    global _CLIP_HISTORY_FORMATS
+    if _CLIP_HISTORY_FORMATS is None:
+        _CLIP_HISTORY_FORMATS = (
+            (_mu.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing"), b"\x01\x00\x00\x00"),
+            (_mu.RegisterClipboardFormatW("CanIncludeInClipboardHistory"), b"\x00\x00\x00\x00"),
+            (_mu.RegisterClipboardFormatW("CanUploadToCloudClipboard"), b"\x00\x00\x00\x00"),
+        )
+    return _CLIP_HISTORY_FORMATS
+
+
+def _clip_put_bytes(fmt, raw):
+    if not fmt or not raw:
+        return False
+    h = _mk.GlobalAlloc(0x0002, len(raw))  # GMEM_MOVEABLE
+    if not h:
+        return False
+    p = _mk.GlobalLock(h)
+    if not p:
+        _mk.GlobalFree(h)
+        return False
+    try:
+        ctypes.memmove(p, raw, len(raw))
+    finally:
+        _mk.GlobalUnlock(h)
+    if not _mu.SetClipboardData(fmt, h):
+        _mk.GlobalFree(h)
+        return False
+    return True
+
+
+def _clip_format_name(fmt):
+    buf = ctypes.create_unicode_buffer(256)
+    n = _mu.GetClipboardFormatNameW(fmt, buf, 256)
+    return buf.value[:n] if n > 0 else ""
+
+
+@contextlib.contextmanager
+def _clip_lock(timeout=5.0, stop=None, name=None):
+    """Cross-process Windows named mutex around clipboard read/write/restore so concurrent winhands
+    sessions never cross-contaminate copy()/paste() data. Auto-recovers on WAIT_ABANDONED."""
+    hm = _mk.CreateMutexW(None, False, name or _CLIP_MUTEX_NAME)
+    if not hm:
+        yield
+        return
+    acquired = False
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    try:
+        while True:
+            if stop:
+                stop()
+            rem_ms = max(0, min(50, int((deadline - time.monotonic()) * 1000)))
+            rc = _mk.WaitForSingleObject(hm, rem_ms)
+            if rc in (0, 0x00000080):  # WAIT_OBJECT_0 | WAIT_ABANDONED
+                acquired = True
+                break
+            if time.monotonic() >= deadline:
+                raise WindowBusy("clipboard is busy (another winhands session is copying/pasting)")
+        yield
+    finally:
+        if acquired:
+            _mk.ReleaseMutex(hm)
+        _mk.CloseHandle(hm)
 
 
 def _open_clip():
@@ -477,21 +563,81 @@ def _clip_set(text):
         raise OSError("could not open Windows clipboard")
     try:
         data = (str(text) + "\x00").encode("utf-16-le")
-        h = _mk.GlobalAlloc(0x0002, len(data))  # GMEM_MOVEABLE
-        if not h:
-            raise MemoryError("GlobalAlloc failed for clipboard")
-        p = _mk.GlobalLock(h)
-        if not p:
-            _mk.GlobalFree(h)
-            raise OSError("GlobalLock failed for clipboard")
-        try:
-            ctypes.memmove(p, data, len(data))
-        finally:
-            _mk.GlobalUnlock(h)
         _mu.EmptyClipboard()
-        if not _mu.SetClipboardData(13, h):
-            _mk.GlobalFree(h)
+        if not _clip_put_bytes(13, data):
             raise OSError("SetClipboardData failed")
+    finally:
+        _mu.CloseClipboard()
+
+
+_CLIP_GET_ORIG = _clip_get
+_CLIP_SET_ORIG = _clip_set
+
+
+def _clip_set_transient(text):
+    """Write temporary clipboard text excluded from Windows Clipboard History (Win+V) and Cloud Clipboard."""
+    if _clip_set is not _CLIP_SET_ORIG:
+        _clip_set(text)
+        return
+    if not _open_clip():
+        raise OSError("could not open Windows clipboard")
+    try:
+        data = (str(text) + "\x00").encode("utf-16-le")
+        _mu.EmptyClipboard()
+        if not _clip_put_bytes(13, data):
+            raise OSError("SetClipboardData failed")
+        for fmt, raw in _clip_history_formats():
+            _clip_put_bytes(fmt, raw)
+    finally:
+        _mu.CloseClipboard()
+
+
+def _clip_save():
+    """Snapshot all copyable HGLOBAL clipboard formats (text, DIB/DIBV5 screenshots, HDROP files, HTML,
+    RTF, PNG, custom registered formats) so copy()/paste() never wipes non-text user clipboard content."""
+    if _clip_get is not _CLIP_GET_ORIG or _clip_set is not _CLIP_SET_ORIG:
+        return ("__text__", _clip_get())
+    if not _open_clip():
+        return None
+    saved, total = [], 0
+    try:
+        fmt = _mu.EnumClipboardFormats(0)
+        while fmt:
+            copyable = fmt in _CLIP_STANDARD_HGLOBAL or (
+                0xC000 <= fmt <= 0xFFFF and _clip_format_name(fmt) not in _CLIP_SKIP_NAMES
+            )
+            if copyable:
+                h = _mu.GetClipboardData(fmt)
+                if h:
+                    sz = _mk.GlobalSize(h)
+                    if 0 < sz <= _CLIP_MAX_FORMAT_BYTES and total + sz <= _CLIP_MAX_TOTAL_BYTES:
+                        p = _mk.GlobalLock(h)
+                        if p:
+                            try:
+                                saved.append((fmt, ctypes.string_at(p, sz)))
+                                total += sz
+                            finally:
+                                _mk.GlobalUnlock(h)
+            fmt = _mu.EnumClipboardFormats(fmt)
+        return saved
+    finally:
+        _mu.CloseClipboard()
+
+
+def _clip_restore(snap):
+    """Restore a snapshot returned by _clip_save() atomically inside one OpenClipboard transaction."""
+    if snap is None:
+        return
+    if isinstance(snap, tuple) and len(snap) == 2 and snap[0] == "__text__":
+        if snap[1] is not None:
+            _clip_set(snap[1])
+        return
+    if not _open_clip():
+        return
+    try:
+        _mu.EmptyClipboard()
+        for fmt, raw in snap:
+            _clip_put_bytes(fmt, raw)
     finally:
         _mu.CloseClipboard()
 
@@ -811,6 +957,8 @@ def recover_ghosts():
             r = ctypes.wintypes.RECT()
             if not _u32.IsWindow(h) or not _u32.GetWindowRect(h, ctypes.byref(r)) or not _is_parked_rect(r, h):
                 continue
+            if WindowLocks().other_active(h):
+                continue  # another live winhands session took over this window: do not minimize under it
             P = ctypes.wintypes.POINT
             wp = _WP(ctypes.sizeof(_WP), v[0], 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
             for dlg in _owned_offscreen(h):  # its dialogs were parked too: on screen again when it is restored
@@ -826,6 +974,206 @@ def recover_ghosts():
             n += 1
         f.unlink(missing_ok=True)
     return n
+
+
+# ---------- cross-process multi-agent window coordination ----------
+
+LOCK_TIMEOUT = float(os.environ.get("WINHANDS_LOCK_TIMEOUT", "15"))
+CLAIM_TTL = float(os.environ.get("WINHANDS_CLAIM_TTL", "35"))
+
+
+def _cleanup_locks(ref):
+    wl = ref()
+    if wl is not None:
+        try:
+            wl.release_all()
+        except Exception:
+            pass
+
+
+class WindowLocks:
+    """Cross-process per-hwnd coordination for concurrent winhands MCP sessions (Claude/Antigravity/Velox).
+    Layer 1: Windows named kernel mutex (`Local\\winhands-hwnd-<h>`) serializes every run/observe step on the
+    same window and auto-recovers immediately if a holder crashes (`WAIT_ABANDONED`).
+    Layer 2: Lightweight lease JSON in `%LOCALAPPDATA%\\winhands\\locks\\` publishes live ownership (`busy`/`idle`)
+    so windows() flags active peers, observe() warns on overlap, and release_ghosts() never minimizes a window
+    another live winhands session is actively driving."""
+
+    def __init__(self, lock_dir=None, prefix="Local\\winhands", timeout=None, claim_ttl=None):
+        self._dir = pathlib.Path(lock_dir) if lock_dir is not None else None
+        self._prefix = prefix
+        self._timeout = LOCK_TIMEOUT if timeout is None else float(timeout)
+        self._claim_ttl = CLAIM_TTL if claim_ttl is None else float(claim_ttl)
+        self._held = {}       # hwnd -> (mutex_handle, owner_tid)
+        self._claimed = set() # hwnds whose lease file this process wrote
+        self._notices = {}    # hwnd -> one-shot coordination note surfaced in observe()
+        self._rlock = threading.RLock()
+        self._atexit_done = False
+
+    def _ensure_atexit(self):
+        if not self._atexit_done:
+            self._atexit_done = True
+            atexit.register(_cleanup_locks, weakref.ref(self))
+
+    def _lock_dir(self):
+        return self._dir if self._dir is not None else (_GHOST_DIR / "locks")
+
+    def _file(self, h):
+        return self._lock_dir() / f"hwnd-{int(h)}.json"
+
+    def read_claim(self, h, ignore_self=True):
+        """Active lease metadata for hwnd, or None if free / expired / owner PID is dead (pruned automatically)."""
+        if not h:
+            return None
+        f = self._file(h)
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        try:
+            pid = int(data.get("pid", 0))
+            ts = float(data.get("ts", 0.0))
+        except (TypeError, ValueError):
+            return None
+        if ignore_self and pid == os.getpid():
+            return None
+        if not pid or not _alive_pid(pid):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        age = max(0.0, time.time() - ts)
+        st = data.get("state", "idle")
+        if st != "busy" and age > self._claim_ttl:
+            if age > self._claim_ttl * 4:
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None
+        return {"pid": pid, "hwnd": int(h), "state": st, "ts": ts, "age": age, "title": str(data.get("title") or "")}
+
+    def _write_claim(self, h, state, title=""):
+        try:
+            d = self._lock_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            dst = self._file(h)
+            tmp = d / f"hwnd-{int(h)}.{os.getpid()}.tmp"
+            payload = {"pid": os.getpid(), "hwnd": int(h), "state": state, "ts": time.time(),
+                       "title": _clip(title or _title(h), 80)}
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, dst)
+        except OSError:
+            pass
+
+    def _remove_claim(self, h):
+        f = self._file(h)
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if int(data.get("pid", 0)) == os.getpid():
+                f.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+
+    def acquire(self, h, stop=None, timeout=None):
+        """Acquire exclusive cross-process execution lock for hwnd (re-entrant on the same thread)."""
+        h = int(h or 0)
+        if h <= 0:
+            return None
+        tid = threading.get_ident()
+        with self._rlock:
+            held = self._held.get(h)
+            if held and held[1] == tid:
+                return None
+        prev = self.read_claim(h, ignore_self=True)
+        hm = _mk.CreateMutexW(None, False, f"{self._prefix}-hwnd-{h}")
+        if not hm:
+            return None
+        wait_s = self._timeout if timeout is None else float(timeout)
+        t0 = time.monotonic()
+        deadline = t0 + max(0.0, wait_s)
+        acquired = False
+        abandoned = False
+        try:
+            while True:
+                if stop:
+                    stop()
+                rem_ms = max(0, min(50, int((deadline - time.monotonic()) * 1000)))
+                rc = _mk.WaitForSingleObject(hm, rem_ms)
+                if rc == 0:
+                    acquired = True
+                    break
+                if rc == 0x00000080:  # WAIT_ABANDONED: previous holder crashed
+                    acquired = True
+                    abandoned = True
+                    break
+                if time.monotonic() >= deadline:
+                    break
+        except BaseException:
+            _mk.CloseHandle(hm)
+            raise
+        if not acquired:
+            _mk.CloseHandle(hm)
+            holder = self.read_claim(h, ignore_self=True) or prev
+            who = f"pid={holder['pid']}" if holder else "another winhands session"
+            title = _clip((holder.get("title") if holder else "") or _title(h), 60)
+            label = f" ({title!r})" if title else ""
+            raise WindowBusy(f"window hwnd={h}{label} is busy ({who} held the lock for {wait_s:.1f}s); "
+                             "retry or target a separate window/tab")
+        with self._rlock:
+            self._ensure_atexit()
+            self._held[h] = (hm, tid)
+            self._claimed.add(h)
+        self._write_claim(h, "busy")
+        waited = time.monotonic() - t0
+        msg = None
+        if abandoned:
+            msg = f"recovered abandoned lock on hwnd={h} (previous winhands session exited unexpectedly)"
+        elif waited >= 0.05:
+            who = f"pid={prev['pid']}" if prev else "another winhands session"
+            msg = f"waited {waited:.1f}s for {who} to finish on hwnd={h}"
+        elif prev:
+            msg = (f"window hwnd={h} was used {prev['age']:.1f}s ago by another winhands session (pid={prev['pid']}) "
+                   "— actions are serialized; detach or open a separate window to work in parallel")
+        if msg:
+            self._notices[h] = msg
+        return msg
+
+    def release_run(self, clear_claims=False):
+        """Release all execution mutexes held by the current thread; downgrade leases to idle or delete on done()."""
+        tid = threading.get_ident()
+        with self._rlock:
+            mine = [(h, hm) for h, (hm, otid) in list(self._held.items()) if otid == tid]
+            for h, hm in mine:
+                self._held.pop(h, None)
+                if clear_claims:
+                    self._remove_claim(h)
+                    self._claimed.discard(h)
+                else:
+                    self._write_claim(h, "idle")
+                _mk.ReleaseMutex(hm)
+                _mk.CloseHandle(hm)
+            if clear_claims:
+                for h in list(self._claimed):
+                    if h not in self._held:
+                        self._remove_claim(h)
+                        self._claimed.discard(h)
+                self._notices.clear()
+
+    def release_all(self):
+        self.release_run(clear_claims=True)
+        with self._rlock:
+            for h in list(self._claimed):
+                self._remove_claim(h)
+            self._claimed.clear()
+            self._notices.clear()
+
+    def pop_notice(self, h):
+        return self._notices.pop(int(h), None)
+
+    def other_active(self, h):
+        return self.read_claim(h, ignore_self=True)
 
 
 BROWSERS = {"brave.exe", "chrome.exe", "msedge.exe", "opera.exe", "vivaldi.exe", "chromium.exe", "thorium.exe"}
@@ -1246,6 +1594,7 @@ class Desk:
         self.flat = {}          # hwnd -> nodes of the latest snapshot (find() cache)
         self.canvas = {}        # hwnd -> canvas-like at the latest observe (after_action skips its diff)
         self.ghosts = GhostBook()  # hwnd -> original _WP (WINDOWPLACEMENT) for minimized windows kept active off-screen
+        self.locks = WindowLocks() # cross-process per-hwnd execution mutex + soft session lease
         self.win = None         # current target window (uiautomation Control)
         self.before = set()     # top-level windows before the current action
         self.hidden = set()     # our own overlay windows
@@ -1294,11 +1643,37 @@ class Desk:
         m.pop(h, None)
         return False
 
+    @property
+    def acted(self):
+        return bool(self.__dict__.get("_acted", False))
+
+    @acted.setter
+    def acted(self, val):
+        self.__dict__["_acted"] = bool(val)
+        self.__dict__["_fresh_obs"] = None
+
     def _glock(self):
         lock = self.__dict__.get("_ghost_lock")
         if lock is None:
             lock = self._ghost_lock = threading.RLock()
         return lock
+
+    def lock_window(self, h, timeout=None):
+        """Acquire cross-process execution lock for hwnd when WindowLocks is configured on this Desk."""
+        locks = self.__dict__.get("locks")
+        if locks is None or not h:
+            return None
+        return locks.acquire(h, stop=getattr(self, "stop", None), timeout=timeout)
+
+    def unlock_windows(self, clear_claims=False):
+        """Release all execution mutexes held by this Desk; clear_claims=True drops soft leases on done()/idle."""
+        locks = self.__dict__.get("locks")
+        if locks is not None:
+            locks.release_run(clear_claims=clear_claims)
+
+    def _other_session(self, h):
+        locks = self.__dict__.get("locks")
+        return locks.other_active(h) if (locks is not None and h) else None
 
     # --- ghost mode (minimized windows active off-screen in background) ---
     def ensure_ghost(self, h):
@@ -1355,6 +1730,8 @@ class Desk:
                 return
             if not isinstance(wp0, _WP):
                 return
+            if minimize and self._other_session(h):
+                return  # another live winhands session is actively using this window: do not minimize under it
             wp = _WP(ctypes.sizeof(_WP), wp0.flags, wp0.showCmd, wp0.ptMin, wp0.ptMax, wp0.rcNorm)
             if minimize:
                 self._mark_internal_min(h)
@@ -1448,6 +1825,7 @@ class Desk:
         with self._glock():
             if self.ghosts and time.monotonic() - self.last_ghost_use > idle:
                 self.release_ghosts()
+                self.unlock_windows(clear_claims=True)
                 return True
             return False
 
@@ -1549,6 +1927,7 @@ class Desk:
                 if not w:
                     raise LookupError("no foreground window found; specify target")
         self._guard(w)
+        self.lock_window(w.NativeWindowHandle)
         self.ensure_ghost(w.NativeWindowHandle)  # first: a minimized owner hides its dialogs until it is parked again
         for _ in range(4):  # a modal dialog disables its owner: act on the dialog (pickers can nest a confirm box)
             if _u32.IsWindowEnabled(w.NativeWindowHandle):
@@ -1560,6 +1939,7 @@ class Desk:
                 self._park_dialog(dlg)  # already showing when its owner was parked, or missed by the hook
             w = self.auto.ControlFromHandle(dlg)
         self._guard(w)
+        self.lock_window(w.NativeWindowHandle)
         self.ensure_ghost(w.NativeWindowHandle)
         return w
 
@@ -1608,8 +1988,10 @@ class Desk:
             r = w.BoundingRectangle
             st = ("min (ghost)" if h in self.ghosts else "min" if _u32.IsIconic(h)
                   else "max" if _u32.IsZoomed(h) else "normal")
+            other = self._other_session(h)
+            peer = (f' [{"busy" if other["state"] == "busy" else "in use by"} pid={other["pid"]}]' if other else "")
             out.append(f'hwnd={h} "{_clip(w.Name)}" exe={_exe(_pid(h))} '
-                       f'[{r.left},{r.top},{r.right},{r.bottom}] {st}{" foreground" if h == fg else ""}')
+                       f'[{r.left},{r.top},{r.right},{r.bottom}] {st}{" foreground" if h == fg else ""}{peer}')
         return "\n".join(out)
 
     def mark(self):
@@ -1777,6 +2159,7 @@ class Desk:
     def ensure_ready(self, h):
         """Prepare a window for PrintWindow / OCR: ghost-parks minimized windows and flushes dirty
         100%-occluded Chromium windows via zero-steal edge peek so screenshots never return stale frames."""
+        self.lock_window(h)
         res = self.ensure_ghost(h)
         dirty = self.__dict__.get("_occ_dirty")
         if dirty and h in dirty and _class_name(h) == "Chrome_WidgetWin_1" and _is_occluded(h, ghost=h in self.ghosts):
@@ -1895,8 +2278,15 @@ class Desk:
             if focused:
                 body += f"\nfocused: {focused}"
         self.last[h] = lines
+        locks = self.__dict__.get("locks")
+        notice = locks.pop_notice(h) if locks is not None else None
+        if notice:
+            body = f"note: {notice}\n" + body
         if canvas:
             body += "\n(canvas/low-a11y window: pixels matter -> observe(mode='shot'|'ocr') or show())"
+        self.__dict__["_fresh_obs"] = (h, head)
+        if isinstance(self.__dict__.get("before"), set):
+            self.before.add(h)
         return {"text": head + "\n" + body, "canvas": canvas, "hwnd": h, "rect": r, "exe": exe}
 
     def after_action(self):
@@ -1909,12 +2299,16 @@ class Desk:
                     g_tag = " (minimized/background)" if h in self.ghosts else ""
                     return f'window "{_clip(self.win.Name or "")}" hwnd={h}{g_tag} (no UI action)'
                 return "(no UI action)"
-            fast = self._alive(self.win) and self.canvas.get(self.win.NativeWindowHandle)  # games/canvases
-            time.sleep(0.03 if fast else 0.05)
+            fresh = self.__dict__.get("_fresh_obs")
+            alive = self._alive(self.win)
+            fast = alive and self.canvas.get(self.win.NativeWindowHandle)  # games/canvases
+            already = bool(fresh and alive and fresh[0] == self.win.NativeWindowHandle)
+            if not already:
+                time.sleep(0.03 if fast else 0.05)
             cur_hwnds = [h for h in _top_hwnds() if h not in self.hidden and (_title(h) or _modal(h))]
             new_hwnds = [h for h in cur_hwnds if h not in self.before]
             new = [w for h in new_hwnds if (w := self.auto.ControlFromHandle(h))]
-            if new and self._alive(self.win):
+            if new and alive:
                 owned = [w for w in new if _u32.GetAncestor(w.NativeWindowHandle, 3) == self.win.NativeWindowHandle
                          and not _modal(w.NativeWindowHandle)]  # menus get diffed; a dialog becomes the target
                 if len(owned) < len(new):
@@ -1924,11 +2318,13 @@ class Desk:
             elif new:
                 self.win = new[-1]
                 return cap_lines(self.observe()["text"])
-            if not self._alive(self.win):
+            if not alive:
                 self.win = None
                 return "target window closed\n" + cap_lines(self.observe()["text"])
             if fast:  # a canvas has no useful tree: skip the ~300 ms UIA diff
                 return f'window "{_clip(self.win.Name or "")}" (canvas: tree diff skipped, use show() / ocr())'
+            if already:  # observe() already ran after the last UI action in this run: skip duplicate UIA walk
+                return f"{fresh[1]} (already observed in run)"
             return self.observe(mode="diff")["text"]
         finally:
             if getattr(self, "done_flag", False):
@@ -1945,6 +2341,7 @@ class Desk:
         return rec
 
     def _live(self, rec):
+        self.lock_window(rec["hwnd"])
         self.ensure_ghost(rec["hwnd"])
         e = rec["el"]
         try:
@@ -2085,6 +2482,7 @@ class Desk:
             time.sleep(0.003)
         if not h_new:
             return False
+        self.lock_window(h_new)
         wp0 = _WP(ctypes.sizeof(_WP))
         _u32.GetWindowPlacement(h_new, ctypes.byref(wp0))
         if _u32.IsZoomed(h_new):
@@ -2148,6 +2546,8 @@ class Desk:
         """Tab context menu > "Mover pestaña a otra ventana" / "Move tab to another window" > the original window
         (listed by its active tab: "<title> y 2 pestañas más"). Chromium selects the moved tab, so the tab the user
         was on is clicked again afterwards with the virtual mouse (UIA Select() would bring the browser to front)."""
+        self.lock_window(orig)
+        self.lock_window(h_new)
         sel = next((i for i, n in enumerate(self._tabs(orig)) if n.get("selected")), None)
         self.ensure_ghost(h_new)
         mine = self._tabs(h_new, ghost=True)
@@ -2379,7 +2779,7 @@ class Desk:
 
     def copy(self, id=None, name=None, role=None, hwnd=None):
         """Read full text from a code editor / long field (e.g. Monaco / Power Apps formula bar, where UIA caps
-        ValuePattern at 500 chars) via background Ctrl+A + Ctrl+C, saving and restoring the user's text clipboard."""
+        ValuePattern at 500 chars) via background Ctrl+A + Ctrl+C, saving and restoring all clipboard formats."""
         self.stop()
         self.acted = True
         h, rec, live = hwnd, None, None
@@ -2403,49 +2803,51 @@ class Desk:
                     time.sleep(0.06)
         elif not h:
             h = self.resolve().NativeWindowHandle
-        prev = _clip_get()
-        sentinel = f"__WINHANDS_COPY_{time.monotonic_ns()}__"
-        min_len = len((rec.get("value") or "").rstrip("…").strip()) if rec else 0
+        else:
+            self.lock_window(h)
+        with _clip_lock(stop=self.stop):
+            prev = _clip_save()
+            sentinel = f"__WINHANDS_COPY_{time.monotonic_ns()}__"
+            min_len = len((rec.get("value") or "").rstrip("…").strip()) if rec else 0
 
-        def _grab_once():
-            _clip_set(sentinel)
-            if inputs.virtual:
-                inputs.vkey("ctrl+a", hwnd=h)
-                time.sleep(0.12)
-                inputs.vkey("ctrl+c", hwnd=h)
-            else:
-                inputs.press("ctrl+a")
-                time.sleep(0.05)
-                inputs.press("ctrl+c")
-            end = time.monotonic() + 0.55
-            while time.monotonic() < end:
-                time.sleep(0.04)
-                got = _clip_get()
-                if got is not None and got != sentinel:
+            def _grab_once():
+                _clip_set_transient(sentinel)
+                if inputs.virtual:
+                    inputs.vkey("ctrl+a", hwnd=h)
+                    time.sleep(0.12)
+                    inputs.vkey("ctrl+c", hwnd=h)
+                else:
+                    inputs.press("ctrl+a")
+                    time.sleep(0.05)
+                    inputs.press("ctrl+c")
+                end = time.monotonic() + 0.55
+                while time.monotonic() < end:
+                    time.sleep(0.04)
+                    got = _clip_get()
+                    if got is not None and got != sentinel:
+                        return got
+                return None
+
+            try:
+                got = _grab_once()
+                if got is not None and min_len and len(got.strip()) < min_len:
+                    # Monaco copies only the current line when Ctrl+A races cold focus; settle once and retry.
+                    time.sleep(0.15)
+                    got2 = _grab_once()
+                    if got2 is not None and len(got2) > len(got):
+                        got = got2
+                if got is not None:
                     return got
-            return None
-
-        try:
-            got = _grab_once()
-            if got is not None and min_len and len(got.strip()) < min_len:
-                # Monaco copies only the current line when Ctrl+A races cold focus; settle once and retry.
-                time.sleep(0.15)
-                got2 = _grab_once()
-                if got2 is not None and len(got2) > len(got):
-                    got = got2
-            if got is not None:
-                return got
-            return rec.get("value", "") if rec else ""
-        finally:
-            if prev is not None:
+                return rec.get("value", "") if rec else ""
+            finally:
                 try:
-                    _clip_set(prev)
+                    _clip_restore(prev)
                 except Exception:
                     pass
 
     def paste(self, text, id=None, name=None, role=None, replace=False, hwnd=None):
         """Paste exact text (ideal for multi-line formulas / Monaco editors) via Ctrl+V in background without
-        stealing focus, saving and restoring the previous text clipboard."""
+        stealing focus, saving and restoring all clipboard formats."""
         self.stop()
         self.acted = True
         h, rec = hwnd, None
@@ -2466,6 +2868,8 @@ class Desk:
                 time.sleep(0.04)
         elif not h:
             h = self.resolve().NativeWindowHandle
+        else:
+            self.lock_window(h)
         self._reset_wake(h)
         if replace:
             if inputs.virtual:
@@ -2476,19 +2880,18 @@ class Desk:
             else:
                 inputs.press("ctrl+a")
                 inputs.press("backspace")
-        # ponytail: restores text clipboard only; save/restore all formats if non-text preservation matters
-        prev = _clip_get()
-        try:
-            _clip_set(text)
-            if inputs.virtual:
-                inputs.vkey("ctrl+v", hwnd=h)
-            else:
-                inputs.press("ctrl+v")
-            time.sleep(0.12)
-        finally:
-            if prev is not None:
+        with _clip_lock(stop=self.stop):
+            prev = _clip_save()
+            try:
+                _clip_set_transient(text)
+                if inputs.virtual:
+                    inputs.vkey("ctrl+v", hwnd=h)
+                else:
+                    inputs.press("ctrl+v")
+                time.sleep(0.12)
+            finally:
                 try:
-                    _clip_set(prev)
+                    _clip_restore(prev)
                 except Exception:
                     pass
 

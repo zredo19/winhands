@@ -228,3 +228,42 @@ def test_cursor_visible_returns_false_for_ghosted_window(monkeypatch):
     assert server._cursor_visible((1919, 300)) is False
     d.ghosts.clear()
     assert server._cursor_visible((500, 300)) is True
+
+
+def test_exec_and_observe_always_release_window_locks(monkeypatch):
+    from types import SimpleNamespace
+    unlocks = []
+
+    class FakeDesk:
+        win = None
+        detached = {}
+        ghosts = {}
+        confirmed = False
+        done_flag = False
+        def mark(self): pass
+        def after_action(self): return "(no UI action)"
+        def release_ghosts(self): pass
+        def route_note(self, t0): return ""
+        def unlock_windows(self, clear_claims=False): unlocks.append(clear_claims)
+        def windows(self): return "hwnd=1"
+
+    d = FakeDesk()
+    monkeypatch.setattr(server, "state", {
+        **server.state, "desk": d, "cdp": None, "ns": None, "overlay": None,
+        "overlay_off": True, "overlay_quiet": True, "seen": set(),
+    })
+    monkeypatch.setattr(server, "FOCUS", SimpleNamespace(arm=lambda *a: None, disarm=lambda *a: None))
+    monkeypatch.setattr(server, "HOOKS", SimpleNamespace(start=lambda: None, stop=lambda: None))
+    monkeypatch.setattr(server, "_namespace", lambda desk, cdp=None: {"done": lambda: server.state.__setitem__("done", True)})
+
+    server._observe(None, "windows", None, False, False, 4, 0.25, 1280)
+    assert unlocks == [False]
+
+    server._exec("x = 1", confirm=False)
+    assert unlocks == [False, False]
+
+    server._exec("done()", confirm=False)
+    assert unlocks == [False, False, True]
+
+    server._exec("raise RuntimeError('boom')", confirm=False)
+    assert unlocks == [False, False, True, False]

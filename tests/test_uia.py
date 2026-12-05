@@ -1766,3 +1766,322 @@ def test_focus_guard_adopts_next_user_window_after_minimizing_watched_target(mon
     assert minimized == [9] and 9 in g.hwnds and g.user == 0
     g.check(77)                                         # Windows focuses user's PowerPoint/game 77 next
     assert g.user == 77 and gave == []                  # guard adopted 77 and stays armed!
+
+
+def test_clip_save_restore_preserves_multiformat_binary_and_text():
+    import ctypes
+    from winhands import uia
+
+    with uia._clip_lock(timeout=3.0):
+        orig = uia._clip_save()
+        try:
+            custom_fmt = uia._mu.RegisterClipboardFormatW("WinhandsTestCustomFormat")
+            assert custom_fmt >= 0xC000
+            dib_bytes = b"\x28\x00\x00\x00FAKE_DIB_IMAGE_PAYLOAD_0123456789"
+            custom_bytes = b"\x89PNG\r\n\x1a\nWINHANDS_MULTI_FORMAT_TEST"
+            text_bytes = ("original multi-format text\x00").encode("utf-16-le")
+
+            assert uia._open_clip()
+            try:
+                uia._mu.EmptyClipboard()
+                assert uia._clip_put_bytes(13, text_bytes)
+                assert uia._clip_put_bytes(8, dib_bytes)           # CF_DIB (screenshot bitmap)
+                assert uia._clip_put_bytes(custom_fmt, custom_bytes)
+            finally:
+                uia._mu.CloseClipboard()
+
+            snap = uia._clip_save()
+            fmts = dict(snap)
+            assert 13 in fmts and 8 in fmts and custom_fmt in fmts
+            assert fmts[8] == dib_bytes and fmts[custom_fmt] == custom_bytes
+
+            # Transient write overwrites clipboard and attaches Win+V history exclusion flags
+            uia._clip_set_transient("temporary Power Fx formula")
+            assert uia._clip_get() == "temporary Power Fx formula"
+            excl_fmt = uia._mu.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+            assert uia._mu.IsClipboardFormatAvailable(excl_fmt)
+
+            # Restore brings back text, DIB screenshot, and custom binary format byte-for-byte
+            uia._clip_restore(snap)
+            assert uia._clip_get() == "original multi-format text"
+            assert uia._open_clip()
+            try:
+                h_dib = uia._mu.GetClipboardData(8)
+                h_cus = uia._mu.GetClipboardData(custom_fmt)
+                assert h_dib and h_cus
+                p_dib = uia._mk.GlobalLock(h_dib)
+                p_cus = uia._mk.GlobalLock(h_cus)
+                try:
+                    assert ctypes.string_at(p_dib, len(dib_bytes)) == dib_bytes
+                    assert ctypes.string_at(p_cus, len(custom_bytes)) == custom_bytes
+                finally:
+                    uia._mk.GlobalUnlock(h_dib)
+                    uia._mk.GlobalUnlock(h_cus)
+            finally:
+                uia._mu.CloseClipboard()
+
+            # Empty clipboard is also preserved as genuinely empty (not left with transient text)
+            assert uia._open_clip()
+            try:
+                uia._mu.EmptyClipboard()
+            finally:
+                uia._mu.CloseClipboard()
+            empty_snap = uia._clip_save()
+            assert empty_snap == []
+            uia._clip_set_transient("should disappear")
+            assert uia._clip_get() == "should disappear"
+            uia._clip_restore(empty_snap)
+            assert uia._clip_get() is None
+        finally:
+            uia._clip_restore(orig)
+
+
+def test_window_locks_serialize_timeout_and_crash_recover_across_processes(tmp_path):
+    import os, subprocess, sys, time
+    import pytest
+    from winhands import uia
+
+    prefix = f"Local\\winhands-test-{os.getpid()}-{time.monotonic_ns()}"
+    hwnd_busy = 77001
+    hwnd_crash = 77002
+
+    py = getattr(sys, "_base_executable", sys.executable) or sys.executable
+    env = {**os.environ, "PYTHONPATH": str(uia.pathlib.Path(uia.__file__).resolve().parents[1])}
+    # 1. Real cross-process serialization + WindowBusy timeout
+    holder_code = (
+        "import os, time; from winhands.uia import WindowLocks\n"
+        f"wl = WindowLocks(lock_dir={str(tmp_path)!r}, prefix={prefix!r})\n"
+        f"wl.acquire({hwnd_busy}, timeout=2.0)\n"
+        "print(f'HELD {os.getpid()}', flush=True)\n"
+        "time.sleep(0.55)\n"
+        "wl.release_run(clear_claims=True)\n"
+        "print('RELEASED', flush=True)\n"
+    )
+    proc = subprocess.Popen([py, "-c", holder_code], stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        line = proc.stdout.readline().strip()
+        assert line.startswith("HELD ")
+        child_pid = int(line.split()[1])
+        wl = uia.WindowLocks(lock_dir=tmp_path, prefix=prefix)
+        claim = wl.other_active(hwnd_busy)
+        assert claim is not None and claim["pid"] == child_pid and claim["state"] == "busy"
+
+        with pytest.raises(uia.WindowBusy) as exc:
+            wl.acquire(hwnd_busy, timeout=0.12)
+        assert f"pid={child_pid}" in str(exc.value)
+
+        # Waiting longer succeeds cleanly once child releases
+        t0 = time.monotonic()
+        notice = wl.acquire(hwnd_busy, timeout=3.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed >= 0.15 and notice is not None and f"pid={child_pid}" in notice
+        wl.release_run(clear_claims=True)
+    finally:
+        proc.wait(timeout=5)
+
+    # 2. Abrupt crash (TerminateProcess / kill) while a waiter is blocked auto-recovers via WAIT_ABANDONED
+    import threading
+    crash_code = (
+        "import os, time; from winhands.uia import WindowLocks\n"
+        f"wl = WindowLocks(lock_dir={str(tmp_path)!r}, prefix={prefix!r})\n"
+        f"wl.acquire({hwnd_crash}, timeout=2.0)\n"
+        "print(f'LOCKED {os.getpid()}', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    victim = subprocess.Popen([py, "-c", crash_code], stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        line = victim.stdout.readline().strip()
+        assert line.startswith("LOCKED ")
+        # Start a waiter thread so the kernel mutex stays open when victim crashes -> WAIT_ABANDONED!
+        got = {}
+        wl2 = uia.WindowLocks(lock_dir=tmp_path, prefix=prefix)
+
+        def _waiter():
+            t0 = time.monotonic()
+            got["notice"] = wl2.acquire(hwnd_crash, timeout=3.0)
+            got["elapsed"] = time.monotonic() - t0
+            got["claim"] = wl2.read_claim(hwnd_crash, ignore_self=False)
+            wl2.release_run(clear_claims=True)
+
+        th = threading.Thread(target=_waiter)
+        th.start()
+        time.sleep(0.12)
+        victim.kill()
+        victim.wait(timeout=5)
+        th.join(timeout=3.0)
+        assert not th.is_alive()
+        assert got["elapsed"] < 1.5
+        assert got["notice"] is not None and "abandoned" in got["notice"].lower()
+        assert got["claim"]["pid"] == os.getpid()
+        assert not (tmp_path / f"hwnd-{hwnd_crash}.json").exists()
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+            victim.wait(timeout=5)
+
+    # 3. Dead-PID stale lease file (holder exited earlier) is pruned automatically by read_claim()
+    dead_file = tmp_path / "hwnd-77003.json"
+    dead_file.write_text('{"pid": 999999, "hwnd": 77003, "state": "busy", "ts": 1000000000}', encoding="utf-8")
+    wl3 = uia.WindowLocks(lock_dir=tmp_path, prefix=prefix)
+    assert wl3.read_claim(77003) is None
+    assert not dead_file.exists()
+
+
+def test_clip_lock_blocks_and_releases_across_processes():
+    import os, subprocess, sys, time
+    import pytest
+    from winhands import uia
+
+    py = getattr(sys, "_base_executable", sys.executable) or sys.executable
+    env = {**os.environ, "PYTHONPATH": str(uia.pathlib.Path(uia.__file__).resolve().parents[1])}
+    mname = f"Local\\winhands-clip-test-{os.getpid()}-{time.monotonic_ns()}"
+    code = (
+        "import time\n"
+        "from winhands.uia import _clip_lock\n"
+        f"with _clip_lock(timeout=2.0, name={mname!r}):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    time.sleep(0.45)\n"
+    )
+    p = subprocess.Popen([py, "-c", code], stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        assert p.stdout.readline().strip() == "LOCKED"
+        with pytest.raises(uia.WindowBusy):
+            with uia._clip_lock(timeout=0.1, name=mname):
+                pass
+        with uia._clip_lock(timeout=2.0, name=mname):
+            pass
+    finally:
+        p.wait(timeout=5)
+
+
+def test_window_locks_windows_tag_observe_notice_and_unghost_protection(tmp_path, monkeypatch):
+    import json, time
+    from types import SimpleNamespace
+    from winhands import uia
+
+    peer_pid = 424242
+    (tmp_path / "hwnd-42.json").write_text(json.dumps({
+        "pid": peer_pid, "hwnd": 42, "state": "idle", "ts": time.time() - 2.0, "title": "Power Apps - Brave"
+    }), encoding="utf-8")
+    monkeypatch.setattr(uia, "_alive_pid", lambda pid: pid == peer_pid)
+    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(uia, "_pid", lambda h: 99)
+    monkeypatch.setattr(uia, "_title", lambda h: "Power Apps - Brave")
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetForegroundWindow=lambda: 77, IsWindow=lambda h: 1, IsIconic=lambda h: 0, IsZoomed=lambda h: 1,
+        ShowWindow=lambda h, c: calls.append(("show", h, c)),
+        SetWindowPlacement=lambda h, p: calls.append(("wp", h)),
+    ))
+    calls = []
+
+    d = object.__new__(uia.Desk)
+    d.locks = uia.WindowLocks(lock_dir=tmp_path, prefix=f"Local\\winhands-ut-{time.monotonic_ns()}")
+    d.ghosts = {}
+    d.last = {}
+    d.canvas = {}
+    d.reg = uia.Registry()
+    d.check_ghosts = lambda: None
+    w = SimpleNamespace(NativeWindowHandle=42, Name="Power Apps - Brave",
+                        BoundingRectangle=SimpleNamespace(left=0, top=0, right=1600, bottom=900))
+    d._wins = lambda: {42: w}
+    d.resolve = lambda target=None: (d.lock_window(42), w)[1]
+    root_node = {"rid": (1,), "role": "window", "name": "Power Apps - Brave", "value": "",
+                 "rect": (0, 0, 1600, 900), "focused": False, "enabled": True, "selected": None,
+                 "checked": None, "expanded": None, "settable": False, "scrollable": False,
+                 "invoke": False, "sel_ok": False, "toggle_ok": False, "expand_ok": False,
+                 "legacy": False, "cls": "Chrome_WidgetWin_1", "el": None, "children": []}
+
+    def snap_42(win):
+        d.reg.assign(win.NativeWindowHandle, [root_node])
+        return [root_node], [root_node]
+
+    d._snap = snap_42
+
+    # windows() flags the peer session clearly
+    listing = d.windows()
+    assert f"[in use by pid={peer_pid}]" in listing
+
+    # unghost(minimize=True) MUST NOT minimize a window another live winhands session claims
+    d.ghosts[42] = uia._WP()
+    d.unghost(42, minimize=True)
+    assert calls == [] and 42 not in d.ghosts
+    # unghost(minimize=False) (user summon) still restores immediately
+    d.ghosts[42] = uia._WP()
+    d.unghost(42, minimize=False)
+    assert ("wp", 42) in calls
+
+    # observe() surfaces the one-shot coordination note once, then owns the lock cleanly
+    out1 = d.observe(42)["text"]
+    assert f"note: window hwnd=42 was used" in out1 and f"pid={peer_pid}" in out1
+    out2 = d.observe(42)["text"]
+    assert "note: window hwnd=42 was used" not in out2
+    d.unlock_windows(clear_claims=True)
+
+
+def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_action(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+
+    snaps, sleeps = [], []
+    w = SimpleNamespace(NativeWindowHandle=10, Name="Brave", ProcessId=1)
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [10])
+    monkeypatch.setattr(uia, "_title", lambda h: "Brave")
+    monkeypatch.setattr(uia, "_modal", lambda h: False)
+    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
+                                                     GetAncestor=lambda h, f: h))
+    monkeypatch.setattr(uia.time, "sleep", lambda s: sleeps.append(s))
+
+    d = object.__new__(uia.Desk)
+    d.win = w
+    d.ghosts = {}
+    d.hidden = set()
+    d.before = {10}
+    d.last = {}
+    d.canvas = {}
+    d.reg = uia.Registry()
+    d.done_flag = False
+    d.check_ghosts = lambda: None
+    d.auto = SimpleNamespace(ControlFromHandle=lambda h: w if h == 10 else None)
+    d.resolve = lambda target=None: w
+    btns = [{"rid": (i + 2,), "role": "button", "name": f"Btn{i}", "value": "",
+             "rect": (10 + i * 90, 10, 80 + i * 90, 40), "focused": False, "enabled": True, "selected": None,
+             "checked": None, "expanded": None, "settable": False, "scrollable": False, "invoke": True,
+             "sel_ok": False, "toggle_ok": False, "expand_ok": False, "legacy": False, "cls": "", "el": None,
+             "children": []} for i in range(6)]
+    root = {**btns[0], "rid": (1,), "role": "window", "name": "Brave", "rect": (0, 0, 1200, 800), "children": btns}
+
+    def fake_snap(win):
+        snaps.append(win.NativeWindowHandle)
+        flat = [root, *btns]
+        d.reg.assign(win.NativeWindowHandle, flat)
+        return [root], flat
+
+    d._snap = fake_snap
+
+    # Case 1: click -> observe() -> after_action() skips duplicate UIA walk + sleep!
+    d.mark()
+    d.acted = True
+    d.observe()
+    assert d.canvas[10] is False and len(snaps) == 1
+    out = d.after_action()
+    assert len(snaps) == 1 and sleeps == [] and "(already observed in run)" in out
+
+    # Case 2: subsequent UI action invalidates _fresh_obs -> after_action() DOES run diff!
+    d.acted = True
+    out2 = d.after_action()
+    assert len(snaps) == 2 and sleeps == [0.05] and "(no change)" in out2
+
+    # Case 3: a brand-new modal file picker appears after observe() -> after_action() STILL switches to it!
+    picker = SimpleNamespace(NativeWindowHandle=20, Name="Abrir", ProcessId=1)
+    d.mark()
+    d.acted = True
+    d.observe()
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [10, 20])
+    monkeypatch.setattr(uia, "_title", lambda h: "Abrir" if h == 20 else "Brave")
+    monkeypatch.setattr(uia, "_modal", lambda h: h == 20)
+    d.auto = SimpleNamespace(ControlFromHandle=lambda h: picker if h == 20 else w)
+    d.resolve = lambda target=None: d.win
+    out3 = d.after_action()
+    assert d.win is picker and "Abrir" in out3
