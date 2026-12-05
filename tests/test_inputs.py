@@ -282,3 +282,17 @@ def test_vwheel_on_covered_chromium_uses_page_keys(monkeypatch):
     inputs.vwheel(-6, 500, 400, hwnd=9)
     inputs.vwheel(3, 500, 400, hwnd=9)
     assert keys == [("pgdn", 2, 9), ("pgup", 1, 9)]
+
+
+def test_release_page_focus_sync_and_skip_peer_windows(monkeypatch):
+    from types import SimpleNamespace
+    sent, posted = [], []
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        GetForegroundWindow=lambda: 77, IsWindow=lambda h: 1,
+        SendMessageTimeoutW=lambda h, m, w, l, f, t, r: sent.append((h, m, w)),
+        PostMessageW=lambda h, m, w, l: posted.append((h, m, w)),
+    ))
+    monkeypatch.setattr(inputs, "fake_active", {5, 6})
+    # hwnd 6 is claimed by another live winhands peer -> skip it; hwnd 5 gets sync WA_INACTIVE before unlock
+    inputs.release_page_focus(skip={6}, sync=True)
+    assert sent == [(5, 0x0006, 0)] and posted == [] and inputs.fake_active == set()

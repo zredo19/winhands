@@ -342,12 +342,18 @@ def _page_focus(h):
         pass  # best effort: the input still goes
 
 
-def release_page_focus():
-    """Work on those windows is over: they hear they are inactive again (posted, so it lands after the input
-    already queued for them)."""
+def release_page_focus(skip=(), sync=False):
+    """Work on those windows is over: they hear they are inactive again. When sync=True (under a window
+    mutex), delivers WA_INACTIVE synchronously before releasing the lock so it never executes out-of-order
+    ahead/behind the next waiting agent's SendMessageTimeoutW(WA_ACTIVE). Windows in `skip` (claimed by
+    another live winhands session) are left active."""
+    skip_s = set(skip) if skip else ()
     for h in list(fake_active):
-        if _u32.IsWindow(h) and _u32.GetForegroundWindow() != h:
-            _u32.PostMessageW(h, 0x0006, 0, 0)  # WM_ACTIVATE WA_INACTIVE
+        if h not in skip_s and _u32.IsWindow(h) and _u32.GetForegroundWindow() != h:
+            if sync:
+                _u32.SendMessageTimeoutW(h, 0x0006, 0, 0, 0x0002, 200, None)  # WM_ACTIVATE WA_INACTIVE
+            else:
+                _u32.PostMessageW(h, 0x0006, 0, 0)  # WM_ACTIVATE WA_INACTIVE
     fake_active.clear()
 
 

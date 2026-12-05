@@ -1831,7 +1831,9 @@ class Desk:
 
     def release_ghosts(self):
         """Re-minimize all ghosted windows back to their original WINDOWPLACEMENT."""
-        inputs.release_page_focus()
+        locks = self.__dict__.get("locks")
+        skip = {h for h in list(inputs.fake_active) if self._other_session(h)} if locks is not None else ()
+        inputs.release_page_focus(skip=skip, sync=locks is not None)
         with self._glock():
             for h in list(self.ghosts):
                 self.unghost(h, minimize=True)
@@ -2596,6 +2598,9 @@ class Desk:
                 if sel < len(tabs) and len(tabs) > sel + 1 and tabs[-1].get("selected"):
                     x0, y0, x1, y1 = tabs[sel]["rect"]
                     inputs.vclick_at((x0 + x1) // 2, (y0 + y1) // 2, hwnd=orig)
+                    time.sleep(0.12)  # let Chromium finish switching active tab renderer before unlocking orig
+                    if _class_name(orig) == "Chrome_WidgetWin_1" and _is_occluded(orig, ghost=orig in self.__dict__.get("ghosts", ())):
+                        self._pulse_wake(orig, hold=0.14)  # wake HIDDEN->OCCLUDED tab renderer so clicks/focus work
                     break
                 if sel < len(tabs) and tabs[sel].get("selected"):
                     break
@@ -2762,19 +2767,24 @@ class Desk:
         return False
 
     def _focus_edit(self, rec, live, h):
-        """Focus a Chromium edit/Monaco field in background; retries inside .view-lines for 2px hidden textareas,
-        and lets Chromium finish processing the posted WM_LBUTTONUP before synchronous Ctrl+A/C/V chords."""
+        """Focus a Chromium edit/Monaco field in background; if an occluded/tab-switched renderer drops the
+        first click, flushes visibility via zero-steal edge peek (_pulse_wake) + fresh WM_ACTIVATE(WA_ACTIVE)
+        and retries (inside .view-lines for 2px hidden textareas), then settles before Ctrl+A/C/V chords."""
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         inputs.vclick_at(cx, cy, hwnd=h)
         if self._wait_focus(rec):
             time.sleep(0.22)
             return True
-        if y1 - y0 <= 8:
-            inputs.vclick_at(cx, y0 + 14, hwnd=h)
-            if self._wait_focus(rec, timeout=0.3):
-                time.sleep(0.22)
-                return True
+        if _class_name(h) == "Chrome_WidgetWin_1" and _is_occluded(h, ghost=h in self.__dict__.get("ghosts", ())):
+            self._pulse_wake(h, hold=0.14)
+        inputs.fake_active.discard(h)  # re-arm WM_ACTIVATE(WA_ACTIVE) if focus raced tab switch or WA_INACTIVE
+        time.sleep(0.06)
+        retry_y = y0 + 14 if y1 - y0 <= 8 else cy
+        inputs.vclick_at(cx, retry_y, hwnd=h)
+        if self._wait_focus(rec, timeout=0.4):
+            time.sleep(0.22)
+            return True
         return False
 
     def copy(self, id=None, name=None, role=None, hwnd=None):

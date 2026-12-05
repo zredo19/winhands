@@ -2085,3 +2085,27 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
     d.resolve = lambda target=None: d.win
     out3 = d.after_action()
     assert d.win is picker and "Abrir" in out3
+
+
+def test_focus_edit_wakes_occluded_chromium_and_rearms_active_on_retry(monkeypatch):
+    from winhands import uia
+    events = []
+    attempts = [0]
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_is_occluded", lambda h, ghost=False: True)
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    monkeypatch.setattr(uia.inputs, "fake_active", {9})
+    monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: events.append(("click", x, y, 9 in uia.inputs.fake_active)))
+
+    d = object.__new__(uia.Desk)
+    d.ghosts = {}
+    d._pulse_wake = lambda h, hold=0.14: events.append(("pulse", h))
+
+    def fake_wait_focus(rec, timeout=0.45):
+        attempts[0] += 1
+        return attempts[0] >= 2  # first click fails (HIDDEN->OCCLUDED tab), retry succeeds after pulse + re-arm!
+
+    d._wait_focus = fake_wait_focus
+    rec = {"hwnd": 9, "rect": (100, 200, 300, 260)}
+    assert d._focus_edit(rec, {"rect": rec["rect"]}, 9) is True
+    assert events == [("click", 200, 230, True), ("pulse", 9), ("click", 200, 230, False)]
