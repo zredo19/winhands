@@ -2174,3 +2174,72 @@ def test_app_handles_transient_single_instance_window_without_comerror(monkeypat
     monkeypatch.setattr(uia, "_pid", lambda h: 1)
     listing = d.windows()
     assert "hwnd=1509376" in listing and "hwnd=9999" not in listing
+
+
+def test_slot_behind_never_promotes_non_topmost_window_behind_topmost_peer(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+
+    calls = []
+    ex_map = {9: 0x200100, 77: 0x40118, 50: 0x100}  # 77 (Velox) has WS_EX_TOPMOST (0x8); 9 & 50 do not
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        IsWindow=lambda h: 1,
+        GetWindowLongW=lambda h, idx: ex_map.get(h, 0),
+        SetWindowPos=lambda h, after, x, y, w, hp, fl: calls.append((h, after, fl)) or 1,
+    ))
+    # Slotting non-topmost 9 behind topmost 77 MUST use HWND_NOTOPMOST (-2), NEVER 77!
+    uia._slot_behind(9, 77, 0, 0, 0, 0, 0x0013)
+    # Slotting non-topmost 9 behind normal non-topmost 50 keeps after=50
+    uia._slot_behind(9, 50, 0, 0, 0, 0, 0x0013)
+    assert calls == [(9, -2, 0x0013), (9, 50, 0x0013)]
+
+
+def test_focus_guard_yields_to_user_after_done_even_without_taskbar_cursor(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from winhands import uia
+
+    # Post-done grace tail (until != inf, window already released from ghosts): active user clicking Brave MUST NOT be fought
+    g, gave = _guard(monkeypatch, fg_user=77, idle=0.1)
+    g.until = time.monotonic() + 1.5
+    g.hwnds = {9}
+    g.desk = SimpleNamespace(ghosts={}, detached={}, win=None, before={9})
+    monkeypatch.setattr(g, "_picked", lambda prev: False)  # simulates cursor already moved off Win11 taskbar
+    g.check(9)
+    assert gave == [] and g.user == 9 and 9 not in g.hwnds
+
+    # While idle during post-done tail, an unsolicited Chromium self-activation is STILL blocked!
+    g2, gave2 = _guard(monkeypatch, fg_user=77, idle=2.0)
+    g2.until = time.monotonic() + 1.5
+    g2.hwnds = {9}
+    g2.desk = SimpleNamespace(ghosts={}, detached={}, win=None, before={9})
+    monkeypatch.setattr(g2, "_picked", lambda prev: False)
+    g2.check(9)
+    assert gave2 == [77]
+
+
+def test_minimize_does_not_cloak_and_unghost_clears_cloak(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+
+    dwm_calls = []
+    monkeypatch.setattr(uia, "_dwm", SimpleNamespace(
+        DwmSetWindowAttribute=lambda h, attr, ptr, sz: dwm_calls.append((h, attr, ptr._obj.value)) or 0
+    ))
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        IsWindow=lambda h: 1, IsIconic=lambda h: 0, IsZoomed=lambda h: 1,
+        GetWindowPlacement=lambda h, p: 1, SetWindowPlacement=lambda h, p: 1,
+        ShowWindow=lambda h, c: 1,
+    ))
+    d = object.__new__(uia.Desk)
+    d.ghosts = {}
+    d._internal_min = {}
+    d.parked = {}
+    w = SimpleNamespace(NativeWindowHandle=9, Name="Brave")
+    d.resolve = lambda target=None: w
+    d.ensure_ghost = lambda h: True
+    d.minimize(9)
+    assert (9, 13, 1) not in dwm_calls  # NEVER cloak the user's browser window!
+    dwm_calls.clear()
+    d.unghost(9, minimize=True)
+    assert (9, 3, 0) in dwm_calls and (9, 13, 0) in dwm_calls

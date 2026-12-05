@@ -437,6 +437,7 @@ for _f, _a, _r in ((_mu.GetMenu, (_W.HWND,), _W.HMENU), (_mu.GetSubMenu, (_W.HME
                    (_mu.GetMenuItemID, (_W.HMENU, ctypes.c_int), _W.UINT),
                    (_mu.GetMenuStringW, (_W.HMENU, _W.UINT, _W.LPWSTR, ctypes.c_int, _W.UINT), ctypes.c_int),
                    (_mu.PostMessageW, (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM), _W.BOOL),
+                   (_mu.SetWindowPos, (_W.HWND, _W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, _W.UINT), _W.BOOL),
                    (_mu.OpenClipboard, (_W.HWND,), _W.BOOL), (_mu.CloseClipboard, (), _W.BOOL),
                    (_mu.EmptyClipboard, (), _W.BOOL), (_mu.IsClipboardFormatAvailable, (_W.UINT,), _W.BOOL),
                    (_mu.GetClipboardData, (_W.UINT,), ctypes.c_void_p),
@@ -454,6 +455,26 @@ for _f, _a, _r in ((_mu.GetMenu, (_W.HWND,), _W.HMENU), (_mu.GetSubMenu, (_W.HME
                    (_mk.ReleaseMutex, (ctypes.c_void_p,), _W.BOOL),
                    (_mk.CloseHandle, (ctypes.c_void_p,), _W.BOOL)):
     _f.argtypes, _f.restype = _a, _r
+
+
+_U32_ORIG = _u32
+
+
+def _slot_behind(h, after, x=0, y=0, w=0, hp=0, flags=0x0013):
+    """Slot `h` behind `after` without ever promoting a non-topmost window into WS_EX_TOPMOST.
+    In Win32, SetWindowPos(h, after, ...) silently sets WS_EX_TOPMOST on `h` whenever `after` is topmost,
+    which traps normal windows behind it and breaks taskbar switching."""
+    if not h or not getattr(_u32, "IsWindow", lambda _: 1)(h):
+        return
+    h_top = bool(getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -20) & 0x0008)
+    a_top = (bool(after) and after not in (0, 1, -1, -2)
+             and bool(getattr(_u32, "GetWindowLongW", lambda *a: 0)(after, -20) & 0x0008))
+    if a_top and not h_top:
+        after = -2  # HWND_NOTOPMOST: stays behind topmost `after` without inheriting WS_EX_TOPMOST
+    if _u32 is _U32_ORIG:
+        _mu.SetWindowPos(h, after, x, y, w, hp, flags)
+    else:
+        getattr(_u32, "SetWindowPos", lambda *a: 0)(h, after, x, y, w, hp, flags)
 
 
 _CLIP_STANDARD_HGLOBAL = frozenset({1, 7, 8, 13, 15, 16, 17})  # TEXT, OEMTEXT, DIB, UNICODETEXT, HDROP, LOCALE, DIBV5
@@ -969,6 +990,7 @@ def recover_ghosts():
             _u32.SetWindowPlacement(h, ctypes.byref(wp))
             try:
                 _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(0)), 4)   # animations back on
+                _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(0)), 4)  # uncloak if cloaked
             except Exception:
                 pass
             n += 1
@@ -1420,9 +1442,12 @@ class FocusGuard:
         preexisting_user = not idle and _user_window(root) and root in (getattr(d, "before", None) or ())
         same_pid = _pid_of(root) in {_pid_of(x) for x in hwnds}
         mine = root in hwnds or (same_pid and not preexisting_user and (idle or (self.until == float("inf") and not self._picked(prev))))
-        if mine and root in hwnds and not idle and self._picked(prev):
-            # the user clicked a parked window's taskbar button or chose it in Alt+Tab: it is theirs now. It goes
-            # back on screen where it was (it sat off-screen between steps) and the guard follows them.
+        live_ghosts = (set(getattr(d, "ghosts", ()) or ()) | set(getattr(d, "detached", ()) or ())) if d else set()
+        if mine and root in hwnds and not idle and (
+            self._picked(prev) or (self.until != float("inf") and root not in live_ghosts)
+        ):
+            # the user clicked a parked window's taskbar button / Alt+Tab, or actively brought up a window
+            # after done() already released it from Ghost Mode: hand it over immediately and never fight them.
             self.hwnds.discard(root)
             self.user = root
             self.trace.append((round(time.monotonic(), 3), h, "user picked a parked window"))
@@ -1457,7 +1482,7 @@ class FocusGuard:
             ok = self._reclaim(u) or (i == 2 and _give_foreground(u))
         if ok and h and h != u and _u32.IsWindow(h) and not getattr(_u32, "IsIconic", lambda _: 0)(h):
             # Also slot the jumped window or its modal file-picker dialog (#32770) behind the user's window
-            getattr(_u32, "SetWindowPos", lambda *a: 0)(h, u, 0, 0, 0, 0, 0x0013)  # NOSIZE|NOMOVE|NOACTIVATE
+            _slot_behind(h, u, 0, 0, 0, 0, 0x0013)  # NOSIZE|NOMOVE|NOACTIVATE (never promotes to WS_EX_TOPMOST)
         if ok and h:
             inputs.fake_active.discard(_u32.GetAncestor(h, 2) or h)
         ms = round((time.monotonic() - now) * 1000)
@@ -1742,6 +1767,7 @@ class Desk:
             _u32.SetWindowPlacement(h, ctypes.byref(wp))
             try:
                 _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(0)), 4)
+                _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(0)), 4)
             except Exception:
                 pass
 
@@ -1853,7 +1879,6 @@ class Desk:
                 self.ghosts[h] = wp0
                 try:
                     _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(1)), 4)
-                    _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(1)), 4)
                 except Exception:
                     pass
                 self._mark_internal_min(h)
@@ -2199,9 +2224,11 @@ class Desk:
             ths = _top_hwnds()
             if h in ths:
                 rx = ctypes.wintypes.RECT()
+                h_top = bool(getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -20) & 0x0008)
                 for x in reversed(ths[:ths.index(h)]):
+                    ex_x = getattr(_u32, "GetWindowLongW", lambda *a: 0)(x, -20)
                     if (getattr(_u32, "IsIconic", lambda _: 0)(x) or _class_name(x) in SHELL_CLASSES
-                            or (getattr(_u32, "GetWindowLongW", lambda *a: 0)(x, -20) & 0x80000)):
+                            or (ex_x & 0x80000) or ((ex_x & 0x0008) and not h_top)):
                         continue
                     if not have_r0 or (getattr(_u32, "GetWindowRect", lambda *a: 0)(x, ctypes.byref(rx))
                                        and rx.left < r0.right and rx.right > r0.left
@@ -2224,7 +2251,7 @@ class Desk:
                     # Pure SetWindowPos edge peek: keeps WS_MAXIMIZE, never minimizes, 0 focus steals, flushes OOPIF UIA
                     _u32.SetWindowPos(h, 1, gx, gy, w, hp, 0x0010)              # HWND_BOTTOM | SWP_NOACTIVATE
                     time.sleep(hold)
-                    _u32.SetWindowPos(h, after, r0.left, r0.top, w, hp, 0x0010)  # right back behind covering window
+                    _slot_behind(h, after, r0.left, r0.top, w, hp, 0x0010)      # right back behind covering window
                     return
             # Fallback when every monitor edge is 100% fullscreen-covered: focus-preserving min/restore behind `after`
             wp0 = _WP(ctypes.sizeof(_WP))
@@ -2238,9 +2265,9 @@ class Desk:
             if zoomed0:
                 style = _u32.GetWindowLongW(h, -16)
                 _u32.SetWindowLongW(h, -16, style | 0x01000000)
-                _u32.SetWindowPos(h, after, r0.left, r0.top, w, hp, 0x0010 | 0x0020)
+                _slot_behind(h, after, r0.left, r0.top, w, hp, 0x0010 | 0x0020)
             else:
-                _u32.SetWindowPos(h, after, r0.left, r0.top, w, hp, 0x0010)
+                _slot_behind(h, after, r0.left, r0.top, w, hp, 0x0010)
             inputs.fake_active.discard(h)
         finally:
             try:
@@ -3376,7 +3403,7 @@ class Desk:
         if _u32.IsWindow(fg0) and _u32.GetForegroundWindow() != fg0:
             _give_foreground(fg0)
         if _u32.IsWindow(h) and not _u32.IsIconic(h):
-            _u32.SetWindowPos(h, fg0, 0, 0, 0, 0, 0x0013)  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE: just behind it
+            _slot_behind(h, fg0, 0, 0, 0, 0, 0x0013)  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE (never promotes to TOPMOST)
         if _u32.GetForegroundWindow() != fg0:
             return f" (it took the screen from the user's {_title(fg0)!r}: could not give it back)"
         return " (opened behind the user's window: work on it in the background)"
