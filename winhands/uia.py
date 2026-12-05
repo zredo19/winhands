@@ -2170,7 +2170,7 @@ class Desk:
             time.sleep(0.06)
         return res
 
-    def _pulse_wake(self, h, hold=0.14):
+    def _pulse_wake(self, h, hold=0.24):
         """Zero-focus-steal visibility pulse behind the covering window to force an occluded Chromium window
         to flush its Blink/OOPIF UIA tree. Prefers a brief uncovered 1px virtual-edge peek via SetWindowPos
         (never minimizes, keeps WS_MAXIMIZE, zero focus steal/rescues); falls back to SW_SHOWMINNOACTIVE /
@@ -2600,7 +2600,7 @@ class Desk:
                     inputs.vclick_at((x0 + x1) // 2, (y0 + y1) // 2, hwnd=orig)
                     time.sleep(0.12)  # let Chromium finish switching active tab renderer before unlocking orig
                     if _class_name(orig) == "Chrome_WidgetWin_1" and _is_occluded(orig, ghost=orig in self.__dict__.get("ghosts", ())):
-                        self._pulse_wake(orig, hold=0.14)  # wake HIDDEN->OCCLUDED tab renderer so clicks/focus work
+                        self._pulse_wake(orig)  # wake HIDDEN->OCCLUDED tab renderer so clicks/focus work
                     break
                 if sel < len(tabs) and tabs[sel].get("selected"):
                     break
@@ -2777,7 +2777,7 @@ class Desk:
             time.sleep(0.22)
             return True
         if _class_name(h) == "Chrome_WidgetWin_1" and _is_occluded(h, ghost=h in self.__dict__.get("ghosts", ())):
-            self._pulse_wake(h, hold=0.14)
+            self._pulse_wake(h)
         inputs.fake_active.discard(h)  # re-arm WM_ACTIVATE(WA_ACTIVE) if focus raced tab switch or WA_INACTIVE
         time.sleep(0.06)
         retry_y = y0 + 14 if y1 - y0 <= 8 else cy
