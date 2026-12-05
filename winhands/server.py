@@ -419,11 +419,15 @@ def _namespace(d, c=None):
     def _route_ocr(region=None, scale=None, lang=None, hwnd=None, pixel=False):
         if _cdp_on() and hwnd is None:
             return c.ocr(region, pixel=pixel)
+        if hwnd is None and region is None:
+            hwnd = d.resolve().NativeWindowHandle
         return vision.ocr(region, scale, lang, hwnd, pixel)
 
     def _route_find_text(text, region=None, scale=None, hwnd=None, pixel=False):
         if _cdp_on() and hwnd is None:
             return c.find_text(text, region, pixel=pixel)
+        if hwnd is None and region is None:
+            hwnd = d.resolve().NativeWindowHandle
         return vision.find_text(text, region, scale, hwnd, pixel)
 
     def show(what=None, max_edge=1280, grid=False, caption="", region=None, marks=False):

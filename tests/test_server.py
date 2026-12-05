@@ -267,3 +267,29 @@ def test_exec_and_observe_always_release_window_locks(monkeypatch):
 
     server._exec("raise RuntimeError('boom')", confirm=False)
     assert unlocks == [False, False, True, False]
+
+
+def test_run_ocr_and_find_text_default_to_target_window_hwnd(monkeypatch):
+    from types import SimpleNamespace
+    seen = []
+
+    class FakeDesk:
+        win = SimpleNamespace(NativeWindowHandle=1509376)
+        def resolve(self, target=None): return self.win
+        def __getattr__(self, name): return lambda *a, **k: None
+
+    monkeypatch.setattr(server.vision, "ocr", lambda region=None, scale=None, lang=None, hwnd=None, pixel=False: seen.append(("ocr", region, hwnd)))
+    monkeypatch.setattr(server.vision, "find_text", lambda text, region=None, scale=None, hwnd=None, pixel=False: seen.append(("find_text", text, region, hwnd)))
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+    ns = server._namespace(FakeDesk(), c=None)
+
+    ns["ocr"]()
+    ns["find_text"]("RTX 5060")
+    ns["ocr"](region=(0, 0, 100, 100))
+    ns["ocr"](hwnd=0)
+    assert seen == [
+        ("ocr", None, 1509376),
+        ("find_text", "RTX 5060", None, 1509376),
+        ("ocr", (0, 0, 100, 100), None),
+        ("ocr", None, 0),
+    ]

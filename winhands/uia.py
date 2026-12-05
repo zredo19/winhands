@@ -1895,9 +1895,17 @@ class Desk:
         except Exception:
             return False
 
+    @staticmethod
+    def _win_name(w, h=0):
+        try:
+            return w.Name or ""
+        except Exception:
+            return _title(h) if h else ""
+
     def _guard(self, w):
-        if any(d in (w.Name or "").lower() for d in self.deny):
-            raise PermissionError(f"window {w.Name!r} is on the denylist")
+        nm = self._win_name(w)
+        if any(d in nm.lower() for d in self.deny):
+            raise PermissionError(f"window {nm!r} is on the denylist")
 
     def resolve(self, target=None):
         """hwnd int, title substring, or None (current target, else foreground window)."""
@@ -1985,14 +1993,18 @@ class Desk:
         self.check_ghosts()
         fg, out = _u32.GetForegroundWindow(), []
         for h, w in self._wins().items():
-            if not w.Name:
+            try:
+                nm = w.Name
+                if not nm:
+                    continue
+                r = w.BoundingRectangle
+            except Exception:
                 continue
-            r = w.BoundingRectangle
             st = ("min (ghost)" if h in self.ghosts else "min" if _u32.IsIconic(h)
                   else "max" if _u32.IsZoomed(h) else "normal")
             other = self._other_session(h)
             peer = (f' [{"busy" if other["state"] == "busy" else "in use by"} pid={other["pid"]}]' if other else "")
-            out.append(f'hwnd={h} "{_clip(w.Name)}" exe={_exe(_pid(h))} '
+            out.append(f'hwnd={h} "{_clip(nm)}" exe={_exe(_pid(h))} '
                        f'[{r.left},{r.top},{r.right},{r.bottom}] {st}{" foreground" if h == fg else ""}{peer}')
         return "\n".join(out)
 
@@ -3287,19 +3299,26 @@ class Desk:
         else:
             self._spawn(f'"{cmd}"' if os.path.exists(cmd) else cmd, show=7 if background else 4 if keep else None)
         end = time.time() + timeout
+        transient = None
         while time.time() < end:
             self.stop()
             time.sleep(0.2)
-            new = [w for h, w in self._wins().items() if h not in before and self._usable(w)
-                   and (not title or title.lower() in (w.Name or "").lower())]
+            new = []
+            for h, w in self._wins().items():
+                if h in before or not self._usable(w):
+                    continue
+                nm = self._win_name(w, h)
+                if not title or title.lower() in nm.lower():
+                    new.append((h, w, nm))
             if new:
-                w = new[0]
+                h, w, nm = new[0]
                 self._guard(w)
+                was_alive = self._alive(w)
                 note = ""
                 if background:
-                    self.minimize(w.NativeWindowHandle)
+                    self.minimize(h)
                 if keep:
-                    note = self._keep_front(fg0, w.NativeWindowHandle)
+                    note = self._keep_front(fg0, h)
                 elif background:
                     pass
                 elif not inputs.virtual:
@@ -3307,9 +3326,30 @@ class Desk:
                         self._front(w)
                     except Exception as e:  # keep going (the window exists) but say it is not in front
                         note = f" (not brought to front: {e})"
+                dead = was_alive and not self._alive(w)
+                final_name = None
+                if not dead:
+                    try:
+                        final_name = w.Name or nm
+                    except Exception:
+                        dead = not self._alive(w)
+                        final_name = _title(h) or nm
+                if dead:
+                    # Transient window (single-instance browser handoff or splash screen): never point self.win
+                    # at a dead window or crash with COMError reading w.Name.
+                    before.add(h)
+                    transient = nm or transient or cmd
+                    end = min(end, time.time() + 0.6)
+                    continue
                 self.win = w
                 self.before = set(_top_hwnds()) - self.hidden
-                return w.Name + note
+                return (final_name or nm) + note
+        if transient is not None:
+            self.before = set(_top_hwnds()) - self.hidden
+            if self._alive(self.win):
+                prev = self._win_name(self.win, self.win.NativeWindowHandle)
+                return f"{prev or transient} (handed off to existing window)"
+            return f"{transient} (transient window closed)"
         raise TimeoutError(f"no new window after launching {cmd!r}")
 
     def wait_window(self, title=None, exe=None, timeout=30.0):

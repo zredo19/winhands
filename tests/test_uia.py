@@ -2109,3 +2109,68 @@ def test_focus_edit_wakes_occluded_chromium_and_rearms_active_on_retry(monkeypat
     rec = {"hwnd": 9, "rect": (100, 200, 300, 260)}
     assert d._focus_edit(rec, {"rect": rec["rect"]}, 9) is True
     assert events == [("click", 200, 230, True), ("pulse", 9), ("click", 200, 230, False)]
+
+
+def test_app_handles_transient_single_instance_window_without_comerror(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+
+    class FakeCOMError(Exception):
+        pass
+
+    class TransientWin:
+        NativeWindowHandle = 9999
+        ProcessId = 2
+        alive = True
+        @property
+        def Name(self):
+            if not self.alive:
+                raise FakeCOMError(-2147220991, "Event could not invoke any subscribers")
+            return "Sin título - Brave"
+
+    existing = SimpleNamespace(NativeWindowHandle=1509376, Name="SoloTodo - Brave", ProcessId=1)
+    tw = TransientWin()
+    tw.alive = False  # appears only after _spawn()
+    calls = [0]
+
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [1509376, 9999] if tw.alive else [1509376])
+    monkeypatch.setattr(uia, "_title", lambda h: "SoloTodo - Brave" if h == 1509376 else "")
+    monkeypatch.setattr(uia, "_user_window", lambda h: True)
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetForegroundWindow=lambda: 5178978,
+        IsWindow=lambda h: 1 if (h == 1509376 or (h == 9999 and tw.alive)) else 0,
+    ))
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "consent", False)
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+
+    d = object.__new__(uia.Desk)
+    d.win = existing
+    d.hidden = set()
+    d.deny = []
+    d.stop = lambda: None
+    d._spawn = lambda cmd, show=None: setattr(tw, "alive", True)
+    d._usable = lambda w: True
+    d._wins = lambda: ({1509376: existing, 9999: tw} if tw.alive else {1509376: existing})
+
+    def keep_front(fg0, h):
+        calls[0] += 1
+        tw.alive = False  # transient window hands off URLs to existing Brave and closes!
+        return " (opened behind the user's window: work on it in the background)"
+
+    d._keep_front = keep_front
+    out = d.app('brave.exe "https://example.com"', timeout=0.5)
+    assert d.win is existing and "SoloTodo - Brave" in out and "handed off" in out
+
+    # windows() also skips transient windows that raise COMError on Name
+    d.ghosts = {}
+    d.check_ghosts = lambda: None
+    d._wins = lambda: {9999: tw, 1509376: SimpleNamespace(
+        NativeWindowHandle=1509376, Name="SoloTodo - Brave",
+        BoundingRectangle=SimpleNamespace(left=0, top=0, right=1200, bottom=800))}
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetForegroundWindow=lambda: 5178978, IsIconic=lambda h: 0, IsZoomed=lambda h: 1))
+    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+    listing = d.windows()
+    assert "hwnd=1509376" in listing and "hwnd=9999" not in listing
