@@ -578,6 +578,7 @@ class Overlay:
         self.angle, self.cmode, self.cpos, self.bkey, self.hkey = 0, None, (0, 0), None, None
         self.mon, self.mscale = (0, 0, 0, 0), 1.0
         self.locate, self.t_locate = None, 0.0  # locate() -> hwnd or (x, y) the agent acts on (set by the server)
+        self.gate = None  # gate(pos) -> may the cursor show there (set by the server; None: always)
         self.ready = threading.Event()
         threading.Thread(target=self._run, daemon=True, name="winhands-overlay").start()
 
@@ -725,7 +726,7 @@ class Overlay:
         if getattr(self, "cursor_only", True):
             for k in ("bloom", "line", "banner"):
                 L[k].hide()
-            if self.stop_t0 is not None:
+            if self.stop_t0 is not None or not self._may_show():
                 return self._hide()
             self._step_cursor(now)
             self._draw_cursor(now, t)
@@ -771,6 +772,16 @@ class Overlay:
         self._tick()
         _u.SetTimer(h, 2, TICK, None)
 
+    def _may_show(self):
+        """The server's gate: the cursor only where the user sees the agent's own window (never on theirs)."""
+        gate = getattr(self, "gate", None)
+        if gate is None:
+            return True
+        try:
+            return bool(gate(self.pos))
+        except Exception:
+            return False  # cosmetic: when in doubt, draw nothing over the user's screen
+
     def _hide(self):
         _u.KillTimer(self.hwnd, 1)
         _u.KillTimer(self.hwnd, 2)                           # no timer while hidden: zero idle cost
@@ -785,6 +796,10 @@ class Overlay:
             p = W.POINT()
             x, y = (p.x, p.y) if _u.GetCursorPos(ctypes.byref(p)) else (0, 0)
             self.pos = (x, y)
+        if getattr(self, "cursor_only", True) and not self._may_show():
+            if self.visible:
+                self._hide()
+            return
         if not self.visible:
             self._show(0)
         if self.stop_t0 is not None:
@@ -835,7 +850,8 @@ class Overlay:
                     if msg.wParam:
                         self._show(msg.lParam)
                     elif msg.lParam > 0:
-                        _u.SetTimer(h, 1, msg.lParam, None)   # keep the border while the model thinks
+                        if self.visible:
+                            _u.SetTimer(h, 1, msg.lParam, None)   # keep the border/cursor briefly while the model thinks
                     else:
                         self._hide()
                 elif m == WM_APP + 1:

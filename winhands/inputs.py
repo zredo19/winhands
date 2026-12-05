@@ -334,6 +334,8 @@ def _page_focus(h):
         root = _u32.GetAncestor(h, 2) or h  # GA_ROOT
         if not _class_name(root).startswith("Chrome_WidgetWin_") or _u32.GetForegroundWindow() == root:
             return
+        if root in fake_active:
+            return
         _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)  # WM_ACTIVATE WA_ACTIVE, SMTO_ABORTIFHUNG
         fake_active.add(root)
     except Exception:
@@ -423,6 +425,7 @@ def vmove(x, y, hwnd=None, mk=0):
     notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
     if h:
+        _page_focus(h)
         ch = _child_target(h, x, y)
         _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, x, y))
 
@@ -470,7 +473,13 @@ def vwheel(clicks, x=None, y=None, hwnd=None):
     notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
     if h:
+        _page_focus(h)
         ch = _child_target(h, x, y)
+        if _class_name(ch).startswith("Chrome_WidgetWin_") and h != _u32.GetForegroundWindow():
+            # Chromium drops WM_MOUSEWHEEL when WindowFromPoint misses a covered/off-screen window:
+            # scroll the focused page/container with PageUp/PageDown instead of silently dropping it.
+            vkey("pgup" if clicks > 0 else "pgdn", times=max(1, (abs(clicks) + 2) // 3), hwnd=h)
+            return
         lp = ((round(y) & 0xFFFF) << 16) | (round(x) & 0xFFFF)  # WM_MOUSEWHEEL lParam is screen coords
         wp = ((int(clicks * 120) & 0xFFFF) << 16)
         _u32.PostMessageW(ch, 0x020A, wp, lp)
@@ -481,6 +490,8 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     pts = interpolate(path, max_step)
     x0, y0 = pts[0]
     h = _resolve_hwnd_at(x0, y0, hwnd)
+    if h:
+        _page_focus(h)
     ch = _child_target(h, x0, y0) if h else None
     down_m, up_m, _, mk = VBTN[btn]
     vmove(x0, y0, hwnd=h)
@@ -581,14 +592,15 @@ def vkey(spec, times=1, hwnd=None):
                 for mvk in mod_vks:
                     kb_mod[mvk] = 0x80
                 _u32.SetKeyboardState(kb_mod)
-            _u32.PostMessageW(ch, down_msg, vk, lp_down)
-            if not mod_vks and vk in (0x0D, 0x08, 0x09, 0x20):
-                _u32.PostMessageW(ch, 0x0102, vk, lp_down)  # WM_CHAR for Enter/Backspace/Tab/Space
-            if mod_vks:
-                time.sleep(0.025)
-            _u32.PostMessageW(ch, up_msg, vk, lp_up)
-            if mod_vks:
-                time.sleep(0.015)
+                # Synchronous delivery keeps the modifier state active while WindowProc handles the chord
+                # (prevents async PostMessage races where Ctrl+A/V/S leaks as plain 'a'/'v'/'s' in busy apps).
+                _u32.SendMessageTimeoutW(ch, down_msg, vk, lp_down, 0x0002, 500, None)
+                _u32.SendMessageTimeoutW(ch, up_msg, vk, lp_up, 0x0002, 500, None)
+            else:
+                _u32.PostMessageW(ch, down_msg, vk, lp_down)
+                if vk in (0x0D, 0x08, 0x09, 0x20):
+                    _u32.PostMessageW(ch, 0x0102, vk, lp_down)  # WM_CHAR for Enter/Backspace/Tab/Space
+                _u32.PostMessageW(ch, up_msg, vk, lp_up)
         finally:
             if mod_vks:
                 _u32.SetKeyboardState(kb_orig)

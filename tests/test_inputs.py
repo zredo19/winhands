@@ -238,3 +238,47 @@ def test_a_background_chromium_window_hears_it_is_active_before_input(monkeypatc
     assert sent == [(5, 0x0006, 1)]
     inputs.release_page_focus()                            # task over: it hears it is inactive again
     assert posted == [(5, 0x0006, 0)] and inputs.fake_active == set()
+
+
+def test_vkey_modifier_chord_sends_synchronously_while_modifiers_are_set(monkeypatch):
+    from types import SimpleNamespace
+    events, ctrl_held = [], [False]
+    fake = SimpleNamespace(
+        GetWindowThreadProcessId=lambda h, p: 2,
+        AttachThreadInput=lambda a, b, on: events.append(("attach", on)) or 1,
+        GetKeyboardState=lambda buf: 1,
+        SetKeyboardState=lambda buf: ctrl_held.__setitem__(0, bool(buf[0x11] & 0x80)) or 1,
+        SendMessageTimeoutW=lambda h, m, wp, lp, fl, ms, r: events.append(("send", m, wp, ctrl_held[0])) or 1,
+        PostMessageW=lambda h, m, wp, lp: events.append(("post", m, wp)) or 1,
+    )
+    monkeypatch.setattr(inputs, "_u32", fake)
+    monkeypatch.setattr(inputs, "_k32", SimpleNamespace(GetCurrentThreadId=lambda: 1))
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: 42)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_vk_of", lambda k: (ord("A"), 0x1E))
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+    inputs.vkey("ctrl+a", hwnd=42)
+    assert ("send", 0x0100, ord("A"), True) in events
+    assert ("send", 0x0101, ord("A"), True) in events
+    assert not any(e[0] == "post" for e in events)
+    assert ctrl_held[0] is False                           # modifier state restored afterwards
+
+
+def test_vwheel_on_covered_chromium_uses_page_keys(monkeypatch):
+    from types import SimpleNamespace
+    keys = []
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: 9)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "notify_move", lambda x, y: None)
+    monkeypatch.setattr(inputs, "vkey", lambda spec, times=1, hwnd=None: keys.append((spec, times, hwnd)))
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+    inputs.vwheel(-6, 500, 400, hwnd=9)
+    inputs.vwheel(3, 500, 400, hwnd=9)
+    assert keys == [("pgdn", 2, 9), ("pgup", 1, 9)]

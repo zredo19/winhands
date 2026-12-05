@@ -93,3 +93,138 @@ def test_overlay_false_silences_the_overlay_for_the_session(monkeypatch):
     assert server._ov() is None
     server._overlay_end(server._ov(), False, False)  # a run ending in silent mode touches nothing
     assert calls == []
+
+
+class _FakeU32:
+    """user32 for _cursor_visible: `top` is the root window under every point, owner maps root -> root owner."""
+    def __init__(self, top, iconic=(), owner=None):
+        self.top, self.iconic, self.owner = top, set(iconic), owner or {}
+
+    def IsWindow(self, h):
+        return bool(h)
+
+    def IsIconic(self, h):
+        return h in self.iconic
+
+    def WindowFromPoint(self, pt):
+        return self.top
+
+    def GetAncestor(self, h, flag):
+        return self.owner.get(h, h) if flag == 3 else h
+
+
+def _gate(monkeypatch, fake, target, virtual=True, consent=False):
+    from winhands import inputs
+    monkeypatch.setattr(server, "_u32", fake)
+    monkeypatch.setattr(inputs, "virtual", virtual)
+    monkeypatch.setattr(inputs, "consent", consent)
+    monkeypatch.setitem(server.state, "overlay_off", False)
+    monkeypatch.setitem(server.state, "cursor_hwnd", target)
+    return server._cursor_visible((500, 400))
+
+
+def test_cursor_shows_only_where_the_user_sees_the_agents_window(monkeypatch):
+    assert _gate(monkeypatch, _FakeU32(top=10), target=10)                        # agent's window in view
+    assert not _gate(monkeypatch, _FakeU32(top=99), target=10)                    # the user's video covers it
+    assert not _gate(monkeypatch, _FakeU32(top=10, iconic={10}), target=10)       # minimized / parked
+    assert not _gate(monkeypatch, _FakeU32(top=10), target=0)                     # no target yet
+    assert _gate(monkeypatch, _FakeU32(top=20, owner={20: 10}), target=10)       # its own menu or dialog
+
+
+def test_cursor_follows_real_input_and_an_ok_to_take_the_screen(monkeypatch):
+    assert _gate(monkeypatch, _FakeU32(top=99), target=10, virtual=False)         # the real cursor is there anyway
+    assert _gate(monkeypatch, _FakeU32(top=99), target=10, consent=True)
+
+
+def test_cursor_gate_is_off_with_the_overlay_and_without_a_position(monkeypatch):
+    _gate(monkeypatch, _FakeU32(top=10), target=10)
+    assert not server._cursor_visible(None)
+    monkeypatch.setitem(server.state, "overlay_off", True)
+    assert not server._cursor_visible((1, 1))
+
+
+def test_overlay_hides_the_cursor_the_gate_refuses():
+    from winhands import overlay
+    ov = overlay.Overlay.__new__(overlay.Overlay)
+    ov.pos, ov.cursor_only, ov.visible = (5, 5), True, True
+    hidden, shown = [], []
+    ov._hide, ov._show = lambda: hidden.append(1), lambda h: shown.append(h)
+    ov.gate = lambda pos: False
+    ov._moved()
+    assert hidden and not shown
+    ov.gate = lambda pos: 1 / 0          # a failing gate draws nothing over the user's screen
+    assert ov._may_show() is False
+    ov.gate = None
+    assert ov._may_show() is True
+
+
+def test_quiet_overlay_still_hides_side_by_side_cursor_at_run_end(monkeypatch):
+    ov = _Ov()
+    monkeypatch.setattr(server, "state", {**server.state, "overlay": ov, "overlay_off": False, "overlay_quiet": True})
+    assert server._ov() is None
+    assert server._ov_raw() is ov
+    # Quiet mode hides directly without mutating banner/stop state (which would poison the next cursor-only show)
+    server._overlay_end(server._ov_raw(), stopped=False, done=False)
+    server._overlay_end(server._ov_raw(), stopped=False, done=True)
+    server._overlay_end(server._ov_raw(), stopped=True, done=False)
+    assert ov.calls == [("hide", server.LINGER), ("hide", 1.0), ("hide", 0)]
+    ov.calls.clear()
+    server.state["overlay_off"] = True
+    assert server._ov_raw() is None
+    server._overlay_end(server._ov_raw(), stopped=False, done=True)
+    assert ov.calls == []
+
+
+def test_run_observe_quiet_and_tail_preserving_clip():
+    said = []
+
+    class D:
+        def observe(self, target=None, mode="tree"):
+            return {"text": f"tree {target} {mode}"}
+    q = server._echoing_observe(D(), said.append)(5, "tree", quiet=True)
+    assert q == "tree 5 tree" and said == [] and not isinstance(q, server.Echoed)
+    assert server._clip_run_output("short", cap=20) == "short"
+    big = "TREE_START " + ("x" * 200) + " FILTERED_END"
+    clipped = server._clip_run_output(big, cap=60, head=25)
+    assert clipped.startswith("TREE_START") and clipped.endswith("FILTERED_END")
+    assert "chars cut" in clipped
+
+
+def test_wants_screen_only_grants_screen_consent_for_foreground_calls():
+    import ast
+    # Risky background clicks with confirm=True MUST keep FocusGuard armed (not take the screen)
+    assert not server._wants_screen(ast.parse('click(77)'))
+    assert not server._wants_screen(ast.parse('click(name="Enviar"); sleep(1)'))
+    assert not server._wants_screen(ast.parse('type("hola", enter=True)'))
+    assert not server._wants_screen(ast.parse('click_xy(100, 200, shot=1, real=False)'))
+    assert not server._wants_screen(ast.parse('sh("dir")'))
+    # Explicit screen/hardware calls WITH confirm=True are granted screen consent
+    assert server._wants_screen(ast.parse('focus(1705860)'))
+    assert server._wants_screen(ast.parse('click_xy(100, 200, shot=1, real=True)'))
+    assert server._wants_screen(ast.parse('hold("w", 1.0)'))
+    assert server._wants_screen(ast.parse('app("notepad.exe")'))
+
+
+def test_tint_colors_overlay_even_in_quiet_background_mode(monkeypatch):
+    from types import SimpleNamespace
+    provs = []
+    ov = SimpleNamespace(set_provider=provs.append)
+    monkeypatch.setattr(server, "state", {**server.state, "overlay": ov, "overlay_quiet": True, "overlay_off": False})
+    ctx = SimpleNamespace(session=SimpleNamespace(client_params=SimpleNamespace(client_info=SimpleNamespace(name="antigravity-cli"))))
+    server._tint(ctx)
+    assert provs == ["antigravity"]
+
+
+def test_cursor_visible_returns_false_for_ghosted_window(monkeypatch):
+    from types import SimpleNamespace
+    d = SimpleNamespace(ghosts={10: object()})
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cursor_hwnd": 10, "overlay_off": False})
+    monkeypatch.setattr(server.inputs, "consent", False)
+    monkeypatch.setattr(server.inputs, "virtual", True)
+    monkeypatch.setattr(server._u32, "IsWindow", lambda h: 1)
+    monkeypatch.setattr(server._u32, "IsIconic", lambda h: 0)
+    monkeypatch.setattr(server._u32, "WindowFromPoint", lambda pt: 10)
+    monkeypatch.setattr(server._u32, "GetAncestor", lambda h, f: h)
+    assert server._cursor_visible((1919, 300)) is False
+    d.ghosts.clear()
+    assert server._cursor_visible((500, 300)) is True

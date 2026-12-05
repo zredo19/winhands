@@ -58,6 +58,7 @@ class Shot:
     scale: float        # screen px per image px
     margin: int         # ruler margin (grid) added at left/top of the image
     size: tuple         # image (w, h)
+    space: str = "screen"  # coordinates of box: "screen", or "tab:<targetId>" (viewport of a browser tab)
 
     def to_screen(self, x, y):
         return (round(self.box[0] + (x - self.margin) * self.scale),
@@ -270,7 +271,9 @@ def grab_window(hwnd):
         g.DeleteDC(mdc)
         u.ReleaseDC(hwnd, wdc)
     if max(e[1] for e in img.getextrema()) < 8 and rect[0] > -10000:
-        img = _screen(rect)
+        dx0, _, dx1, _ = desktop()
+        if rect[0] >= dx0 - 20 and rect[0] < dx1 - 2:
+            img = _screen(rect)
     return img, rect
 
 
@@ -296,9 +299,8 @@ def _jpeg(img, quality=60):
     return buf.getvalue()
 
 
-def make_shot(region, max_edge=1280, with_grid=False, mark_items=None, quality=60, hwnd=None):
-    """Capture region / window -> (Shot, jpeg). mark_items = [(label, screen box)] drawn as SoM."""
-    img, box = capture(region, hwnd)
+def make_shot_from_img(img, box, max_edge=1280, with_grid=False, mark_items=None, quality=60, space="screen"):
+    """Build a tracked Shot + JPEG from an existing PIL image and its coordinate box (x0, y0, x1, y1)."""
     w2, h2, s = fit(img.width, img.height, max_edge)
     if s > 1:
         img = img.resize((w2, h2), Image.Resampling.BILINEAR)
@@ -309,11 +311,17 @@ def make_shot(region, max_edge=1280, with_grid=False, mark_items=None, quality=6
     if with_grid:
         img = grid(img, nice_step(box[2] - box[0]), origin=box[:2], scale=1 / s)
         margin = 22
-    shot = Shot(next(_ids), box, s, margin, img.size)
+    shot = Shot(next(_ids), box, s, margin, img.size, space)
     SHOTS[shot.id] = shot
     for old in list(SHOTS)[:-50]:
         SHOTS.pop(old)
     return shot, _jpeg(img, quality)
+
+
+def make_shot(region, max_edge=1280, with_grid=False, mark_items=None, quality=60, hwnd=None):
+    """Capture region / window -> (Shot, jpeg). mark_items = [(label, screen box)] drawn as SoM."""
+    img, box = capture(region, hwnd)
+    return make_shot_from_img(img, box, max_edge, with_grid, mark_items, quality)
 
 
 def burst(region=None, frames=4, interval=0.25, crop_motion=True, hwnd=None):
