@@ -293,3 +293,66 @@ def test_run_ocr_and_find_text_default_to_target_window_hwnd(monkeypatch):
         ("ocr", (0, 0, 100, 100), None),
         ("ocr", None, 0),
     ]
+
+
+def test_click_xy_tracks_window_relocation_and_routes_upload_to_desk(monkeypatch):
+    from types import SimpleNamespace
+    clicks, uploads = [], []
+
+    class FakeDesk:
+        acted = False
+        def ensure_ghost(self, h): return True
+        def _reset_wake(self, h=None): pass
+        def upload(self, paths, id=None, name=None, role=None, timeout=8.0):
+            uploads.append((paths, id, name, role))
+            return "uploaded 1 file(s): a.mp4"
+        def __getattr__(self, name): return lambda *a, **k: None
+
+    # Shot taken in Ghost Mode (-3839, 0, -1919, 1040); window later summoned to (0, 0, 1920, 1040)
+    shot = server.vision.Shot(99, (-3839, 0, -1919, 1040), 1.5, 0, (1280, 693), "screen", hwnd=329678)
+    monkeypatch.setitem(server.vision.SHOTS, 99, shot)
+    monkeypatch.setattr(server.inputs, "virtual", True)
+    monkeypatch.setattr(server.inputs, "vclick_at", lambda x, y, btn, cnt, hwnd=None: clicks.append((x, y, hwnd)))
+    monkeypatch.setattr(server, "_u32", SimpleNamespace(
+        IsWindow=lambda h: 1 if h == 329678 else 0,
+        GetWindowRect=lambda h, r: (setattr(r._obj, "left", 0), setattr(r._obj, "top", 0),
+                                    setattr(r._obj, "right", 1920), setattr(r._obj, "bottom", 1040), 1)[-1],
+    ))
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+    ns = server._namespace(FakeDesk(), c=SimpleNamespace(active=None, tabs=None, tab=None, new_tab=None,
+                                                         close_tab=None, navigate=None, reload=None, back=None,
+                                                         forward=None, js=None, hover=None, dialog=None))
+
+    sx, sy = ns["click_xy"](100, 100, shot=99)
+    # 100 * 1.5 = 150 relative to window left/top -> shifted from (-3689, 150) to (150, 150) on hwnd=329678!
+    assert (sx, sy) == (150, 150) and clicks == [(150, 150, 329678)]
+
+    assert "a.mp4" in ns["upload"]("a.mp4", id=464)
+    assert uploads == [("a.mp4", 464, None, None)]
+
+
+def test_route_wait_for_allows_role_without_name(monkeypatch):
+    from types import SimpleNamespace
+    seen = []
+
+    class FakeDesk:
+        def wait_for(self, name=None, role=None, timeout=5.0):
+            seen.append(("desk", name, role, timeout))
+            return 169
+        def __getattr__(self, name): return lambda *a, **k: None
+
+    class FakeCDP:
+        active = None
+        def wait_for(self, name=None, role=None, timeout=10.0):
+            seen.append(("cdp", name, role, timeout))
+            return 7
+        def __getattr__(self, name): return lambda *a, **k: None
+
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+    c = FakeCDP()
+    ns = server._namespace(FakeDesk(), c=c)
+    assert ns["wait_for"](role="document", timeout=2.0) == 169
+    c.active = {"target_id": "t1"}
+    assert ns["wait_for"](role="document", timeout=3.0) == 7
+    assert seen == [("desk", None, "document", 2.0), ("cdp", None, "document", 3.0)]
+

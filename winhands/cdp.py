@@ -1652,8 +1652,10 @@ class CDPDesk:
             return ids
         return "\n".join(node_line(i, n) for i, n in zip(ids, hits)) or "(none)"
 
-    def wait_for(self, name, role=None, timeout=10.0):
+    def wait_for(self, name=None, role=None, timeout=10.0):
         """Poll fresh snapshots until an element matching name/role shows up -> its id."""
+        if name is None and role is None:
+            raise ValueError("wait_for() requires name and/or role")
         end = time.monotonic() + timeout
         while True:
             self.stop()

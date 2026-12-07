@@ -59,6 +59,7 @@ class Shot:
     margin: int         # ruler margin (grid) added at left/top of the image
     size: tuple         # image (w, h)
     space: str = "screen"  # coordinates of box: "screen", or "tab:<targetId>" (viewport of a browser tab)
+    hwnd: int = 0       # source window HWND when captured via grab_window (enables move-aware click_xy)
 
     def to_screen(self, x, y):
         return (round(self.box[0] + (x - self.margin) * self.scale),
@@ -299,7 +300,7 @@ def _jpeg(img, quality=60):
     return buf.getvalue()
 
 
-def make_shot_from_img(img, box, max_edge=1280, with_grid=False, mark_items=None, quality=60, space="screen"):
+def make_shot_from_img(img, box, max_edge=1280, with_grid=False, mark_items=None, quality=60, space="screen", hwnd=0):
     """Build a tracked Shot + JPEG from an existing PIL image and its coordinate box (x0, y0, x1, y1)."""
     w2, h2, s = fit(img.width, img.height, max_edge)
     if s > 1:
@@ -311,7 +312,7 @@ def make_shot_from_img(img, box, max_edge=1280, with_grid=False, mark_items=None
     if with_grid:
         img = grid(img, nice_step(box[2] - box[0]), origin=box[:2], scale=1 / s)
         margin = 22
-    shot = Shot(next(_ids), box, s, margin, img.size, space)
+    shot = Shot(next(_ids), box, s, margin, img.size, space, hwnd=hwnd or 0)
     SHOTS[shot.id] = shot
     for old in list(SHOTS)[:-50]:
         SHOTS.pop(old)
@@ -321,7 +322,7 @@ def make_shot_from_img(img, box, max_edge=1280, with_grid=False, mark_items=None
 def make_shot(region, max_edge=1280, with_grid=False, mark_items=None, quality=60, hwnd=None):
     """Capture region / window -> (Shot, jpeg). mark_items = [(label, screen box)] drawn as SoM."""
     img, box = capture(region, hwnd)
-    return make_shot_from_img(img, box, max_edge, with_grid, mark_items, quality)
+    return make_shot_from_img(img, box, max_edge, with_grid, mark_items, quality, hwnd=hwnd or 0)
 
 
 def burst(region=None, frames=4, interval=0.25, crop_motion=True, hwnd=None):
