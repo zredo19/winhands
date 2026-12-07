@@ -3,8 +3,9 @@
 [![CI](https://github.com/zredo19/winhands/actions/workflows/ci.yml/badge.svg)](https://github.com/zredo19/winhands/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/winhands.svg)](https://pypi.org/project/winhands/)
 
-Computer use for Windows: a small MCP server that lets Claude (or any MCP client)
-operate any desktop app, draw in canvases and drive games.
+Computer use for Windows: a compact MCP server that lets Claude (or any MCP client)
+operate desktop apps and open Brave/Chrome/Edge tabs in the background without stealing focus,
+drive an optional headless browser, draw in canvases, and play games.
 
 ## Install
 
@@ -70,24 +71,32 @@ and goes past it where that harness is weak (no key holds, no raw mouse, no loca
 1. **Accessibility tree first, pixels when needed.** A Codex-style UI Automation tree
    (`12 button "Save" (focused)`), plus screenshots automatically when a window is canvas-like
    (games, Paint), OCR, grid rulers, Set-of-Marks and burst montages.
-2. **Code mode.** The model writes Python in a persistent REPL and batches many actions per turn,
+2. **Zero-focus-steal background & Ghost Mode.** Its own virtual mouse and background UIA/Win32 input
+   operate covered, minimized, or background Brave/Chrome/Edge windows while you keep working or playing
+   — without moving your physical cursor or stealing window focus. Clicking an unselected browser tab
+   detaches it into an invisible edge-parked Ghost window and reattaches it cleanly on `done()`.
+   Native `#32770` file pickers (`upload()`) run off-screen in any OS language with zero focus steal.
+3. **Optional isolated headless browser (`browser(url)`).** Launches Brave (or Chrome/Edge) on a separate
+   invisible profile with persistent logins, cross-origin iframe inspection, direct `js()` evaluation,
+   and hit-test verified clicks — no remote-debugging flags or prompts on your own browser.
+4. **Code mode.** The model writes Python in a persistent REPL and batches many actions per turn,
    including local perceive→act loops that run at 10–30 Hz without model round-trips.
-3. **Built-in validation.** Every `run` returns a UI diff (or the full tree of a new dialog).
-4. **Fail closed.** Element ids are bound to the latest snapshot; changed or vanished targets raise
-   `StaleTarget` instead of clicking the wrong thing.
-5. **Takeover UX and safety.** An animated edge glow and status banner (acting, thinking, stopped; with the Ctrl+Alt+Q hint)
-   on the controlled monitor, plus an agent cursor with a motion trail and click ripple where real input lands, all in the
-   client's colour and excluded from screenshots.
-   Ctrl+LeftAlt+Q kill switch, and an automatic abort when the user touches mouse or keyboard.
-   Held inputs are released on abort, risky actions need confirmation, and some windows are denylisted.
-6. **Memory.** Per-app notes and reusable skills (Voyager-style) that persist across sessions.
+5. **Built-in validation & fail closed.** Every `run` returns a UI diff (or the full tree of a new dialog).
+   Element ids are bound to the latest snapshot; changed or vanished targets raise `StaleTarget` instead
+   of clicking the wrong control.
+6. **Multi-agent & user safety.** Never touches the window you have in front. Concurrent Claude,
+   Antigravity, or Codex sessions serialize per window via Windows kernel mutexes and preserve all
+   Windows clipboard formats (keeping Win+V history clean). When targeting a visible window, an animated
+   edge glow, status banner, and agent cursor (excluded from screenshots) show where it acts;
+   `Ctrl+LeftAlt+Q` aborts immediately, and touching the physical mouse/keyboard triggers `UserInterrupt`.
+7. **Memory.** Per-app notes and reusable skills (Voyager-style) that persist across sessions.
 
 ## Tools (2, ~815 tokens of schema)
 
 | Tool | Modes / helpers |
 |---|---|
-| `observe(target, mode, region, grid, marks, frames, scale)` | `auto` (tree + shot if canvas-like), `tree`, `both`, `diff`, `shot`, `ocr`, `burst`, `windows` |
-| `run(code, timeout, confirm)` | UIA: `click set_value action type key scroll find wait_for focus app windows sh` · Input: `press hold key_down key_up type_keys move move_rel click_at drag wheel release_all` · Vision: `show grab pixel find_color locate save_template ocr find_text click_text click_xy wait_change wait_stable` · Memory: `note notes save_skill skills` |
+| `observe(target, mode, region, grid, marks, frames, scale)` | `auto` (tree + shot if canvas-like), `tree`, `both`, `diff`, `shot`, `ocr`, `burst`, `windows`, `tabs` |
+| `run(code, timeout, confirm)` | UIA & Background: `click dclick rclick set_value action type copy paste upload key scroll find wait_for focus app windows menu minimize reattach_tabs done sh` · Browser (CDP): `browser tabs tab new_tab navigate reload back close_tab js dialog` · Input: `press hold key_down key_up type_keys move move_rel click_at drag wheel release_all` · Vision: `show grab pixel find_color locate save_template ocr find_text click_text click_xy wait_change wait_stable` · Memory: `note notes save_skill skills` |
 
 Input uses `SendInput` with scan codes (DirectInput/raw-input games see real keys) and raw relative
 mouse for game cameras. Window capture uses `PrintWindow(PW_RENDERFULLCONTENT)`, so covered windows
@@ -170,6 +179,8 @@ winhands exo                       # or just run it
 
 ## Safety
 
+- **Foreground protection:** real input (`real=True`, `press`, `hold`, `focus`) never touches the window the user has in front (`ForegroundBlocked`), so you can keep working or gaming while `winhands` operates another window in the background.
+- **Multi-agent locking:** concurrent MCP sessions serialize access per window using Windows kernel mutexes (`WINHANDS_LOCK_TIMEOUT=15` s) and a shared clipboard lock that restores all Windows clipboard formats cleanly.
 - **Ctrl + Left Alt + Q** aborts the running action. AltGr+Q still types `@`.
 - Shared mode (default): the user can keep working while a run acts through UIA patterns. Physical input
   that collides with a run driving the real mouse/keyboard aborts it (`UserInterrupt`); real input waits for
