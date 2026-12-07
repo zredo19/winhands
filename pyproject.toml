@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "winhands"
-version = "0.4.1"
-description = "Computer use MCP server for Windows: a11y tree + pixels, code mode, game-grade input"
+version = "0.5.0"
+description = "Computer use MCP server for Windows: background Ghost Mode, a11y tree + pixels, headless CDP browser, code mode, game-grade input"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Rodolfo Obreque" }]
-keywords = ["mcp", "mcp-server", "computer-use", "windows", "uiautomation", "claude", "claude-code", "ai-agents"]
+keywords = ["mcp", "mcp-server", "computer-use", "windows", "uiautomation", "background", "browser-automation", "claude", "claude-code", "ai-agents"]
 classifiers = [
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3.11",
