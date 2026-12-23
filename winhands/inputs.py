@@ -661,7 +661,7 @@ class InputNotDelivered(RuntimeError):
     """The target window was too busy to process a key: nothing else of that action was sent."""
 
 
-SYNC_WAIT_MS = 4000  # how long a busy Chromium window may take to process one synchronous key message
+SYNC_WAIT_MS = 8000  # how long a busy Chromium window may take to process one synchronous key message
 
 
 def _deliver(ch, msg, wp, lp, what):

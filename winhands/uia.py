@@ -4841,6 +4841,14 @@ class Desk:
         wr = ctypes.wintypes.RECT()
         return bool(_u32.GetWindowRect(hwnd, ctypes.byref(wr)) and y0 - wr.top < 90)
 
+    @classmethod
+    def _focus_inside(cls, ctl, depth=3):
+        """Does an element inside ctl have the keyboard focus (the text field of a combo box)?"""
+        for c in ctl.GetChildren():
+            if c.HasKeyboardFocus or (depth > 1 and cls._focus_inside(c, depth - 1)):
+                return True
+        return False
+
     def _wait_focus(self, rec, timeout=0.45):
         """Poll HasKeyboardFocus after a background click so Ctrl+A/C/V never races occluded Chromium/Monaco.
         True / False, or None when the element does not let us read it."""
@@ -4852,7 +4860,7 @@ class Desk:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             try:
-                if ctl.HasKeyboardFocus:
+                if ctl.HasKeyboardFocus or (rec.get("role") == "combo box" and self._focus_inside(ctl)):
                     return True
             except Exception:
                 return None
@@ -4935,6 +4943,49 @@ class Desk:
             self.stop()
             time.sleep(0.05)
 
+    def _clear_field(self, rec, h, is_chr=True):
+        """Ctrl+A and Backspace, checked. A busy page or another window can swallow the Ctrl+A: writing then added the
+        new text to the old one (two formulas mixed). Raises, with nothing written, when the old text will not go."""
+        old = self._read_value(rec) if is_chr and rec is not None else None
+        now = old
+        for attempt in range(3):
+            if attempt:
+                inputs.fake_active.discard(h)
+                self._require_focus(rec, self._live(rec) or rec, h)
+            inputs.vkey("ctrl+a", hwnd=h)
+            time.sleep((0.10 + 0.3 * attempt) if is_chr else 0.02)
+            inputs.vkey("backspace", hwnd=h)
+            time.sleep(0.06 if is_chr else 0.03)
+            if not old or not _squash(old):
+                return
+            end = time.monotonic() + 0.4 + 0.6 * attempt
+            while True:
+                now = self._read_value(rec)
+                if now is None or not _squash(now):
+                    return
+                if time.monotonic() >= end:
+                    break
+                self.stop()
+                time.sleep(0.04)
+        # a mask or a default value may stay ("0", "$"); most of the old text must not
+        if re.search(r"[^\W0]", now) and len(now) >= len(old) - 3 and (now in old or old in now):
+            raise RuntimeError(f"could not delete the old text of {rec.get('role')} {_clip(rec.get('name') or '')!r}: "
+                               "the new one was not written, and the old one may have lost its last characters. The page "
+                               "is busy or the field is read-only: check it and try again")
+
+    def _holds_all(self, h, text):
+        """Compare the whole text of the focused editor (the accessible value stops at 500 characters: old text left
+        below went unseen). True / False / None when it does not let us copy. Leaves the cursor at the end."""
+        want, seen = _squash(text), None
+        for wait in (0.10, 0.4, 0.9):  # a busy editor selects late: copying too early only gives one line
+            got = self.copy(hwnd=h, _wait=wait)
+            if got:
+                seen = _squash(got) == want
+                if seen:
+                    break
+        inputs.vkey("ctrl+end", hwnd=h)  # never leave everything selected: the next key would replace it
+        return seen
+
     def _steady_front(self, quiet=0.4, timeout=2.5):
         """Wait until the same window has been in front for `quiet` seconds."""
         fg, since, end = _u32.GetForegroundWindow(), time.monotonic(), time.monotonic() + timeout
@@ -4953,7 +5004,7 @@ class Desk:
         old and the new text without telling. Keys get lost while windows are fighting for the foreground (one is
         opening, the user is switching), so the second try waits for that to settle and there is a third one."""
         before = self._read_value(rec)
-        got = None
+        got, below = None, ""
         for attempt in range(3):
             if attempt:
                 self._steady_front()
@@ -4961,13 +5012,16 @@ class Desk:
                 self._require_focus(rec, self._live(rec) or rec, h)
             write()
             ok, got = self._settled(rec, text, before)
+            if ok is not False and text and ("\n" in text or len(text) >= UIA_VALUE_CAP):
+                if self._holds_all(h, text) is False:
+                    ok, below = False, " (and other text further down)"
             if ok is not False:
                 return
-        raise RuntimeError(f"{rec.get('role')} {_clip(rec.get('name') or '')!r} holds {_clip(got)!r} instead of "
+        raise RuntimeError(f"{rec.get('role')} {_clip(rec.get('name') or '')!r} holds {_clip(got or '')!r}{below} instead of "
                            f"{_clip(text)!r} after 3 tries. The page may reformat what is typed: check the field "
                            "before saving")
 
-    def copy(self, id=None, name=None, role=None, hwnd=None):
+    def copy(self, id=None, name=None, role=None, hwnd=None, _wait=0.05):
         """Read full text from a code editor, long field, or browser document (where UIA caps ValuePattern at
         500 chars or stores only the URL on document nodes) via background Ctrl+A + Ctrl+C, preserving all
         clipboard formats."""
@@ -5069,11 +5123,11 @@ class Desk:
                     return True
                 return bool(bare_url) and re.sub(r"^https?://", "", t, flags=re.I).rstrip("/") == bare_url
 
-            def _grab_once():
+            def _grab_once(wait=_wait):
                 _clip_set_transient(sentinel)
                 if inputs.virtual:
                     inputs.vkey("ctrl+a", hwnd=h)
-                    time.sleep(0.05)
+                    time.sleep(wait)
                     inputs.vkey("ctrl+c", hwnd=h)
                 else:
                     inputs.press("ctrl+a")
@@ -5108,6 +5162,13 @@ class Desk:
                         got = got2
                 is_field = rec is not None and rec.get("role") in ("edit", "combo box")
                 shown = self._read_value(rec) if is_field else None
+                for wait in (0.4, 0.9):  # a busy editor had not selected everything yet: only one line was copied
+                    if got is None or not shown or _squash(shown[:UIA_VALUE_CAP]) in _squash(got):
+                        break
+                    inputs.fake_active.discard(h)
+                    _focus_target()
+                    got = _grab_once(wait) or got
+                    shown = self._read_value(rec)
                 if got is not None:
                     if shown and _squash(shown[:UIA_VALUE_CAP]) not in _squash(got):
                         raise RuntimeError(f"copy read text that is not in {rec['role']} {_clip(rec.get('name') or '')!r} "
@@ -5172,10 +5233,7 @@ class Desk:
                     _clip_set_transient(text)
                 if replace:  # only once the text is on the clipboard: a busy one must not empty the field
                     if inputs.virtual:
-                        inputs.vkey("ctrl+a", hwnd=h)
-                        time.sleep(0.10 if is_chr else 0.02)
-                        inputs.vkey("backspace", hwnd=h)
-                        time.sleep(0.06 if is_chr else 0.03)
+                        self._clear_field(rec, h, is_chr)
                     else:
                         inputs.press("ctrl+a")
                         inputs.press("backspace")
@@ -5190,7 +5248,8 @@ class Desk:
                     # seconds); restoring earlier makes it paste the user's old clipboard. If the first Ctrl+V
                     # goes unread (cold Monaco focus or dropped WA_ACTIVE), re-arm WA_ACTIVE, re-focus, and retry once.
                     can_retry = inputs.virtual and (rec is not None or is_chr)
-                    first_budget = min(1.2, PASTE_READ_TIMEOUT) if can_retry else PASTE_READ_TIMEOUT
+                    # (without replace, a first Ctrl+V that was only late would paste the text twice: wait longer)
+                    first_budget = min(1.2 if replace else 4.0, PASTE_READ_TIMEOUT) if can_retry else PASTE_READ_TIMEOUT
                     end1 = sent + first_budget
                     while True:
                         if read.wait(0.05):
@@ -5210,10 +5269,7 @@ class Desk:
                                 inputs.vclick_at(cx, cy, hwnd=h)
                                 time.sleep(0.04)
                         if replace:
-                            inputs.vkey("ctrl+a", hwnd=h)
-                            time.sleep(0.10 if is_chr else 0.02)
-                            inputs.vkey("backspace", hwnd=h)
-                            time.sleep(0.06 if is_chr else 0.03)
+                            self._clear_field(rec, h, is_chr)
                         read2 = _make_offer()
                         if read2 is not None:
                             read = read2
@@ -5270,11 +5326,8 @@ class Desk:
                     # Always replace=True (ctrl+a + backspace + ctrl+v on initial try & retry) so formulas never append
                     self.paste(value, hwnd=h, replace=True, _retry_rec=(rec, live))
                     return
-                inputs.vkey("ctrl+a", hwnd=h)
-                time.sleep(0.10)
-                inputs.vkey("backspace", hwnd=h)
+                self._clear_field(rec, h)
                 if value:
-                    time.sleep(0.03)
                     inputs.vtext(value, hwnd=h)
 
             self._write_checked(rec, h, value, write)

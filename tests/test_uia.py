@@ -4370,6 +4370,7 @@ def test_paste_retries_with_rearmed_active_and_refocus_when_first_ctrl_v_times_o
     d._id = lambda i, name, role: i
     d._checked = lambda i: (rec, rec)
     d._focus_edit = lambda r, lv, h: log.append(("focus", h in uia.inputs.fake_active)) or True
+    d._holds_all = lambda h, text: True  # reads through the clipboard
 
     payload = "If(varX;\n" + ("    Set(a; 1);\n" * 100) + ")"
     d.set_value(603, payload)
@@ -5207,9 +5208,10 @@ def test_set_value_repairs_a_lost_ctrl_a_and_raises_when_it_cannot(monkeypatch):
     d, st = _field_desk(monkeypatch, "272", _page(lose_ctrl_a=1))
     d.set_value(1, "412")
     assert st["v"] == "412"                                # was "27412", without a word
-    d, st = _field_desk(monkeypatch, "272", _page(lose_ctrl_a=9))
-    with pytest.raises(RuntimeError, match="instead of '412'"):
+    d, st = _field_desk(monkeypatch, "2720000", _page(lose_ctrl_a=9))
+    with pytest.raises(RuntimeError, match="was not written"):
         d.set_value(1, "412")
+    assert "412" not in st["v"]
     d, st = _field_desk(monkeypatch, "272", _page())
     d.set_value(1, "")
     assert st["v"] == "" and st["log"].count("ctrl+a") == 1
@@ -5574,3 +5576,70 @@ def test_window_minimized_right_after_being_picked_stays_minimized(monkeypatch, 
     uia._u32.IsIconic = lambda h: iconic[0]
     monkeypatch.setattr(uia.time, "sleep", lambda s: iconic.__setitem__(0, 1 if s else 0))
     assert d.show_on_screen(9) is False and st["shown"] == []
+
+
+def _paged_field(monkeypatch, value, on_key):
+    """Desk with one Chromium field whose text is value[0]; on_key(key) plays the page."""
+    from winhands import uia
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    clock = [0.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: clock.__setitem__(0, clock[0] + 0.05) or clock[0])
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, hwnd=None: on_key(k))
+    d = object.__new__(uia.Desk)
+    d.stop = lambda: None
+    d._live = lambda rec: rec
+    d._require_focus = lambda *a: None
+    d._read_value = lambda rec: value[0][:500]
+    return d
+
+
+def test_clear_field_repeats_a_lost_ctrl_a_and_never_writes_over_old_text(monkeypatch):
+    import pytest
+    value, state = ["272"], {"sel": False, "lost": 1}
+
+    def page(k):
+        if k == "ctrl+a":
+            state["lost"] -= 1
+            state["sel"] = state["lost"] < 0
+        elif k == "backspace":
+            value[0] = "" if state["sel"] else value[0][:-1]
+    d = _paged_field(monkeypatch, value, page)
+    rec = {"role": "edit", "name": "Ancho"}
+    d._clear_field(rec, 9)
+    assert value == [""]                                                   # the first Ctrl+A was lost
+    value[0], state["lost"] = "If(vieja; 1)" + "x" * 600, 99
+    with pytest.raises(RuntimeError, match="was not written"):
+        d._clear_field(rec, 9)
+    d = _paged_field(monkeypatch, ["0,00"], lambda k: None)                 # a money mask that never empties
+    d._clear_field(rec, 9)
+
+
+def test_long_text_is_compared_whole_not_only_the_first_500_characters(monkeypatch):
+    import pytest
+    keys = []
+    d = _paged_field(monkeypatch, [""], keys.append)
+    text = "Set(a; 1);\n" * 1000
+    d._steady_front = lambda: True
+    d._settled = lambda rec, t, before: (True, t[:500])
+    below = ["Set(vieja; 2)"]
+    d.copy = lambda hwnd=None, _wait=0: text + below[0]
+    rec = {"role": "edit", "name": "Formula"}
+    with pytest.raises(RuntimeError, match="further down"):
+        d._write_checked(rec, 9, text, lambda: None)
+    waits = []
+    d.copy = lambda hwnd=None, _wait=0: waits.append(_wait) or (text if len(waits) > 1 else "Set(a; 1);")
+    keys.clear()
+    d._write_checked(rec, 9, text, lambda: None)                           # one line at first: read again, not an error
+    assert len(waits) == 2 and keys == ["ctrl+end"]
+
+
+def test_combo_box_focus_counts_when_its_inner_field_has_it():
+    from types import SimpleNamespace
+    from winhands import uia
+
+    def el(focus, *kids):
+        return SimpleNamespace(HasKeyboardFocus=focus, GetChildren=lambda: kids)
+    d = object.__new__(uia.Desk)
+    d._ctl = lambda rec: rec["el"]
+    assert d._wait_focus({"role": "combo box", "el": el(False, el(False, el(True)))}, timeout=0.05) is True
+    assert d._wait_focus({"role": "combo box", "el": el(False, el(False))}, timeout=0.05) is False
