@@ -62,7 +62,7 @@ def test_run_end_thinks_while_lingering_hides_when_done_and_stops_on_abort():
     assert ov.calls == [("state", "thinking"), ("hide", server.LINGER)]
     ov.calls.clear()
     server._overlay_end(ov, stopped=False, done=True)
-    assert ov.calls == [("hide", 1.0)]                         # done: the cursor fades out shortly after
+    assert ov.calls == [("hide", 0.5)]                         # done: overlay drops cleanly right away
     ov.calls.clear()
     server._overlay_end(ov, stopped=True, done=False)          # Ctrl+Alt+Q / user took over: the overlay runs its own stop sequence
     assert ov.calls == [("state", "stopped")]
@@ -146,12 +146,14 @@ def test_cursor_gate_is_off_with_the_overlay_and_without_a_position(monkeypatch)
 def test_overlay_hides_the_cursor_the_gate_refuses():
     from winhands import overlay
     ov = overlay.Overlay.__new__(overlay.Overlay)
-    ov.pos, ov.cursor_only, ov.visible = (5, 5), True, True
-    hidden, shown = [], []
-    ov._hide, ov._show = lambda: hidden.append(1), lambda h: shown.append(h)
+    ov.pos, ov.cursor_only, ov.visible, ov.active = (5, 5), True, True, True
+    hidden, shown, cur_hidden = [], [], []
+    ov._hide = lambda: hidden.append(1)
+    ov._show = lambda h: shown.append(h)
+    ov._hide_cursor = lambda: cur_hidden.append(1)
     ov.gate = lambda pos: False
     ov._moved()
-    assert hidden and not shown
+    assert hidden and cur_hidden and not shown
     ov.gate = lambda pos: 1 / 0          # a failing gate draws nothing over the user's screen
     assert ov._may_show() is False
     ov.gate = None
@@ -203,6 +205,7 @@ def test_wants_screen_only_grants_screen_consent_for_foreground_calls():
     assert server._wants_screen(ast.parse('click_xy(100, 200, shot=1, real=True)'))
     assert server._wants_screen(ast.parse('hold("w", 1.0)'))
     assert server._wants_screen(ast.parse('app("notepad.exe")'))
+    assert not server._wants_screen(ast.parse('app("notepad.exe", background=True)'))
 
 
 def test_tint_colors_overlay_even_in_quiet_background_mode(monkeypatch):
@@ -252,8 +255,8 @@ def test_exec_and_observe_always_release_window_locks(monkeypatch):
         **server.state, "desk": d, "cdp": None, "ns": None, "overlay": None,
         "overlay_off": True, "overlay_quiet": True, "seen": set(),
     })
-    monkeypatch.setattr(server, "FOCUS", SimpleNamespace(arm=lambda *a: None, disarm=lambda *a: None))
-    monkeypatch.setattr(server, "HOOKS", SimpleNamespace(start=lambda: None, stop=lambda: None))
+    monkeypatch.setattr(server, "FOCUS", SimpleNamespace(arm=lambda *a, **k: None, disarm=lambda *a, **k: None))
+    monkeypatch.setattr(server, "HOOKS", SimpleNamespace(start=lambda **k: None, stop=lambda: None))
     monkeypatch.setattr(server, "_namespace", lambda desk, cdp=None: {"done": lambda: server.state.__setitem__("done", True)})
 
     server._observe(None, "windows", None, False, False, 4, 0.25, 1280)
@@ -355,4 +358,254 @@ def test_route_wait_for_allows_role_without_name(monkeypatch):
     c.active = {"target_id": "t1"}
     assert ns["wait_for"](role="document", timeout=3.0) == 7
     assert seen == [("desk", None, "document", 2.0), ("cdp", None, "document", 3.0)]
+
+
+def test_window_visible_gate_blocks_ghosts_cdp_and_silent_mode(monkeypatch):
+    from types import SimpleNamespace
+    d = SimpleNamespace(ghosts={10: object()})
+    c = SimpleNamespace(active=None)
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": c, "overlay_off": False})
+    assert server._window_visible_gate(20) is True
+    assert server._window_visible_gate(10) is False
+    assert server._window_visible_gate(0) is False
+    c.active = {"target_id": "t1"}
+    assert server._window_visible_gate(20) is False
+    c.active = None
+    server.state["overlay_off"] = True
+    assert server._window_visible_gate(20) is False
+
+
+def test_unpark_picked_drops_detached_and_notifies_overlay(monkeypatch):
+    from types import SimpleNamespace
+    events = []
+    d = SimpleNamespace(ghosts={55: object()}, detached={55: {"orig": 1}}, _driven_hwnds={55},
+                        unghost=lambda h, minimize=False: events.append(("unghost", h, minimize)))
+    ov = SimpleNamespace(notify_visibility=lambda: events.append(("notify",)))
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "overlay": ov, "overlay_off": False})
+    server._unpark_picked(55)
+    assert 55 not in d.detached and 55 not in d._driven_hwnds
+    assert events == [("unghost", 55, False), ("notify",)]
+
+
+def test_ghost_minimized_ignores_idle_observe_and_done_tasks(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    ghosted = []
+    d = SimpleNamespace(
+        _is_internal_min=lambda h: False,
+        _glock=lambda: threading.RLock(),
+        ensure_ghost=lambda h: ghosted.append(h),
+    )
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "done": False, "task_active": False, "overlay": None})
+    monkeypatch.setattr(server._u32, "IsWindow", lambda h: 1)
+    monkeypatch.setattr(server._u32, "IsIconic", lambda h: 1)
+    server._ghost_minimized(77)
+    assert ghosted == []
+    server.state["task_active"] = True
+    server._ghost_minimized(77)
+    assert ghosted == [77]
+
+
+def test_route_copy_delegates_target_to_cdp_copy(monkeypatch):
+    from types import SimpleNamespace
+    seen = []
+
+    class FakeDesk:
+        def __getattr__(self, name): return lambda *a, **k: None
+
+    class FakeCDP:
+        active = {"target_id": "t1"}
+        def copy(self, id=None, name=None, role=None):
+            seen.append((id, name, role))
+            return "copied-text"
+        def __getattr__(self, name): return lambda *a, **k: None
+
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+    ns = server._namespace(FakeDesk(), c=FakeCDP())
+    assert ns["copy"](id=42, role="edit") == "copied-text"
+    assert seen == [(42, None, "edit")]
+
+
+def test_unpark_picked_and_keep_bg_awake_manage_awake_bg_and_occlusion_keeper(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    events = []
+
+    class FakeOcc:
+        active = True
+
+        def release(self):
+            self.active = False
+            events.append("occ.release")
+
+    d = SimpleNamespace(
+        ghosts={},
+        detached={},
+        _driven_hwnds={44},
+        _awake_bg={44},
+        _glock=lambda: threading.RLock(),
+        _unpark=lambda h: events.append(("unpark", h)),
+        parker=SimpleNamespace(stop=lambda: events.append("parker.stop")),
+        occlusion=FakeOcc(),
+        keep_awake=lambda h: events.append(("keep_awake", h)) or True,
+    )
+    ov = SimpleNamespace(notify_visibility=lambda: events.append("notify"))
+    monkeypatch.setattr(server, "state", {
+        **server.state, "desk": d, "overlay": ov, "overlay_off": False, "done": False, "task_active": True,
+    })
+
+    # Summoning an in-place awake-bg window clears _awake_bg, unparks its dialogs, stops parker, and releases occlusion
+    server._unpark_picked(44)
+    assert 44 not in d._awake_bg and 44 not in d._driven_hwnds
+    assert events == [("unpark", 44), "parker.stop", "occ.release", "notify"]
+
+    # Switching away from a driven Chromium window during an active task calls d.keep_awake(h)
+    events.clear()
+    server._keep_bg_awake(44)
+    assert events == [("keep_awake", 44), "notify"]
+
+    # Ignored once task is done
+    events.clear()
+    server.state["done"] = True
+    server._keep_bg_awake(44)
+    assert events == []
+
+
+def test_click_text_passes_resolved_hwnd_to_click_at(monkeypatch):
+    from types import SimpleNamespace
+
+    clicked = []
+    d = SimpleNamespace(
+        resolve=lambda: SimpleNamespace(NativeWindowHandle=777),
+        **{m: (lambda *a, **k: None) for m in server.DESK_HELPERS},
+    )
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})
+    monkeypatch.setattr(server.vision, "find_text", lambda text, region=None, hwnd=None: (120, 240) if hwnd == 777 else None)
+    monkeypatch.setattr(server.inputs, "click_at", lambda x, y, btn="left", count=1, **kw: clicked.append((x, y, btn, count, kw)))
+    ns = server._namespace(d, None)
+    assert ns["click_text"]("Buscar") == (120, 240)
+    assert clicked == [(120, 240, "left", 1, {"hwnd": 777})]
+
+
+def test_submit_uses_baseexception_run_timeout_and_never_raises_raw_fut_timeout(monkeypatch):
+    from concurrent.futures import TimeoutError as FutTimeout
+    import pytest
+
+    # 1. RunTimeout inherits from BaseException (cannot be swallowed by `except Exception:`)
+    assert issubclass(server.RunTimeout, BaseException)
+    assert not issubclass(server.RunTimeout, Exception)
+    monkeypatch.setattr(server, "state", {**server.state, "killed": False, "user": False, "timed_out": True, "busy": False})
+    with pytest.raises(server.RunTimeout):
+        server._check()
+
+    # 2. If _submit times out and even graceful unwind times out, returns clean text error (NEVER raw FutTimeout!)
+    interrupted = []
+
+    class StuckFut:
+        def result(self, timeout=None):
+            raise FutTimeout()
+
+    monkeypatch.setattr(server, "state", {**server.state, "killed": False, "user": False, "timed_out": False, "busy": False})
+    monkeypatch.setattr(server, "_interrupt", lambda exc: interrupted.append(exc))
+    monkeypatch.setattr(server.EXEC, "submit", lambda fn: StuckFut())
+    res = server._submit(lambda: "ok", timeout=2)
+    assert interrupted == [server.RunTimeout]
+    assert server.state["timed_out"] is True
+    assert isinstance(res, list) and "timed out" in res[0].lower()
+
+    # 3. If worker is already busy from an unwinding run, _submit fails fast cleanly without queueing a zombie!
+    submitted = []
+    server._busy_done.clear()
+    monkeypatch.setattr(server, "state", {**server.state, "busy": True})
+    monkeypatch.setattr(server.EXEC, "submit", lambda fn: submitted.append(1))
+    res2 = server._submit(lambda: "ok", timeout=0.05)
+    assert submitted == []
+    assert isinstance(res2, list) and "still" in res2[0].lower()
+    server._busy_done.set()
+
+
+def test_submit_run_timeout_cleans_up_without_escaping_and_serializes_concurrent_callers(monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    # Isolated single-worker executor so we exercise the REAL _submit / _exec / _observe / _check path
+    ex = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(server, "EXEC", ex)
+    monkeypatch.setattr(server, "state", {
+        **server.state, "busy": False, "acting": False, "killed": False, "timed_out": False,
+        "job_token": 0, "user": False, "done": False, "task_active": False, "overlay": None,
+    })
+    server._busy_done.set()
+
+    try:
+        # 1A. Real _exec timing out via _check() -> clears timed_out, skips after_action(), unlocks, never raises RunTimeout
+        after_calls, unlocked = [], []
+        d = SimpleNamespace(
+            detached={}, ghosts={}, _awake_bg=set(),
+            mark=lambda: None,
+            after_action=lambda: after_calls.append(1) or "after",
+            unlock_windows=lambda clear_claims=False: unlocked.append(clear_claims),
+            route_note=lambda t0: "input: bg",
+            release_ghosts=lambda: None,
+        )
+        ns = {"spin": lambda: [server._check() or time.sleep(0.01) for _ in range(500)]}
+        monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None, "ns": ns})
+        monkeypatch.setattr(server.FOCUS, "arm", lambda: None)
+        monkeypatch.setattr(server.FOCUS, "disarm", lambda *a, **k: None)
+        monkeypatch.setattr(server.HOOKS, "start", lambda **k: None)
+        monkeypatch.setattr(server.HOOKS, "stop", lambda: None)
+        monkeypatch.setattr(server.inputs, "release_all", lambda: None)
+
+        res1 = server._submit(server._exec, "spin()", False, timeout=0.08)
+        assert isinstance(res1, list) and "RunTimeout" in res1[0] and "(aborted)" in res1[0]
+        assert after_calls == []
+        assert unlocked == [False]
+        assert server.state["timed_out"] is False and server.state["busy"] is False
+
+        # 1B. Real _observe timing out via _check() -> returns clean error list and next _submit succeeds
+        def slow_obs(*a):
+            for _ in range(500):
+                server._check()
+                time.sleep(0.01)
+            return ["ok"]
+
+        monkeypatch.setattr(server, "_observe_body", slow_obs)
+        res2 = server._submit(server._observe, None, "auto", None, False, False, 1, 0.25, None, timeout=0.08)
+        assert isinstance(res2, list) and "timed out" in res2[0].lower()
+        assert server.state["timed_out"] is False and server.state["busy"] is False
+        assert server._submit(lambda: ["recovered"], timeout=1.0) == ["recovered"]
+
+        # 1C. Two concurrent _submit() callers cannot overlap execution
+        started = threading.Event()
+        release = threading.Event()
+        ran = []
+
+        def job1():
+            ran.append("j1_start")
+            started.set()
+            release.wait(1.0)
+            ran.append("j1_end")
+            return ["j1"]
+
+        out1, out2 = [], []
+        t1 = threading.Thread(target=lambda: out1.append(server._submit(job1, timeout=1.0)))
+        t1.start()
+        assert started.wait(1.0)
+        # While job1 is running, a concurrent caller with a short timeout gets clean busy error without overlapping
+        out2.append(server._submit(lambda: ran.append("j2") or ["j2"], timeout=0.05))
+        release.set()
+        t1.join(2.0)
+        assert out1 == [["j1"]]
+        assert isinstance(out2[0], list) and "still" in out2[0][0].lower()
+        assert ran == ["j1_start", "j1_end"]
+    finally:
+        ex.shutdown(wait=True)
+        server._busy_done.set()
+
+
+
+
 

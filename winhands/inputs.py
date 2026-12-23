@@ -32,11 +32,16 @@ for _f, _a, _r in (
     (_u32.GetForegroundWindow, (), W.HWND),
     (_u32.GetGUIThreadInfo, (W.DWORD, ctypes.c_void_p), W.BOOL),
     (_u32.IsChild, (W.HWND, W.HWND), W.BOOL),
+    (_u32.IsWindowVisible, (W.HWND,), W.BOOL),
     (_u32.GetWindowTextW, (W.HWND, W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_u32.GetAsyncKeyState, (ctypes.c_int,), ctypes.c_short),
     (_k32.GetTickCount, (), W.DWORD),
     (_k32.GetCurrentThreadId, (), W.DWORD),
 ):
     _f.argtypes, _f.restype = _a, _r
+
+_ENUM_CHILD_PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+_MOD_RESTORE_VKS = (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -97,6 +102,7 @@ last = [0.0]        # monotonic time of our latest real input or focus steal
 last_at = [None]    # screen point of our latest mouse input; None after keys (they land in the foreground window)
 vpos = [None]       # agent's own virtual cursor position (x, y) on screen
 last_v = [0.0]      # monotonic time of our latest virtual input
+last_v_hwnd = [0]   # top-level HWND of our latest virtual pointer action
 virtual = False     # set True by server (WINHANDS_VIRTUAL=1): own virtual cursor + background messages
 target_hwnd = None  # set by server: () -> int hwnd of the current target window
 on_action = None    # set by server: marks that a UI action occurred in the current run
@@ -322,22 +328,47 @@ def _resolve_hwnd_at(x=None, y=None, hwnd=None):
     return th or _foreground()
 
 
-fake_active = set()  # Chromium windows told they are active by _page_focus (undone by release_page_focus)
+fake_active = set()      # Chromium windows told they are active by _page_focus (undone by release_page_focus)
+_fake_active_state = {}  # hwnd -> (fg_hwnd, last_input_tick) when WA_ACTIVE was last sent
 
 
-def _page_focus(h):
+def _last_input_tick():
+    fn = getattr(_u32, "GetLastInputInfo", None)
+    if fn is None:
+        return None
+    try:
+        li = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+        return li.dwTime if fn(ctypes.byref(li)) else None
+    except Exception:
+        return None
+
+
+def _page_focus(h, force=False):
     """Chromium (Chrome, Edge, Brave, Electron apps) hands keys to the page only while it believes its window is
     active, and a click on an inactive window makes it try to jump to the front. WM_ACTIVATE(WA_ACTIVE) sent to the
     window itself (the real foreground is untouched) gives the page its keyboard focus back and the click no
-    reason to jump up. Measured on a parked Brave: typed text landed 3/3 with it, 0/1 without."""
+    reason to jump up. Re-arms whenever another window on the same UI thread (e.g. user's Chrome) is in front,
+    or the foreground window / user input tick changed since the last activation."""
     try:
         root = _u32.GetAncestor(h, 2) or h  # GA_ROOT
-        if not _class_name(root).startswith("Chrome_WidgetWin_") or _u32.GetForegroundWindow() == root:
+        fg = _u32.GetForegroundWindow()
+        if not _class_name(root).startswith("Chrome_WidgetWin_") or fg == root:
             return
-        if root in fake_active:
+        tick = _last_input_tick()
+        same_tid = False
+        if fg and fg != root:
+            get_tid = getattr(_u32, "GetWindowThreadProcessId", None)
+            if get_tid is not None:
+                try:
+                    t_r = get_tid(root, None)
+                    same_tid = bool(t_r and get_tid(fg, None) == t_r)
+                except Exception:
+                    same_tid = False
+        if not force and root in fake_active and not same_tid and _fake_active_state.get(root) == (fg, tick):
             return
         _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)  # WM_ACTIVATE WA_ACTIVE, SMTO_ABORTIFHUNG
         fake_active.add(root)
+        _fake_active_state[root] = (fg, tick)
     except Exception:
         pass  # best effort: the input still goes
 
@@ -355,6 +386,7 @@ def release_page_focus(skip=(), sync=False):
             else:
                 _u32.PostMessageW(h, 0x0006, 0, 0)  # WM_ACTIVATE WA_INACTIVE
     fake_active.clear()
+    _fake_active_state.clear()
 
 
 def _child_target(hwnd, x=None, y=None):
@@ -367,7 +399,7 @@ def _child_target(hwnd, x=None, y=None):
         return hwnd
     found = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+    @_ENUM_CHILD_PROC
     def _cb(ch, _):
         if _class_name(ch).startswith("Chrome_WidgetWin_1") and _u32.IsWindowVisible(ch):
             found.append(ch)
@@ -408,7 +440,7 @@ def _keyboard_child(hwnd):
             return f
     edits = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+    @_ENUM_CHILD_PROC
     def _cb(ch, _):
         if _class_name(ch) in EDIT_CLASSES and _u32.IsWindowVisible(ch):
             edits.append(ch)
@@ -428,8 +460,9 @@ def vmove(x, y, hwnd=None, mk=0):
     if check:
         check()
     _mark_action()
-    notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
+    last_v_hwnd[0] = h or 0
+    notify_move(x, y)
     if h:
         _page_focus(h)
         ch = _child_target(h, x, y)
@@ -442,8 +475,9 @@ def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
     if check:
         check()
     _mark_action()
-    notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
+    last_v_hwnd[0] = h or 0
+    notify_move(x, y)
     if not h:
         return
     _page_focus(h)
@@ -476,8 +510,9 @@ def vwheel(clicks, x=None, y=None, hwnd=None):
                 x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
             else:
                 x, y = _cursor() or (0, 0)
-    notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
+    last_v_hwnd[0] = h or 0
+    notify_move(x, y)
     if h:
         _page_focus(h)
         ch = _child_target(h, x, y)
@@ -496,6 +531,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     pts = interpolate(path, max_step)
     x0, y0 = pts[0]
     h = _resolve_hwnd_at(x0, y0, hwnd)
+    last_v_hwnd[0] = h or 0
     if h:
         _page_focus(h)
     ch = _child_target(h, x0, y0) if h else None
@@ -509,6 +545,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
         for px, py in pts[1:]:
             if check:
                 check()
+            last_v_hwnd[0] = h or 0
             notify_move(px, py)
             if ch:
                 _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
@@ -583,24 +620,52 @@ def vkey(spec, times=1, hwnd=None):
     if sys_key:
         lp_down |= (1 << 29)
         lp_up |= (1 << 29)
+    get_fg = getattr(_u32, "GetForegroundWindow", None)
+    get_async = getattr(_u32, "GetAsyncKeyState", None)
+    get_anc = getattr(_u32, "GetAncestor", None)
     for _ in range(times):
         attached = False
+        kb_saved = False
         kb_orig = (ctypes.c_ubyte * 256)()
+        pre_async = None
+        any_mod_down = bool(not mod_vks and get_async and any(get_async(mvk) & 0x8000 for mvk in _MOD_RESTORE_VKS))
+        need_kb = bool(mod_vks or any_mod_down)
         try:
-            if mod_vks:
+            if need_kb:
                 tid_self = _k32.GetCurrentThreadId()
                 tid_target = _u32.GetWindowThreadProcessId(ch, None)
+                # Avoid corrupting a shared Chromium UI thread's keyboard state while the user actively
+                # types in another foreground window of the same thread (e.g. a second Brave window).
+                fg = get_fg() if get_fg else 0
+                if fg and fg != h and fg != ch:
+                    fg_root = (get_anc(fg, 2) or fg) if get_anc else fg
+                    h_root = (get_anc(h, 2) or h) if get_anc else h
+                    if fg_root != h_root and _u32.GetWindowThreadProcessId(fg, None) == tid_target:
+                        end_wait = time.monotonic() + 0.35
+                        while user_idle() < 0.25 and time.monotonic() < end_wait:
+                            if check:
+                                check()
+                            time.sleep(0.02)
                 if tid_self != tid_target:
                     attached = bool(_u32.AttachThreadInput(tid_self, tid_target, True))
                 kb_mod = (ctypes.c_ubyte * 256)()
                 _u32.GetKeyboardState(kb_orig)
+                kb_saved = True
+                if get_async:
+                    pre_async = {mvk: bool(get_async(mvk) & 0x8000) for mvk in _MOD_RESTORE_VKS}
                 ctypes.memmove(kb_mod, kb_orig, 256)
+                # Clear unrequested modifiers so user-held Shift/Ctrl/Alt in another app (e.g. Velox)
+                # never turns enter into Shift+Enter (new Chrome window) or ctrl+a into Ctrl+Shift+A!
+                for mvk in _MOD_RESTORE_VKS:
+                    kb_mod[mvk] &= 0x7F
                 for mvk in mod_vks:
                     kb_mod[mvk] = 0x80
                 _u32.SetKeyboardState(kb_mod)
-                # Synchronous delivery keeps the modifier state active while WindowProc handles the chord
+                # Synchronous delivery keeps the modifier state exact while WindowProc handles the key
                 # (prevents async PostMessage races where Ctrl+A/V/S leaks as plain 'a'/'v'/'s' in busy apps).
                 _u32.SendMessageTimeoutW(ch, down_msg, vk, lp_down, 0x0002, 500, None)
+                if not mod_vks and vk in (0x0D, 0x08, 0x09, 0x20):
+                    _u32.SendMessageTimeoutW(ch, 0x0102, vk, lp_down, 0x0002, 500, None)
                 _u32.SendMessageTimeoutW(ch, up_msg, vk, lp_up, 0x0002, 500, None)
             else:
                 _u32.PostMessageW(ch, down_msg, vk, lp_down)
@@ -608,20 +673,28 @@ def vkey(spec, times=1, hwnd=None):
                     _u32.PostMessageW(ch, 0x0102, vk, lp_down)  # WM_CHAR for Enter/Backspace/Tab/Space
                 _u32.PostMessageW(ch, up_msg, vk, lp_up)
         finally:
-            if mod_vks:
+            if kb_saved:
+                if get_async and pre_async is not None:
+                    for mvk in _MOD_RESTORE_VKS:
+                        now_down = bool(get_async(mvk) & 0x8000)
+                        if now_down != pre_async[mvk] or bool(kb_orig[mvk] & 0x80) != now_down:
+                            kb_orig[mvk] = (kb_orig[mvk] & 0x7F) | (0x80 if now_down else 0)
                 _u32.SetKeyboardState(kb_orig)
-                if attached:
-                    _u32.AttachThreadInput(tid_self, tid_target, False)
+            if attached:
+                _u32.AttachThreadInput(tid_self, tid_target, False)
 
 
 def vtext(s, hwnd=None):
-    """Type unicode text directly into the target window via WM_CHAR without stealing focus."""
+    """Type unicode text directly into the target window via WM_CHAR without stealing focus.
+    On Chromium uses synchronous SendMessageTimeoutW so rapid bursts never drop trailing characters."""
     _mark_action()
     h = _resolve_hwnd_at(hwnd=hwnd)
     if not h:
         return
     _page_focus(h)
     ch_hwnd = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
+    is_chr = _class_name(h).startswith("Chrome_") or _class_name(ch_hwnd).startswith("Chrome_")
+    send_to = getattr(_u32, "SendMessageTimeoutW", None) if is_chr else None
     for ch in s:
         if check:
             check()
@@ -631,7 +704,10 @@ def vtext(s, hwnd=None):
         b = ch.encode("utf-16-le")
         for i in range(0, len(b), 2):
             u = int.from_bytes(b[i:i + 2], "little")
-            _u32.PostMessageW(ch_hwnd, 0x0102, u, 1)  # WM_CHAR
+            if send_to is not None:
+                send_to(ch_hwnd, 0x0102, u, 1, 0x0002, 200, None)  # synchronous WM_CHAR, SMTO_ABORTIFHUNG
+            else:
+                _u32.PostMessageW(ch_hwnd, 0x0102, u, 1)  # WM_CHAR
 
 
 # ---------- keyboard ----------
@@ -767,11 +843,11 @@ def mouse_up(btn="left"):
     held.discard(("btn", btn))
 
 
-def click_at(x, y, btn="left", count=1, hold=0.03, real=False):
+def click_at(x, y, btn="left", count=1, hold=0.03, real=False, hwnd=None):
     """Click at screen px (count=2 double click). Uses the agent's own virtual cursor by default
     (real=True forces physical hardware SendInput)."""
     if virtual and not real:
-        return vclick_at(x, y, btn, count, min(hold, 0.02))
+        return vclick_at(x, y, btn, count, min(hold, 0.02), hwnd=hwnd)
     move(x, y, real=True)
     for i in range(count):
         mouse_down(btn)

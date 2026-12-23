@@ -17,8 +17,8 @@ uv tool install winhands
 winhands setup
 ```
 
-`winhands setup` registers the MCP server in Claude Code (user scope) and installs the skill into
-`~/.claude/skills/winhands`. If `claude` is not on your PATH it prints the config snippet for other MCP clients instead.
+`winhands setup` registers the MCP server in Claude Code (user scope) and installs/syncs the skill into
+`~/.claude/skills/winhands` (plus Antigravity CLI skill & MCP instructions when present). If `claude` is not on your PATH it prints the config snippet for other MCP clients instead.
 Then restart Claude Code and ask it: "open Notepad and type hello".
 
 Already have Python 3.11+? `pip install winhands`, then `winhands setup`.
@@ -59,8 +59,8 @@ when running `winhands` or `winhands setup`: Windows App Control / Smart App Con
 & (Join-Path (uv tool dir) 'winhands\Scripts\python.exe') -m winhands setup
 ```
 
-![The takeover overlay: edge glow, status banner and agent cursor](docs/img/overlay-states.png)
-*The overlay while Claude controls the PC: edge glow and status banner in four states (acting, thinking, paused, stopped).*
+![The window-scoped AI overlay: rounded gradient border, status pill and agent cursor](docs/img/overlay-states.png)
+*Window-scoped overlay while Claude works on a visible window: rounded gradient border and floating status pill in four states (working, thinking, paused, stopped).*
 
 ![Agent cursor at 2x in the three palettes](docs/img/overlay-cursor.png)
 *The agent cursor at 2x: idle, moving (trail) and click (ripple), in the Claude, Antigravity and Codex palettes.*
@@ -86,9 +86,11 @@ and goes past it where that harness is weak (no key holds, no raw mouse, no loca
    of clicking the wrong control.
 6. **Multi-agent & user safety.** Never touches the window you have in front. Concurrent Claude,
    Antigravity, or Codex sessions serialize per window via Windows kernel mutexes and preserve all
-   Windows clipboard formats (keeping Win+V history clean). When targeting a visible window, an animated
-   edge glow, status banner, and agent cursor (excluded from screenshots) show where it acts;
-   `Ctrl+LeftAlt+Q` aborts immediately, and touching the physical mouse/keyboard triggers `UserInterrupt`.
+   Windows clipboard formats (keeping Win+V history clean). When you look at a window it is driving
+   (foreground or side-by-side), a lightweight non-topmost AI-colored gradient border, `"winhands is working"`
+   pill, and virtual cursor (click-through and excluded from screenshots) hug only that window and hide
+   automatically whenever it is minimized, ghosted, or covered; `Ctrl+LeftAlt+Q` aborts immediately, and
+   touching the physical mouse/keyboard during real input triggers `UserInterrupt`.
 7. **Memory.** Per-app notes and reusable skills (Voyager-style) that persist across sessions.
 
 ## Tools (2, ~815 tokens of schema)
@@ -149,8 +151,9 @@ winhands setup
 rules). To do those two steps yourself: `claude mcp add winhands --scope user -- winhands`, and copy
 [`winhands/SKILL.md`](winhands/SKILL.md) to `~/.claude/skills/winhands/SKILL.md`.
 
-Any MCP client works: the server command is just `winhands` (stdio). Set `WINHANDS_OVERLAY=0` to hide the
-overlay, `WINHANDS_LINGER=45` for how long it stays up between actions and `WINHANDS_SHARED=0` for strict mode. From source:
+Any MCP client works: the server command is just `winhands` (stdio). Set `WINHANDS_OVERLAY=0` for silent mode,
+`WINHANDS_BORDER=0` for cursor-only, `WINHANDS_LINGER=15` for how long the thinking indicator stays up between
+actions, and `WINHANDS_SHARED=0` for strict mode. From source:
 `pip install -e .` in a venv, then point the client at `python -m winhands`.
 
 ## Exo, the voice assistant (experimental)

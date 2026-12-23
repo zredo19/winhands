@@ -86,6 +86,7 @@ def test_send_remembers_where_the_last_real_input_landed(monkeypatch):
 
 def test_where_follows_the_latest_real_input_then_the_target(monkeypatch):
     monkeypatch.setattr(inputs, "_foreground", lambda: 77)
+    monkeypatch.setattr(inputs, "last_v", [0.0])
     inputs.last[0], inputs.last_at[0] = 100.0, (-1500, 300)
     assert inputs.where(target=5, since=90.0) == (-1500, 300)          # clicked on the left monitor during this run
     inputs.last_at[0] = None
@@ -296,3 +297,198 @@ def test_release_page_focus_sync_and_skip_peer_windows(monkeypatch):
     # hwnd 6 is claimed by another live winhands peer -> skip it; hwnd 5 gets sync WA_INACTIVE before unlock
     inputs.release_page_focus(skip={6}, sync=True)
     assert sent == [(5, 0x0006, 0)] and posted == [] and inputs.fake_active == set()
+
+
+def test_vkey_restore_preserves_async_modifier_changes_and_waits_for_same_thread_typing(monkeypatch):
+    from types import SimpleNamespace
+    restored = []
+    async_state = {0x11: 0x8000, 0xA2: 0x8000, 0x10: 0}  # Ctrl initially held by user, Shift up
+    idle_vals = iter([0.05, 0.10, 0.30])
+    waited = []
+
+    def get_kb(buf):
+        buf[0x11] = 0x80
+        buf[0xA2] = 0x80
+        buf[0x10] = 0x00
+        return 1
+
+    def set_kb(buf):
+        restored.append({vk: buf[vk] for vk in (0x10, 0x11, 0xA2)})
+        return 1
+
+    def send_timeout(h, m, wp, lp, fl, ms, r):
+        # Mid-send: user physically releases Ctrl and presses Shift!
+        async_state[0x11] = 0
+        async_state[0xA2] = 0
+        async_state[0x10] = 0x8000
+        return 1
+
+    fake = SimpleNamespace(
+        GetForegroundWindow=lambda: 99,  # another Brave window on the SAME UI thread (tid=2)
+        GetAncestor=lambda h, f: h,
+        GetWindowThreadProcessId=lambda h, p: 2,
+        AttachThreadInput=lambda a, b, on: 1,
+        GetKeyboardState=get_kb,
+        SetKeyboardState=set_kb,
+        GetAsyncKeyState=lambda vk: async_state.get(vk, 0),
+        SendMessageTimeoutW=send_timeout,
+    )
+    monkeypatch.setattr(inputs, "_u32", fake)
+    monkeypatch.setattr(inputs, "_k32", SimpleNamespace(GetCurrentThreadId=lambda: 1))
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: 42)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_vk_of", lambda k: (ord("A"), 0x1E))
+    monkeypatch.setattr(inputs, "user_idle", lambda: next(idle_vals, 0.5))
+    monkeypatch.setattr(inputs.time, "sleep", lambda s: waited.append(s))
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+
+    inputs.vkey("ctrl+a", hwnd=42)
+    assert len(waited) == 2                                         # waited while user actively typed on same thread
+    assert restored[0][0x11] == 0x80                                # Ctrl forced down for chord
+    assert restored[-1] == {0x10: 0x80, 0x11: 0x00, 0xA2: 0x00}     # Ctrl NOT stuck; user's Shift preserved!
+
+
+def test_virtual_pointer_actions_update_last_v_hwnd_before_on_move(monkeypatch):
+    from types import SimpleNamespace
+    seen = []
+    fake = SimpleNamespace(
+        PostMessageW=lambda *a: 1, ScreenToClient=lambda h, p: 1,
+        GetForegroundWindow=lambda: 99, GetWindowRect=lambda h, r: 1,
+    )
+    monkeypatch.setattr(inputs, "_u32", fake)
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda x=None, y=None, hwnd=None: hwnd or 55)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Notepad")
+    monkeypatch.setattr(inputs, "on_move", lambda x, y: seen.append((x, y, inputs.last_v_hwnd[0])))
+    monkeypatch.setattr(inputs, "on_click", None)
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+    monkeypatch.setattr(inputs, "sleep", lambda s: None)
+
+    inputs.vmove(10, 20, hwnd=101)
+    inputs.vclick_at(30, 40, hwnd=102, hold=0)
+    inputs.vwheel(-3, 50, 60, hwnd=103)
+    inputs.vdrag([(1, 1), (5, 5)], duration=0, hwnd=104)
+    assert (10, 20, 101) in seen
+    assert (30, 40, 102) in seen
+    assert (50, 60, 103) in seen
+    assert (5, 5, 104) in seen
+    assert inputs.last_v_hwnd[0] == 104
+
+
+def test_vkey_clears_unrequested_modifiers_on_chords_and_plain_keys(monkeypatch):
+    from types import SimpleNamespace
+
+    kb_sets, sent, posted = [], [], []
+    async_state = {0x10: 0x8000, 0xA0: 0x8000}  # user is holding Shift in Velox!
+
+    def get_kb(buf):
+        buf[0x10] = 0x80
+        buf[0xA0] = 0x80
+        return 1
+
+    def set_kb(buf):
+        kb_sets.append({vk: buf[vk] for vk in (0x10, 0xA0, 0x11, 0xA2, 0x12, 0xA4)})
+        return 1
+
+    fake = SimpleNamespace(
+        GetForegroundWindow=lambda: 77,
+        GetAncestor=lambda h, f: h,
+        GetWindowThreadProcessId=lambda h, p: 2 if h == 42 else 3,
+        AttachThreadInput=lambda a, b, on: 1,
+        GetKeyboardState=get_kb,
+        SetKeyboardState=set_kb,
+        GetAsyncKeyState=lambda vk: async_state.get(vk, 0),
+        MapVirtualKeyW=lambda vk, t: 0x1E,
+        SendMessageTimeoutW=lambda h, m, wp, lp, fl, ms, r: sent.append((m, wp)) or 1,
+        PostMessageW=lambda h, m, wp, lp: posted.append((m, wp)) or 1,
+    )
+    monkeypatch.setattr(inputs, "_u32", fake)
+    monkeypatch.setattr(inputs, "_k32", SimpleNamespace(GetCurrentThreadId=lambda: 1))
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: 42)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+
+    # 1. Chord ctrl+a while user holds Shift: Shift MUST be cleared so Chrome never sees Ctrl+Shift+A!
+    inputs.vkey("ctrl+a", hwnd=42)
+    assert kb_sets[0][0x11] == 0x80 and kb_sets[0][0xA2] == 0x80
+    assert kb_sets[0][0x10] == 0x00 and kb_sets[0][0xA0] == 0x00
+    assert kb_sets[-1][0x10] == 0x80  # user's Shift restored
+
+    # 2. Plain enter while user holds Shift: Shift MUST be cleared so Omnibox never sees Shift+Enter (new window)!
+    kb_sets.clear()
+    sent.clear()
+    posted.clear()
+    inputs.vkey("enter", hwnd=42)
+    assert kb_sets and kb_sets[0][0x10] == 0x00 and kb_sets[0][0xA0] == 0x00
+    assert (0x0100, 0x0D) in sent and (0x0102, 0x0D) in sent and (0x0101, 0x0D) in sent
+    assert posted == []
+    assert kb_sets[-1][0x10] == 0x80  # user's Shift restored
+
+
+def test_page_focus_rearms_when_same_thread_fg_or_user_input_and_vtext_sync_on_chromium(monkeypatch):
+    from types import SimpleNamespace
+
+    sent, posted = [], []
+    tick = [100]
+    fg = [16975934]  # user's foreground Chrome sharing UI thread tid=2 with background Chrome 395132!
+
+    def fake_last_input(ptr):
+        ptr._obj.dwTime = tick[0]
+        return 1
+
+    fake = SimpleNamespace(
+        GetAncestor=lambda h, f: h,
+        GetForegroundWindow=lambda: fg[0],
+        GetWindowThreadProcessId=lambda h, p: 2 if h in (395132, 16975934) else 3,
+        GetLastInputInfo=fake_last_input,
+        SendMessageTimeoutW=lambda h, m, wp, lp, fl, ms, r: sent.append((h, m, wp)) or 1,
+        PostMessageW=lambda h, m, wp, lp: posted.append((h, m, wp)) or 1,
+    )
+    monkeypatch.setattr(inputs, "_u32", fake)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: 395132)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs, "on_action", None)
+    inputs.fake_active.clear()
+
+    # 1. Foreground Chrome 16975934 shares tid=2 with 395132 -> _page_focus MUST re-send WA_ACTIVE each call!
+    inputs._page_focus(395132)
+    inputs._page_focus(395132)
+    assert sent.count((395132, 0x0006, 1)) == 2
+
+    # 2. Different-thread foreground (tid=3): cached until user input advances dwTime, then re-arms WA_ACTIVE!
+    sent.clear()
+    fg[0] = 77  # Velox (tid=3)
+    inputs.fake_active.clear()
+    inputs._page_focus(395132)
+    inputs._page_focus(395132)
+    assert sent.count((395132, 0x0006, 1)) == 1
+    tick[0] = 250  # user clicked/typed in Velox!
+    inputs._page_focus(395132)
+    assert sent.count((395132, 0x0006, 1)) == 2
+
+    # 3. vtext() on Chromium sends WM_CHAR synchronously via SendMessageTimeoutW (no fire-and-forget drops!)
+    sent.clear()
+    posted.clear()
+    inputs.vtext("abc", hwnd=395132)
+    chars = [wp for h, m, wp in sent if m == 0x0102]
+    assert chars == [ord("a"), ord("b"), ord("c")] and posted == []
+
+    # 4. Embedded Chrome_WidgetWin_1 / WebView2 child inside non-Chrome top-level host also uses SendMessageTimeoutW
+    sent.clear()
+    posted.clear()
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1" if h == 9999 else "ApplicationFrameWindow")
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: 9999)
+    inputs.vtext("xy", hwnd=8888)
+    assert [wp for h, m, wp in sent if h == 9999 and m == 0x0102] == [ord("x"), ord("y")] and posted == []
+
+
