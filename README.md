@@ -76,7 +76,7 @@ and goes past it where that harness is weak (no key holds, no raw mouse, no loca
    — without moving your physical cursor or stealing window focus. Clicking an unselected browser tab
    detaches it into an invisible edge-parked Ghost window and reattaches it cleanly on `done()`.
    Native `#32770` file pickers (`upload()`) run off-screen in any OS language with zero focus steal.
-3. **Optional isolated headless browser (`browser(url)`).** Launches Brave (or Chrome/Edge) on a separate
+3. **Optional isolated headless browser (`browser(url)`), only when you ask for one.** Launches Brave (or Chrome/Edge) on a separate
    invisible profile with persistent logins, cross-origin iframe inspection, direct `js()` evaluation,
    and hit-test verified clicks — no remote-debugging flags or prompts on your own browser.
 4. **Code mode.** The model writes Python in a persistent REPL and batches many actions per turn,

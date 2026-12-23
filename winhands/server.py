@@ -6,13 +6,13 @@ vision and memory helpers; returns output + images + a UI diff.
 Safety: Ctrl+LeftAlt+Q kill switch, shared mode, window-scoped AI overlay (non-TOPMOST, click-through,
 capture-excluded), held-input release, Guardian-lite confirmations, window denylist.
 """
-import ast, atexit, ctypes, ctypes.wintypes as wt, io, os, pathlib, subprocess, sys, threading, time, traceback
+import ast, atexit, builtins, ctypes, ctypes.wintypes as wt, io, os, pathlib, subprocess, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import inputs, memory, vision
-from .uia import INTERACTIVE, Desk, FocusGuard, recover_ghosts
+from .uia import INTERACTIVE, Desk, FocusGuard, GuardBlocked, recover_ghosts
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
 LINGER = float(os.environ.get("WINHANDS_LINGER", "15"))           # s overlay stays in "thinking" between steps
@@ -297,6 +297,28 @@ _u32.IsWindow.argtypes = (wt.HWND,)
 _u32.RegisterHotKey.argtypes = (wt.HWND, ctypes.c_int, wt.UINT, wt.UINT)
 _u32.UnregisterHotKey.argtypes = (wt.HWND, ctypes.c_int)
 
+_u32.GetKeyboardLayoutList.argtypes = (ctypes.c_int, ctypes.c_void_p)
+_u32.ToUnicodeEx.argtypes = (wt.UINT, wt.UINT, ctypes.c_void_p, wt.LPWSTR, ctypes.c_int, wt.UINT, ctypes.c_void_p)
+
+
+def _altgr_types_q():
+    """True when AltGr+Q types a character in one of the user's keyboard layouts (@ in Spanish (Latin America) and
+    German). Windows reports AltGr as Ctrl+Alt, so a Ctrl+Alt+Q hotkey would stop the run and swallow the @."""
+    try:
+        hkls = (ctypes.c_void_p * 16)()
+        held = (ctypes.c_ubyte * 256)()
+        for vk in (0x11, 0xA2, 0x12, 0xA5):
+            held[vk] = 0x80
+        for hkl in hkls[:_u32.GetKeyboardLayoutList(16, hkls)]:
+            buf = ctypes.create_unicode_buffer(8)
+            n = _u32.ToUnicodeEx(0x51, 0x10, held, buf, 8, 0x4, hkl)  # 0x4: leaves the keyboard state alone
+            if n < 0 or (n > 0 and buf.value[:1].isprintable() and buf.value[:1]):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 _WM_HOOK_ARM = 0x8001
 _WM_HOOK_DISARM = 0x8002
 
@@ -358,7 +380,7 @@ class Hooks:
             nonlocal hk, hooks
             disarm()
             if not use_ll:
-                hk = bool(_u32.RegisterHotKey(None, 1, 0x0002 | 0x0001 | 0x4000, 0x51))
+                hk = not _altgr_types_q() and bool(_u32.RegisterHotKey(None, 1, 0x0002 | 0x0001 | 0x4000, 0x51))
                 if not hk:
                     kb = _u32.SetWindowsHookExW(13, _kill_proc, _k32.GetModuleHandleW(None), 0)
                     if kb:
@@ -402,6 +424,36 @@ VISION_HELPERS = ("grab", "pixel", "find_color", "locate", "save_template", "ocr
                   "wait_change", "wait_stable")
 
 
+class _BuiltinType(ast.NodeTransformer):
+    """type(x) inside run() types text into the app, which returns nothing. Where the code uses its result
+    (type(x).__name__, type(x) is str, print(type(x))) it can only mean Python's own type()."""
+
+    @staticmethod
+    def _swap(n):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "type"
+                and len(n.args) == 1 and not n.keywords):
+            n.func.id = "__builtin_type__"
+
+    def visit_Attribute(self, n):
+        self._swap(n.value)
+        return self.generic_visit(n)
+
+    def visit_Compare(self, n):
+        for x in (n.left, *n.comparators):
+            self._swap(x)
+        return self.generic_visit(n)
+
+    def visit_FormattedValue(self, n):
+        self._swap(n.value)
+        return self.generic_visit(n)
+
+    def visit_Call(self, n):
+        if isinstance(n.func, ast.Name) and n.func.id in ("print", "str", "repr", "issubclass"):
+            for x in n.args:
+                self._swap(x)
+        return self.generic_visit(n)
+
+
 class Echoed(str):
     """Text run()'s observe() already printed: the last-expression echo must not print it twice."""
 
@@ -437,8 +489,13 @@ def _echoing_observe(d, say, c=None):
             cc = cc or state.get("cdp")
             text = cc.observe("diff" if mode == "diff" else "tree")["text"]
         else:
-            text = d.observe(target, mode)["text"]
+            res = d.observe(target, mode)
+            text = res["text"]
             _overlay_on(d)
+            if not quiet:
+                say(text)
+            full = res.get("full", text)  # code filters the whole tree; only the printed copy is cut
+            return full if quiet else Echoed(full)
         if quiet:
             return text
         say(text)
@@ -513,6 +570,8 @@ def _namespace(d, c=None):
         return d.copy(id, name, role)
 
     def _route_type(text, id=None, name=None, role=None, enter=False, real=False, keys=False):
+        if not isinstance(text, str) and id is None and name is None and role is None and not enter:
+            return builtins.type(text)  # Python's own type(x)
         if _cdp_on() and not real:
             return _cdp().type(text, id, name, role, enter, keys)
         return d.type(text, id, name, role, enter, real)
@@ -651,13 +710,26 @@ def _namespace(d, c=None):
         state["task_active"] = False
         d.done_flag = True
 
+    def _own_browser_only_if_asked(what):
+        """The user works with their own Brave/Chrome and its profiles: never start another browser unasked."""
+        cc = _cdp()
+        if c_explicit is not None or d.confirmed or (cc and (cc.active or cc.running())):
+            return
+        raise GuardBlocked(f"{what} would start a separate browser with an empty profile. Use the user's own Brave/Chrome "
+                           "in the background instead: observe('Brave'), key('ctrl+t'), then type(url, id=<address bar>, "
+                           "enter=True). Only if the user asked for a separate browser: run(..., confirm=True)")
+
     def browser(url=None, kind=None, show=None, close=False):
+        if not close:
+            _own_browser_only_if_asked("browser()")
         cc = _cdp() or _get_cdp(create=True)
         ns["cdp"] = cc
         return cc.browser(url, kind, show, close)
 
     def _cdp_call(meth):
         def wrap(*a, **k):
+            if meth == "new_tab":
+                _own_browser_only_if_asked("new_tab()")
             cc = _cdp() or _get_cdp(create=True)
             ns["cdp"] = cc
             return getattr(cc, meth)(*a, **k)
@@ -671,7 +743,7 @@ def _namespace(d, c=None):
     ns.update(
         click=_route_click, dclick=_route_dclick, rclick=_route_rclick, set_value=_route_set_value,
         paste=_route_paste, copy=_route_copy, type=_route_type, key=_route_key, scroll=_route_scroll, find=_route_find,
-        wait_for=_route_wait_for, click_at=_route_click_at, move=_route_move, drag=_route_drag, wheel=_route_wheel,
+        __builtin_type__=builtins.type, wait_for=_route_wait_for, click_at=_route_click_at, move=_route_move, drag=_route_drag, wheel=_route_wheel,
         ocr=_route_ocr, find_text=_route_find_text, upload=_route_upload,
         show=show, click_xy=click_xy, click_text=click_text, note=note, notes=memory.notes,
         save_skill=memory.save_skill, skills=memory.skills, done=done, overlay=overlay, browser=browser,
@@ -739,6 +811,7 @@ def _cursor_move(ov, x, y):
 
 
 FOCUS = FocusGuard(lambda: state.get("desk"))
+Desk.reclaim = staticmethod(FOCUS._reclaim)
 
 
 def _has_bg(d):
@@ -770,6 +843,8 @@ def _unpark_picked(h):
                             occ.release()
         elif h in d.ghosts:
             d.unghost(h, minimize=False)
+        if hasattr(d, "show_on_screen"):
+            d.show_on_screen(h)
     _notify_overlay()
 
 
@@ -880,7 +955,7 @@ def _exec(code, confirm):
     t0 = time.monotonic()
     tree, parse_err = None, None
     try:
-        tree = ast.parse(code)
+        tree = _BuiltinType().visit(ast.parse(code))
     except SyntaxError as e:
         parse_err = e
     d.confirmed = bool(confirm)
@@ -984,7 +1059,8 @@ def _submit(fn, *a, timeout=60):
     with _submit_lock:
         busy = bool(state.get("busy"))
     if busy:
-        if not _busy_done.wait(timeout=min(timeout, 5.0)):
+        # an interrupted run ends when its current accessibility call does (Windows allows up to 20 s)
+        if not _busy_done.wait(timeout=min(timeout, 20.0)):
             return ["ERROR: previous run is still unwinding in the worker thread; retry in a moment"]
     with _submit_lock:
         if state.get("busy"):
@@ -1228,10 +1304,12 @@ def run(code: str, timeout: int = 30, confirm: bool = False, ctx: Context | None
       find(role=,name=,raw=,fresh=) wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
       windows() observe(target,mode='tree'|'diff'|'tabs',quiet=False) done() overlay(on) sh(cmd)
       [windows()/find() return str (raw=True -> list[int]); sh, risky clicks (Send/Buy/Delete/Publish) & chat Enter need confirm=True]
-    Headless CDP (optional): browser(url,kind=,show=,close=) tabs/tab/new_tab/close_tab/navigate/reload/back/js/hover/dialog.
+    Separate headless browser (only if the user asks for one, confirm=True): browser(url,kind=,show=,close=) tabs/tab/new_tab/close_tab/navigate/reload/back/js/hover/dialog.
     Input (games): press/hold/key_down/key_up/type_keys/move/move_rel/click_at/drag/wheel/release_all/sleep.
     Vision: show(region=,max_edge,grid,marks) grab pixel find_color locate ocr find_text click_text click_xy wait_change wait_stable.
-    Memory: note/notes/save_skill/skills."""
+    Memory: note/notes/save_skill/skills.
+    timeout: seconds, up to 600. Claude Code sends calls over 120 s to the background: keep it at 100 or less and
+      split long waits into several runs."""
     _tint(ctx)
     return _submit(_exec, code, confirm, timeout=max(1, min(timeout, 600)))
 

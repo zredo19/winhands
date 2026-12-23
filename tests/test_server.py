@@ -606,6 +606,79 @@ def test_submit_run_timeout_cleans_up_without_escaping_and_serializes_concurrent
         server._busy_done.set()
 
 
+def test_quiet_observe_and_its_return_value_are_never_cut():
+    said = []
+
+    class D:
+        def observe(self, target=None, mode="tree"):
+            return {"text": "cut", "full": "whole"}
+    obs = server._echoing_observe(D(), said.append)
+    assert obs(quiet=True) == "whole" and said == []
+    assert obs() == "whole" and said == ["cut"]
 
 
+def test_type_used_for_its_result_is_pythons_own():
+    import ast
+    typed = []
+    ns = {"type": lambda t: typed.append(t), "__builtin_type__": type}
+    code = "r=[type('a').__name__, type('a') is str, f'{type(1)}', str(type(2))]\ntype('hola')\n[type(c) for c in 'xy']"
+    exec(compile(server._BuiltinType().visit(ast.parse(code)), "<t>", "exec"), ns)
+    assert ns["r"] == ["str", True, "<class 'int'>", "<class 'int'>"]
+    assert typed == ["hola", "x", "y"]                     # typing into the app is untouched
 
+
+def test_no_separate_browser_unless_the_user_asked(monkeypatch):
+    from types import SimpleNamespace
+    import pytest
+    from winhands.uia import GuardBlocked
+    made = []
+    monkeypatch.setitem(server.state, "cdp", None)
+    monkeypatch.setattr(server, "_get_cdp", lambda create=False: made.append(create) or SimpleNamespace(
+        active=None, browser=lambda *a: "ok", new_tab=lambda *a: "ok", running=lambda: False))
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+
+    class D:
+        confirmed = False
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+    d = D()
+    ns = server._namespace(d)
+    for fn in ("browser", "new_tab"):
+        with pytest.raises(GuardBlocked, match="own Brave/Chrome"):
+            ns[fn]("https://x")
+    assert made == []
+    d.confirmed = True
+    assert ns["browser"]("https://x") == "ok"
+
+
+def test_kill_switch_leaves_altgr_q_to_the_keyboard_layout(monkeypatch):
+    from types import SimpleNamespace
+
+    def layout(char):
+        def to_unicode(vk, sc, state, buf, n, flags, hkl):
+            buf.value = char
+            return len(char)
+        return SimpleNamespace(GetKeyboardLayoutList=lambda n, p: 1, ToUnicodeEx=to_unicode)
+    monkeypatch.setattr(server, "_u32", layout("@"))
+    assert server._altgr_types_q() is True
+    monkeypatch.setattr(server, "_u32", layout(""))
+    assert server._altgr_types_q() is False
+
+
+def test_kill_hook_stops_on_ctrl_left_alt_q_but_not_on_altgr_q(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    monkeypatch.setattr(server, "_u32", SimpleNamespace(CallNextHookEx=lambda *a: 0))
+    monkeypatch.setattr(server, "_interrupt", lambda e: None)
+
+    def press(*vks):
+        monkeypatch.setattr(server, "state", {**server.state, "acting": True, "killed": False})
+        server._mods.update(ctrl=False, alt=False)
+        for vk in vks:
+            k = server.KBD(vk=vk)
+            server._kill_proc(0, 0x100, ctypes.addressof(k))
+        server._mods.update(ctrl=False, alt=False)
+        return server.state["killed"]
+    assert press(0xA2, 0xA5, 0x51) is False                # AltGr+Q: Windows adds a left Ctrl of its own
+    assert press(0xA2, 0xA4, 0x51) is True                 # Ctrl+LeftAlt+Q
