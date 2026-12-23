@@ -5147,6 +5147,8 @@ def test_field_holds_accepts_reformatting_but_never_mixed_or_lost_text():
     from winhands.uia import field_holds
     assert field_holds("412", "412") and field_holds("If(a;\u00a0b)", "If(a; b)") and field_holds("", "")
     assert field_holds("1.234.567", "1234567")             # separators added by the page
+    assert field_holds("$1,000.00", "1000") and field_holds("1.000,00 \u20ac", "1000")
+    assert field_holds("100000", "1000") is False and field_holds("$10,000.00", "1000") is False
     assert field_holds("27412", "412") is False            # old text left in front (the real failure)
     assert field_holds("41", "412") is False and field_holds("5", "-5") is False and field_holds("", "x") is False
     long = "If(\n" + "  Notify(a);\n" * 60 + ")"
@@ -5522,3 +5524,53 @@ def test_paste_replace_keeps_the_field_when_the_clipboard_is_busy(monkeypatch):
     with pytest.raises(uia.WindowBusy):
         d.paste("nueva", hwnd=9, replace=True)
     assert keys == []                                                     # nothing was deleted
+
+
+def test_text_the_page_completed_is_not_old_text():
+    from winhands.uia import completed
+    assert completed("facebook.com", "face", "")
+    assert not completed("facevieja", "face", "vieja")                    # never deleted
+    assert not completed("412272", "412", "272") and not completed("4120", "412", "")
+    assert not completed("fac", "face", "") and not completed("facebook.com", "face", None)
+
+
+def test_paste_replace_keeps_the_field_when_another_program_holds_the_clipboard(monkeypatch):
+    import contextlib
+    import pytest
+    from winhands import uia
+    keys = []
+
+    def refuse(*a, **kw):
+        raise OSError("could not open Windows clipboard")
+    monkeypatch.setattr(uia, "_clip_lock", lambda **kw: contextlib.nullcontext())
+    monkeypatch.setattr(uia, "_clip_save", lambda: None)
+    monkeypatch.setattr(uia, "_clip_restore", lambda *a: None)
+    monkeypatch.setattr(uia, "_clip_offer", lambda *a, **kw: None)
+    monkeypatch.setattr(uia, "_clip_set_transient", refuse)
+    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: keys.append(k))
+    d = object.__new__(uia.Desk)
+    d.stop = lambda: None
+    d.lock_window = d._reset_wake = lambda h: None
+    with pytest.raises(OSError):
+        d.paste("nueva", hwnd=9, replace=True)
+    assert keys == []
+
+
+def test_parked_window_activated_after_the_user_closed_theirs_is_not_a_pick(monkeypatch):
+    from winhands import uia
+    g, gave, summoned = _pick_guard(monkeypatch, idle=0.05)
+    uia._u32.IsWindow = lambda h: h != 77                                 # closed from its taskbar thumbnail
+    g.check(9)
+    assert summoned == [] and g.user == 0
+
+
+def test_window_minimized_right_after_being_picked_stays_minimized(monkeypatch, tmp_path):
+    from winhands import uia
+    d, st = _far_window(monkeypatch, tmp_path)
+    st["rect"], iconic = (0, 0, 1920, 1040), [0]
+    uia._u32.IsIconic = lambda h: iconic[0]
+    monkeypatch.setattr(uia.time, "sleep", lambda s: iconic.__setitem__(0, 1 if s else 0))
+    assert d.show_on_screen(9) is False and st["shown"] == []

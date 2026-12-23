@@ -682,3 +682,11 @@ def test_kill_hook_stops_on_ctrl_left_alt_q_but_not_on_altgr_q(monkeypatch):
         return server.state["killed"]
     assert press(0xA2, 0xA5, 0x51) is False                # AltGr+Q: Windows adds a left Ctrl of its own
     assert press(0xA2, 0xA4, 0x51) is True                 # Ctrl+LeftAlt+Q
+
+
+def test_type_inside_isinstance_is_pythons_own():
+    import ast
+    typed = []
+    ns = {"type": typed.append, "__builtin_type__": type}
+    exec(compile(server._BuiltinType().visit(ast.parse('ok = isinstance("b", type("a"))')), "<t>", "exec"), ns)
+    assert ns["ok"] is True and typed == []

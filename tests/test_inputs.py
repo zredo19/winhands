@@ -590,3 +590,20 @@ def test_page_focus_comes_back_when_another_window_of_the_browser_took_it(monkey
     focus[0] = 10                                         # another session's window of the same browser
     inputs._page_focus(9)
     assert sent == [(9, 0x0006)]
+
+
+def test_typing_does_not_take_the_focus_again_for_every_letter_next_to_the_users_window(monkeypatch):
+    from types import SimpleNamespace
+    sent, lost, idle = [], [False], [0.0]
+    monkeypatch.setattr(inputs, "_page_focus", lambda h, force=False: sent.append(h))
+    monkeypatch.setattr(inputs, "_lost_focus", lambda r: lost[0])
+    monkeypatch.setattr(inputs, "user_idle", lambda: idle[0])
+    monkeypatch.setattr(inputs, "check", None)
+    monkeypatch.setattr(inputs.time, "sleep", lambda s: idle.__setitem__(0, idle[0] + 0.2))
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(                    # 77: the user's window, same browser
+        GetAncestor=lambda h, f: h, GetForegroundWindow=lambda: 77, GetWindowThreadProcessId=lambda h, p: 1))
+    inputs._keep_page_focus(9)
+    assert sent == []                                                       # still has it: leave the user's typing alone
+    lost[0] = True
+    inputs._keep_page_focus(9)
+    assert sent == [9] and idle[0] >= 0.4                                   # gone: back once they stop typing

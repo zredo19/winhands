@@ -105,7 +105,19 @@ def field_holds(got, want):
             extra.append(x)
         else:
             return False
-    return not any(x.isalnum() for x in [*extra, *rest])
+    if not any(x.isalnum() for x in [*extra, *rest]):
+        return True
+    if re.fullmatch(r"-?\d+", w):  # a money or decimal field: 1000 -> $1,000.00
+        return re.sub(r"[^\d-]", "", re.sub(r"[.,]0{1,2}(?=\D*$)", "", g)) == w
+    return False
+
+
+def completed(got, want, before):
+    """Did the page complete what was typed (face -> facebook.com)? Not when the rest is what the field held before:
+    that is old text that was never deleted."""
+    g, w, old = _squash(got).casefold(), _squash(want).casefold(), _squash(before or "").casefold()
+    rest = g[len(w):]
+    return bool(before is not None and rest and g.startswith(w) and any(c.isalpha() for c in w) and rest not in old)
 
 
 def role_name(control_type_name):
@@ -2598,6 +2610,8 @@ class FocusGuard:
             return 0
         if time.monotonic() - self._user_min_t < 0.5:
             return 0  # the user minimized their window and Windows activated the next one by itself
+        if self.user and not (_u32.IsWindow(self.user) and getattr(_u32, "IsWindowVisible", lambda _: 1)(self.user)):
+            return 0  # same when they closed it (from its taskbar thumbnail, say)
         if h != root or _class_name(h) == "#32770":  # its dialog: only when the switcher itself handed over
             return root if prev and _is_switcher(prev) else 0
         return root if self._picked(prev) or self._kbd_switched() else 0
@@ -3314,11 +3328,13 @@ class Desk:
 
     def show_on_screen(self, h):
         """The user picked `h`: make sure it really is on their screen and in front, whoever parked it."""
+        seen = False
         for wait in (0.0, 0.12, 0.25):  # a minimize or Chromium's own resize may still be on its way
             time.sleep(wait)
-            if not _u32.IsWindow(h):
-                return False
+            if not _u32.IsWindow(h) or (seen and _u32.IsIconic(h)):
+                return False  # closed, or the user already minimized it again
             if self._seen(h):
+                seen = True
                 continue
             wp = _journal_placement(h)
             if wp is None:
@@ -4910,6 +4926,8 @@ class Desk:
             if got is None:
                 return None, None
             ok = len(got) == len(text) if secret else field_holds(got, text)  # a password only shows its length
+            if ok is False and not secret and completed(got, text, before):
+                ok = True
             if secret and not ok and time.monotonic() - t0 > 3.0:
                 raise RuntimeError(f"the password field shows {len(got)} characters instead of {len(text)}")
             if ok or time.monotonic() - t0 > (3.0 if got == before else 1.2):
@@ -5139,15 +5157,6 @@ class Desk:
         self._reset_wake(h)
         is_chr = _class_name(h).startswith("Chrome_WidgetWin_") if inputs.virtual else False
         with _clip_lock(stop=self.stop):
-            if replace:  # only with the clipboard in hand: failing to get it must not leave the field empty
-                if inputs.virtual:
-                    inputs.vkey("ctrl+a", hwnd=h)
-                    time.sleep(0.10 if is_chr else 0.02)
-                    inputs.vkey("backspace", hwnd=h)
-                    time.sleep(0.06 if is_chr else 0.03)
-                else:
-                    inputs.press("ctrl+a")
-                    inputs.press("backspace")
             prev = _clip_save()
             tpid = _pid(h) if h else 0
 
@@ -5161,6 +5170,15 @@ class Desk:
                 read = _make_offer()
                 if read is None:
                     _clip_set_transient(text)
+                if replace:  # only once the text is on the clipboard: a busy one must not empty the field
+                    if inputs.virtual:
+                        inputs.vkey("ctrl+a", hwnd=h)
+                        time.sleep(0.10 if is_chr else 0.02)
+                        inputs.vkey("backspace", hwnd=h)
+                        time.sleep(0.06 if is_chr else 0.03)
+                    else:
+                        inputs.press("ctrl+a")
+                        inputs.press("backspace")
                 if inputs.virtual:
                     inputs.vkey("ctrl+v", hwnd=h)
                 else:

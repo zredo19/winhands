@@ -420,6 +420,28 @@ def _page_focus(h, force=False):
         pass  # best effort: the input still goes
 
 
+def _keep_page_focus(h):
+    """Between two letters: another window took the focus meanwhile, and the page would drop the rest of the text.
+    With the user's own window of that browser in front, the focus is only taken back when it is gone, and once they
+    stop typing: both windows share one keyboard focus."""
+    try:
+        root = _u32.GetAncestor(h, 2) or h
+        fg = _u32.GetForegroundWindow()
+        shared = bool(fg) and fg != root and (_u32.GetWindowThreadProcessId(fg, None)
+                                              == _u32.GetWindowThreadProcessId(root, None))
+    except Exception:
+        shared = False
+    if shared:
+        if not _lost_focus(root):
+            return
+        end = time.monotonic() + 2.0
+        while user_idle() < 0.4 and time.monotonic() < end:
+            if check:
+                check()
+            time.sleep(0.03)
+    _page_focus(h)
+
+
 def release_page_focus(skip=(), sync=False):
     """Work on those windows is over: they hear they are inactive again. When sync=True (under a window
     mutex), delivers WA_INACTIVE synchronously before releasing the lock so it never executes out-of-order
@@ -800,7 +822,7 @@ def _vtext_at(h, s):
                 vkey("enter", hwnd=ch_hwnd)
             continue
         if sync and n:
-            _page_focus(h)  # another window came to the front meanwhile: the page would drop the rest of the text
+            _keep_page_focus(h)
         b = ch.encode("utf-16-le")
         for i in range(0, len(b), 2):
             u = int.from_bytes(b[i:i + 2], "little")

@@ -448,7 +448,7 @@ class _BuiltinType(ast.NodeTransformer):
         return self.generic_visit(n)
 
     def visit_Call(self, n):
-        if isinstance(n.func, ast.Name) and n.func.id in ("print", "str", "repr", "issubclass"):
+        if isinstance(n.func, ast.Name) and n.func.id in ("print", "str", "repr", "issubclass", "isinstance"):
             for x in n.args:
                 self._swap(x)
         return self.generic_visit(n)
