@@ -492,3 +492,101 @@ def test_page_focus_rearms_when_same_thread_fg_or_user_input_and_vtext_sync_on_c
     assert [wp for h, m, wp in sent if h == 9999 and m == 0x0102] == [ord("x"), ord("y")] and posted == []
 
 
+def _fake_keys(monkeypatch, cls, answer=1):
+    from types import SimpleNamespace
+    log = []
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        IsWindow=lambda h: 1, GetWindowThreadProcessId=lambda h, p: 1, GetKeyboardState=lambda b: 1,
+        SetKeyboardState=lambda b: 1,
+        SendMessageTimeoutW=lambda h, m, w, l, f, t, r: (log.append(("sent", m, w)), answer)[1],
+        PostMessageW=lambda h, m, w, l: log.append(("posted", m, w)) or 1))
+    monkeypatch.setattr(inputs, "_k32", SimpleNamespace(GetCurrentThreadId=lambda: 1))
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: 42)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: cls)
+    vks = {"enter": 0x0D, "tab": 9, "space": 0x20, "backspace": 8}
+    monkeypatch.setattr(inputs, "_vk_of", lambda k: (vks.get(k, ord(k[0].upper())), 1))
+    monkeypatch.setattr(inputs, "check", None)
+    return log
+
+
+def test_enter_tab_space_backspace_reach_the_app_once(monkeypatch):
+    # The app's message loop makes the WM_CHAR of a posted key: posting another one typed it twice
+    log = _fake_keys(monkeypatch, "RICHEDIT50W")
+    for k, vk in (("enter", 0x0D), ("tab", 9), ("space", 0x20), ("backspace", 8)):
+        log.clear()
+        inputs.vkey(k, hwnd=42)
+        assert log == [("posted", 0x100, vk), ("posted", 0x101, vk)]
+    # Chromium gets them in order with typed text: sent, with the WM_CHAR nobody else makes
+    log = _fake_keys(monkeypatch, "Chrome_WidgetWin_1")
+    inputs.vkey("tab", hwnd=42)
+    assert log == [("sent", 0x100, 9), ("sent", 0x102, 9), ("sent", 0x101, 9)]
+
+
+def test_vtext_keeps_line_breaks_in_order(monkeypatch):
+    log = _fake_keys(monkeypatch, "Edit")
+    inputs.vtext("1\n2", hwnd=42)
+    assert log == [("posted", 0x102, ord("1")), ("posted", 0x102, 0x0D), ("posted", 0x102, ord("2"))]
+
+
+def test_a_busy_chromium_window_raises_instead_of_losing_ctrl(monkeypatch):
+    import pytest
+    log = _fake_keys(monkeypatch, "Chrome_WidgetWin_1", answer=0)
+    with pytest.raises(inputs.InputNotDelivered):
+        inputs.vkey("ctrl+a", hwnd=42)
+    assert len(log) == 1                                   # nothing else follows the lost key
+    log.clear()
+    with pytest.raises(inputs.InputNotDelivered):
+        inputs.vtext("412", hwnd=42)
+    assert len(log) == 1
+    # a tab that closed itself with the key is not an error; nor is a native app busy in its own key handler
+    inputs._u32.IsWindow = lambda h: 0
+    inputs.vkey("ctrl+w", hwnd=42)
+    _fake_keys(monkeypatch, "Notepad", answer=0)
+    inputs.vkey("ctrl+s", hwnd=42)
+
+
+def test_two_sessions_take_turns_on_one_ui_thread(monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    tid = 900000 + inputs.os.getpid()
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(GetWindowThreadProcessId=lambda h, p: tid))
+    log, entered = [], threading.Event()
+
+    def other():
+        with inputs._ui_turn(8):
+            entered.set()
+            log.append("other in")
+            time.sleep(0.2)
+            log.append("other out")
+    t = threading.Thread(target=other)
+    t.start()
+    entered.wait(2)
+    with inputs._ui_turn(9):
+        with inputs._ui_turn(9):                          # Enter inside a text: same session, no waiting for itself
+            log.append("me")
+    t.join()
+    assert log == ["other in", "other out", "me"]
+
+
+def test_page_focus_comes_back_when_another_window_of_the_browser_took_it(monkeypatch):
+    from types import SimpleNamespace
+    focus, sent = [9], []
+
+    def info(tid, p):
+        p._obj.hwndFocus = focus[0]
+        return 1
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_last_input_tick", lambda: 5)
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: h, GetForegroundWindow=lambda: 77, GetWindowThreadProcessId=lambda h, p: 1 if h != 77 else 2,
+        GetGUIThreadInfo=info, SendMessageTimeoutW=lambda h, m, *a: sent.append((h, m)) or 1))
+    monkeypatch.setattr(inputs, "fake_active", {9})
+    monkeypatch.setattr(inputs, "_fake_active_state", {9: (77, 5)})
+    inputs._page_focus(9)
+    assert sent == []
+    focus[0] = 10                                         # another session's window of the same browser
+    inputs._page_focus(9)
+    assert sent == [(9, 0x0006)]
