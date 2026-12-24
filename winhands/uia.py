@@ -1540,6 +1540,17 @@ def _owned(owner):
     return out
 
 
+def _list_window(owner, box):
+    """(hwnd, rect) of the window where Chromium shows the open <select> whose rect is `box`, else (0, None). It hangs
+    from the box, left sides aligned: a bubble of the browser over the page is not taken for it."""
+    r = ctypes.wintypes.RECT()
+    for p in _owned(owner):
+        if (_u32.IsWindowVisible(p) and _popup_owner(p) and _u32.GetWindowRect(p, ctypes.byref(r))
+                and abs(r.left - box[0]) <= 12 and (abs(r.top - box[3]) <= 12 or abs(r.bottom - box[1]) <= 12)):
+            return p, (r.left, r.top, r.right, r.bottom)
+    return 0, None
+
+
 def _moved_popups(owner):
     """{popup: (x, y)} of `owner`'s popups that a watchdog moved off-screen, and where they were. Forgets them."""
     from . import watchdog
@@ -5119,9 +5130,19 @@ class Desk:
                 # Code editors (Power Apps formula bar) expose a 2 px strip: a click on its centre misses the editor.
                 self._require_focus(rec, live, rec["hwnd"])
                 return
-            pop = rec.get("popup")
+            pop, option = rec.get("popup"), False
+            box = self._drop_list(rec) if not pop and is_chrome else None
+            if box:
+                # An option of an open <select> is read inside the page, but it lives in a window of its own: a click
+                # sent to the page only closes the list.
+                pop, area = _list_window(rec["hwnd"], box["rect"])
+                if pop and not (area[0] <= cx < area[2] and area[1] <= cy < area[3]):
+                    raise StaleTarget(f"id {i} {_clip(rec['name'])!r} is further up or down in the open list: "
+                                      "set_value(id of the list, option) finds it and picks it")
+                option = bool(pop)
             inputs.vclick_at(cx, cy, button, 2 if double else 1,
-                             hwnd=pop if pop and _u32.IsWindow(pop) else rec["hwnd"])
+                             hwnd=pop if pop and _u32.IsWindow(pop) else rec["hwnd"],
+                             **({"activate": False} if option else {}))
             return
         self._front(self._top_of(rec))
         inputs.click_at(cx, cy, button, 2 if double else 1, real=True)
@@ -5664,9 +5685,118 @@ class Desk:
                 "rect": tuple(live["rect"]), "enabled": live.get("enabled", rec.get("enabled")),
                 "focused": live.get("focused", rec.get("focused"))}
 
+    def _drop_list(self, rec):
+        """The drop-down list (combo box) that holds this option, else None."""
+        if rec.get("role") != "list item":
+            return None
+        i = self.reg.id_of(rec)
+        return next((c for c in self.__dict__.get("flat", {}).get(rec["hwnd"], ()) if c["role"] == "combo box"
+                     and any(n["role"] == "list item" and self.reg.id_of(n) == i for n in all_nodes(c))), None)
+
+    def _is_drop_down(self, rec):
+        """A combo box to pick from, with no text to write (a <select>), of a Chromium page."""
+        if rec.get("role") != "combo box":
+            return False
+        try:
+            return self._ctl(rec).GetPattern(10014) is None  # TextPattern
+        except Exception:
+            return False
+
+    def _expanded(self, rec):
+        try:
+            return self._ctl(rec).GetExpandCollapsePattern().ExpandCollapseState == 1
+        except Exception:
+            return False
+
+    def _own_options(self, ctl, depth=4):
+        """The options of an open <select>, also those further down than its window shows."""
+        out = []
+        for c in ctl.GetChildren():
+            if c.ControlTypeName == "ListItemControl":
+                out.append(c)
+            elif depth:
+                out += self._own_options(c, depth - 1)
+        return out
+
+    def _close_list(self, rec):
+        """Escape, only while the list is open: in a closed one it would close the dialog around it. The page does not
+        hear it is active first: that closes the list, and the key would then change the value."""
+        if self._expanded(rec):
+            inputs.vkey("escape", hwnd=rec["hwnd"], activate=False)
+
+    def _pick_with_keys(self, rec, own, hit):
+        """Arrows and Enter inside an open <select>. A click only reaches the options in sight (those of a scrolled
+        list are read at the wrong place), and UIA's Select waits 2 s and brings the window to the front (measured)."""
+        h, usable = rec["hwnd"], [c for c in own if c.IsEnabled]  # the arrows skip the disabled ones
+        at = next((k for k, c in enumerate(usable) if c.GetSelectionItemPattern().IsSelected), None)
+        steps = usable.index(hit) - (at or 0)
+        if not self._expanded(rec):
+            raise RuntimeError(f"the list {_clip(rec.get('name') or '')!r} closed before picking: nothing was changed, "
+                               "try again")
+        if at is None:
+            inputs.vkey("home", hwnd=h, activate=False)
+        if steps:
+            inputs.vkey("down" if steps > 0 else "up", times=abs(steps), hwnd=h, activate=False)
+        inputs.vkey("enter", hwnd=h, activate=False)
+
+    def _choose(self, i, rec, value):
+        """Open a drop-down list, pick the option called `value` and check that the list shows it."""
+        want = _squash(value).casefold()
+        shows = lambda: _squash(self._read_value(rec) or "").casefold()
+        same = lambda name: _squash(name).casefold() == want
+        if shows() == want:
+            return
+        label = f"{rec.get('role')} {_clip(rec.get('name') or '')!r}"
+        if rec.get("enabled") is False:
+            raise ValueError(f"{label} is disabled: it cannot be changed now")
+        old = set()  # list items of the page that were there before the list opened
+        if not self._expanded(rec):
+            old = {self.reg.id_of(n) for n in self._snap(self._top_of(rec))[1] if n["role"] == "list item"}
+            self.click(i)
+        names, end = [], time.monotonic() + 3
+        while True:
+            self.stop()
+            time.sleep(0.15)
+            own = self._own_options(self._ctl(rec))
+            if own:  # a <select>
+                names = [c.Name for c in own]
+                hit = next((c for c in own if same(c.Name)), None)
+                if hit and risky(hit.Name) and not self.confirmed:
+                    self._close_list(rec)
+                    raise GuardBlocked(f"picking {hit.Name!r} is risky: ask the user, then run(..., confirm=True)")
+                if hit and hit.IsEnabled:
+                    self._pick_with_keys(rec, own, hit)
+                    break
+                hit = None
+                if time.monotonic() >= end - 2:
+                    break  # its options are all there at once
+            else:  # a list the page draws itself
+                _, flat = self._snap(self._top_of(rec))
+                opts = [n for n in flat if n["role"] == "list item" and self.reg.id_of(n) not in old]
+                names = [n["name"] for n in opts]
+                hit = next((n for n in opts if same(n["name"])), None)
+                if hit:
+                    self.click(self.reg.id_of(hit))
+                    break
+            if time.monotonic() >= end:
+                break
+        if not hit:
+            self._close_list(rec)
+            raise LookupError(f"{label} has no option {_clip(value)!r} to pick: nothing was changed. Options: "
+                              + (", ".join(repr(_clip(n)) for n in names[:60]) or "(none could be read)"))
+        end = time.monotonic() + 2
+        while shows() != want and time.monotonic() < end:
+            self.stop()
+            time.sleep(0.05)
+        if shows() != want:
+            self._close_list(rec)
+            raise RuntimeError(f"{label} shows {_clip(self._read_value(rec) or '')!r} after picking {_clip(value)!r}: "
+                               "check it before saving")
+
     def set_value(self, id=None, value="", name=None, role=None):
         self.acted = True
-        rec, live = self._checked(self._id(id, name, role))
+        i = self._id(id, name, role)
+        rec, live = self._checked(i)
         h = rec["hwnd"]
         self._reset_wake(h)
         x0, y0, x1, y1 = live["rect"]
@@ -5674,6 +5804,9 @@ class Desk:
         is_chrome = _class_name(inputs._child_target(h, cx, cy)).startswith("Chrome_WidgetWin_")
         if not rec.get("settable") and not (is_chrome and rec["role"] in ("edit", "combo box")):
             raise ValueError(f"id {id} is not settable")
+        if inputs.virtual and is_chrome and self._is_drop_down(rec):
+            self._choose(i, rec, value)
+            return
         if inputs.virtual and is_chrome:
             self._require_focus(rec, live, h)  # let Chromium process posted click + move DOM focus before Ctrl+A
 
@@ -5748,12 +5881,15 @@ class Desk:
                 sib = next((n for n in self.flat.get(h, ())
                             if n["role"] == "button" and n["rect"][1] <= cy_mid <= n["rect"][3]
                             and 0 <= n["rect"][0] - x1 <= 40), None)
-                if sib:
+                if sib and not self._is_drop_down(rec):  # a <select> has no arrow button: that one does something else
                     sx0, sy0, sx1, sy1 = sib["rect"]
                     inputs.vclick_at((sx0 + sx1) // 2, (sy0 + sy1) // 2, hwnd=h)
                     return None
                 if what == "collapse":
-                    inputs.vkey("escape", hwnd=h)
+                    if self._is_drop_down(rec):
+                        self._close_list(rec)
+                    else:
+                        inputs.vkey("escape", hwnd=h)
                     return None
                 if has_rect:
                     inputs.vclick_at((x0 + x1) // 2, cy_mid, hwnd=h)
