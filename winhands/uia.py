@@ -2360,6 +2360,7 @@ class FocusGuard:
         self._switch_click_t = -9.0  # when the user last pressed the mouse on the taskbar or a thumbnail
         self._user_min_t = 0.0     # when the user last minimized the window they had in front
         self.done_grace = False    # True only during the short post-done() tail, NEVER between active steps
+        self._retry_t = 0.0        # when to try again to give the front back (0: nothing pending)
         self._stray = None         # (hwnd, when to look, give up at): browser window that came up maybe out of view
         self.on_stray = None       # on_stray(hwnd): the user picked a window that shows only a sliver
         self.on_summon = None      # on_summon(hwnd): the user picked a parked window (server unparks it)
@@ -2588,7 +2589,7 @@ class FocusGuard:
             if _u32.PeekMessageW(ctypes.byref(msg), None, 0x0312, 0x0312, 1):  # WM_HOTKEY, PM_REMOVE
                 got = True
                 break
-            time.sleep(0.002)
+            _u32.MsgWaitForMultipleObjects(0, None, False, 5, 0x0080)  # QS_HOTKEY: a sleep lasts 15 ms or more
         inputs.last_tick[0] = inputs._k32.GetTickCount()
         _u32.SetForegroundWindow(u)
         return _u32.GetForegroundWindow() == u
@@ -2864,7 +2865,8 @@ class FocusGuard:
         self.gave = [t for t in self.gave if now - t < 2] + [now]
         if len(self.gave) > 6:
             self.trace.append((round(now, 3), h, "too many"))
-            return  # something keeps grabbing it: do not fight forever
+            self._retry_t = now + 0.7
+            return  # something keeps grabbing it: do not fight now, look again in a moment
         # plain SetForegroundWindow first; Windows' lock refuses it, so earn the right the way Chromium does (F24
         # hotkey, ~1 ms); attaching to the app's thread is the last resort: it waits while that thread is busy
         ok = bool(_u32.SetForegroundWindow(u)) and _u32.GetForegroundWindow() == u
@@ -2879,6 +2881,7 @@ class FocusGuard:
             inputs.fake_active.discard(_u32.GetAncestor(h, 2) or h)
         if ok:
             self._notify_visibility(u)
+        self._retry_t = 0.0 if ok else now + 0.7
         ms = round((time.monotonic() - now) * 1000)
         self.trace.append((round(now, 3), h, f"given back in {ms} ms" if ok else f"give back FAILED ({ms} ms)"))
 
@@ -2949,8 +2952,8 @@ class FocusGuard:
                         self._note_click(now)
                     self._poll_switch_keys(now)
                     fg = _u32.GetForegroundWindow() or 0
-                    if fg != last:
-                        last = fg
+                    if fg != last or (self._retry_t and now >= self._retry_t):
+                        last, self._retry_t = fg, 0.0
                         self._busy = True
                         try:
                             self.check(fg)

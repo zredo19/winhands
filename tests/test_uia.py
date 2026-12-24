@@ -5961,3 +5961,15 @@ def test_browser_bubble_is_listed_with_its_window_not_as_one_more(monkeypatch):
     assert lines[0].endswith('popup: "Restore pages?"') and "popup" not in lines[1]
     d.hidden = {1}                                                       # its window is not listed: keep the bubble
     assert [x.split()[0] for x in d.windows().splitlines()] == ["hwnd=2", "hwnd=77"]
+
+
+def test_focus_guard_tries_again_after_it_gave_up(monkeypatch):
+    from winhands import uia
+    g, gave = _guard(monkeypatch)
+    for _ in range(8):
+        g.check(9)
+    now = uia.time.monotonic()
+    assert len(gave) == 6 and now < g._retry_t < now + 1                 # the window kept the front for 6 s before
+    g.gave = []
+    g.check(9)
+    assert len(gave) == 7 and g._retry_t == 0.0

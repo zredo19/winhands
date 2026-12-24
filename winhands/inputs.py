@@ -30,6 +30,9 @@ for _f, _a, _r in (
      W.LPARAM),
     (_u32.GetDlgItem, (W.HWND, ctypes.c_int), W.HWND),
     (_u32.GetForegroundWindow, (), W.HWND),
+    (_u32.GetWindowLongW, (W.HWND, ctypes.c_int), W.LONG),
+    (_u32.SetWindowLongW, (W.HWND, ctypes.c_int, W.LONG), W.LONG),
+    (_u32.IsHungAppWindow, (W.HWND,), W.BOOL),
     (_u32.GetGUIThreadInfo, (W.DWORD, ctypes.c_void_p), W.BOOL),
     (_u32.IsChild, (W.HWND, W.HWND), W.BOOL),
     (_u32.IsWindowVisible, (W.HWND,), W.BOOL),
@@ -389,12 +392,29 @@ def _lost_focus(root):
         return False
 
 
-def _page_focus(h, force=False):
+def _tell_active(root, quiet=False):
+    """WM_ACTIVATE(WA_ACTIVE) to a Chromium window. Windows' own answer to it is SetFocus, and that takes the front from
+    another window of the same thread: the user's own window of that browser. quiet: marked disabled for that moment,
+    the window hears it but gets no Win32 focus. Enough for the mouse; letters do need the focus."""
+    if quiet and not getattr(_u32, "IsHungAppWindow", lambda _: 0)(root):
+        style = _u32.GetWindowLongW(root, -16)  # GWL_STYLE
+        if not style & 0x08000000:  # WS_DISABLED
+            try:
+                _u32.SetWindowLongW(root, -16, style | 0x08000000)
+                _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)
+            finally:
+                _u32.SetWindowLongW(root, -16, _u32.GetWindowLongW(root, -16) & ~0x08000000)
+            return
+    _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)  # WM_ACTIVATE WA_ACTIVE, SMTO_ABORTIFHUNG
+
+
+def _page_focus(h, force=False, mouse=False):
     """Chromium (Chrome, Edge, Brave, Electron apps) hands keys to the page only while it believes its window is
     active, and a click on an inactive window makes it try to jump to the front. WM_ACTIVATE(WA_ACTIVE) sent to the
     window itself (the real foreground is untouched) gives the page its keyboard focus back and the click no
     reason to jump up. Re-arms whenever another window on the same UI thread (e.g. user's Chrome) is in front,
-    or the foreground window / user input tick changed since the last activation."""
+    or the foreground window / user input tick changed since the last activation.
+    mouse: only a click or a move follows, which must not take the front from the user's window of that browser."""
     try:
         root = _u32.GetAncestor(h, 2) or h  # GA_ROOT
         fg = _u32.GetForegroundWindow()
@@ -413,7 +433,7 @@ def _page_focus(h, force=False):
         if (not force and root in fake_active and not same_tid and _fake_active_state.get(root) == (fg, tick)
                 and not _lost_focus(root)):
             return
-        _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)  # WM_ACTIVATE WA_ACTIVE, SMTO_ABORTIFHUNG
+        _tell_active(root, quiet=mouse and same_tid)
         fake_active.add(root)
         _fake_active_state[root] = (fg, tick)
     except Exception:
@@ -533,7 +553,7 @@ def vmove(x, y, hwnd=None, mk=0):
     last_v_hwnd[0] = h or 0
     notify_move(x, y)
     if h:
-        _page_focus(h)
+        _page_focus(h, mouse=True)
         ch = _child_target(h, x, y)
         _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, x, y))
 
@@ -554,7 +574,7 @@ def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
 
 
 def _click_at(h, x, y, btn, count, hold):
-    _page_focus(h)
+    _page_focus(h, mouse=True)
     ch = _child_target(h, x, y)
     lp = _client_lp(ch, x, y)
     down_m, up_m, dbl_m, mk = VBTN[btn]
@@ -607,7 +627,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     h = _resolve_hwnd_at(x0, y0, hwnd)
     last_v_hwnd[0] = h or 0
     if h:
-        _page_focus(h)
+        _page_focus(h, mouse=True)
     ch = _child_target(h, x0, y0) if h else None
     down_m, up_m, _, mk = VBTN[btn]
     vmove(x0, y0, hwnd=h)

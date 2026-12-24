@@ -1,6 +1,7 @@
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import pytest
 from winhands import inputs
 from winhands.inputs import _norm, interpolate, scan_of, combo
 
@@ -361,7 +362,7 @@ def test_virtual_pointer_actions_update_last_v_hwnd_before_on_move(monkeypatch):
     monkeypatch.setattr(inputs, "_u32", fake)
     monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda x=None, y=None, hwnd=None: hwnd or 55)
     monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
-    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h, **k: None)
     monkeypatch.setattr(inputs, "_class_name", lambda h: "Notepad")
     monkeypatch.setattr(inputs, "on_move", lambda x, y: seen.append((x, y, inputs.last_v_hwnd[0])))
     monkeypatch.setattr(inputs, "on_click", None)
@@ -607,3 +608,41 @@ def test_typing_does_not_take_the_focus_again_for_every_letter_next_to_the_users
     lost[0] = True
     inputs._keep_page_focus(9)
     assert sent == [9] and idle[0] >= 0.4                                   # gone: back once they stop typing
+
+
+def test_click_beside_the_users_window_of_the_same_browser_takes_no_focus(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import inputs
+    style, log, tids = {9: 0x16CF0000}, [], {9: 2, 77: 2, 88: 3}
+    front = [77]
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "fake_active", set())
+    monkeypatch.setattr(inputs, "_fake_active_state", {})
+    monkeypatch.setattr(inputs, "_last_input_tick", lambda: 1)
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: h, GetForegroundWindow=lambda: front[0], IsHungAppWindow=lambda h: 0,
+        GetWindowThreadProcessId=lambda h, p: tids[h], GetWindowLongW=lambda h, i: style[h],
+        SetWindowLongW=lambda h, i, v: style.__setitem__(h, v),
+        SendMessageTimeoutW=lambda h, m, w, *a: log.append((h, m, w, bool(style[h] & 0x08000000)))))
+    inputs._page_focus(9, mouse=True)
+    assert log == [(9, 6, 1, True)] and style[9] == 0x16CF0000           # heard it while disabled; enabled again
+    inputs._page_focus(9)                                                # letters: they need the real focus
+    assert log[-1] == (9, 6, 1, False)
+    front[0] = 88                                                        # the user is in another program: as always
+    inputs._page_focus(9, mouse=True)
+    assert log[-1] == (9, 6, 1, False) and len(log) == 3
+
+
+def test_window_is_enabled_again_when_the_click_is_stopped_halfway(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import inputs
+    style = {9: 0x16CF0000}
+
+    def stop(*a):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        IsHungAppWindow=lambda h: 0, GetWindowLongW=lambda h, i: style[h],
+        SetWindowLongW=lambda h, i, v: style.__setitem__(h, v), SendMessageTimeoutW=stop))
+    with pytest.raises(KeyboardInterrupt):
+        inputs._tell_active(9, quiet=True)
+    assert style[9] == 0x16CF0000
