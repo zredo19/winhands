@@ -1540,6 +1540,21 @@ def _owned(owner):
     return out
 
 
+def _moved_popups(owner):
+    """{popup: (x, y)} of `owner`'s popups that a watchdog moved off-screen, and where they were. Forgets them."""
+    from . import watchdog
+    out = {}
+    try:
+        for h in _owned(owner):
+            at = watchdog.unpack(_mu.GetPropW(h, watchdog.FROM))
+            if at:
+                _mu.RemovePropW(h, watchdog.FROM)
+                out[h] = at
+    except Exception:
+        pass
+    return out
+
+
 def _fade(h):
     """Make a window of another app fully transparent (WS_EX_LAYERED, alpha 0); False if it is layered already."""
     ex = _u32.GetWindowLongW(h, -20)  # GWL_EXSTYLE
@@ -3697,12 +3712,15 @@ class Desk:
 
     def _unpark(self, owner):
         """Put the dialogs of `owner` back where Windows had placed them (the owner leaves the parking)."""
-        if not getattr(self, "parked", None):
+        moved = _moved_popups(owner)  # popups the watchdog moved before this process heard of them
+        if not getattr(self, "parked", None) and not moved:
             return
         with self._park_lock:
             mine = [(d, x, y) for d, (o, x, y) in self.parked.items() if o == owner or not _u32.IsWindow(d)]
             for d, _, _ in mine:
                 self.parked.pop(d, None)
+                moved.pop(d, None)
+        mine += [(d, x, y) for d, (x, y) in moved.items()]
         for d, x, y in mine:
             if _u32.IsWindow(d):
                 try:
