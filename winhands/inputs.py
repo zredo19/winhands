@@ -4,8 +4,9 @@ Scan codes make DirectInput/raw-input games (Minecraft, SDL/GLFW) see real keys;
 moves reach raw-input games 1:1 (camera look) but are DPI/speed-scaled for the cursor, so
 position the cursor with move() (absolute) and use move_rel() only for game cameras.
 """
-import contextlib, ctypes, os, time
+import contextlib, ctypes, os, threading, time
 from ctypes import wintypes as W
+from types import SimpleNamespace
 
 _u32 = ctypes.WinDLL("user32", use_last_error=True)  # private instance: argtypes never clash
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -129,6 +130,8 @@ class LASTINPUTINFO(ctypes.Structure):
 
 
 _u32.GetLastInputInfo.argtypes, _u32.GetLastInputInfo.restype = (ctypes.POINTER(LASTINPUTINFO),), W.BOOL
+PAUSE = 1.5          # seconds without the user's keyboard or mouse that count as a pause
+PAUSE_LIMIT = 10.0   # how long to wait for one
 BLOCK_HINT = ("; nothing was sent. Do it in the background (click/type/key/scroll, vkey/vtext), or ask the user to "
               "let winhands take their mouse/keyboard and then run(..., confirm=True)")
 
@@ -142,6 +145,137 @@ def user_idle():
     if last_tick[0] and min((li.dwTime - last_tick[0]) & 0xFFFFFFFF, (last_tick[0] - li.dwTime) & 0xFFFFFFFF) < 100:
         return float("inf")
     return ((_k32.GetTickCount() - li.dwTime) & 0xFFFFFFFF) / 1000
+
+
+class UserInFront(RuntimeError):
+    """Not done: the user is in another window of the same browser and would lose keystrokes."""
+
+
+class _NotNow(Exception):
+    """The user touched the keyboard or mouse after the wait and before anything was sent: wait again."""
+
+
+ready = None  # one-shot look, once this session has its turn in the window and before it sends anything
+
+
+def _look():
+    global ready
+    look, ready = ready, None
+    if look:
+        look()
+
+
+class RealInput:
+    """Seconds since the user's own last key or mouse event. GetLastInputInfo also counts what agents and browsers
+    inject, so when it reports something recent, low-level hooks (which mark injected events) tell them apart. They
+    are installed only then, and only until the wait ends."""
+
+    def __enter__(self):
+        self.last = self.heard = None  # the user's latest event; the latest one of any origin
+        self.tid, self.on, self._set = 0, False, threading.Event()
+        return self
+
+    def __exit__(self, *exc):
+        if self.tid:
+            _hooks.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT
+        return False
+
+    def idle(self):
+        s = user_idle()
+        now = time.monotonic()
+        if self.last is None:
+            if s >= PAUSE:
+                return s
+            self.last = self.heard = now - s  # whose it was is not known: the user's
+            threading.Thread(target=self._listen, daemon=True, name="winhands-real-input").start()
+            self._set.wait(1)
+        if not self.on:
+            return s
+        if now - s > self.heard + 0.1:  # Windows drops a hook that was slow once: never miss the user
+            self.last = max(self.last, now - s)
+        return now - self.last
+
+    def event(self, injected):
+        self.heard = time.monotonic()
+        if not injected:
+            self.last = self.heard
+
+    def _listen(self):
+        @_HOOKPROC
+        def key(code, wp, lp):
+            if code == 0:
+                self.event(ctypes.cast(lp, ctypes.POINTER(W.DWORD))[2] & 0x12)  # KBDLLHOOKSTRUCT.flags
+            return _hooks.CallNextHookEx(None, code, wp, lp)
+
+        @_HOOKPROC
+        def mouse(code, wp, lp):
+            if code == 0:
+                self.event(ctypes.cast(lp, ctypes.POINTER(W.DWORD))[3] & 0x03)  # MSLLHOOKSTRUCT.flags
+            return _hooks.CallNextHookEx(None, code, wp, lp)
+        msg = W.MSG()
+        _hooks.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self.tid = _hooks.GetCurrentThreadId()
+        mod = _hooks.GetModuleHandleW(None)
+        hs = [_hooks.SetWindowsHookExW(13, key, mod, 0), _hooks.SetWindowsHookExW(14, mouse, mod, 0)]
+        self.on = all(hs)
+        self._set.set()
+        try:
+            while self.on and _hooks.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                pass
+        finally:
+            for h in hs:
+                if h:
+                    _hooks.UnhookWindowsHookEx(h)
+
+
+_HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, W.WPARAM, W.LPARAM)
+
+
+def _hook_calls():
+    u, k = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    u.SetWindowsHookExW.argtypes, u.SetWindowsHookExW.restype = (ctypes.c_int, _HOOKPROC, W.HINSTANCE, W.DWORD), W.HHOOK
+    u.CallNextHookEx.argtypes = (W.HHOOK, ctypes.c_int, W.WPARAM, W.LPARAM)
+    u.CallNextHookEx.restype = ctypes.c_ssize_t
+    u.UnhookWindowsHookEx.argtypes = (W.HHOOK,)
+    u.PostThreadMessageW.argtypes = (W.DWORD, W.UINT, W.WPARAM, W.LPARAM)
+    k.GetModuleHandleW.argtypes, k.GetModuleHandleW.restype = (W.LPCWSTR,), W.HMODULE
+    return SimpleNamespace(**{n: getattr(u, n) for n in (
+        "SetWindowsHookExW", "CallNextHookEx", "UnhookWindowsHookEx", "PostThreadMessageW", "PeekMessageW", "GetMessageW")},
+        GetModuleHandleW=k.GetModuleHandleW, GetCurrentThreadId=k.GetCurrentThreadId)
+
+
+_hooks = _hook_calls()
+
+
+def in_user_pause(what, act, again=None):
+    """Run act() in a pause of the user: a browser that loads or switches a page takes the keyboard of its other
+    windows for a moment. Looks once more right before the first message is sent (see _look). again(): called after a
+    wait, to check that the target is still there."""
+    global ready
+    with RealInput() as real:
+        def look():
+            if real.idle() < PAUSE:
+                raise _NotNow
+        end, waited = time.monotonic() + PAUSE_LIMIT, False
+        while True:
+            while real.idle() < PAUSE:
+                if time.monotonic() >= end:
+                    raise UserInFront(
+                        f"winhands did not {what}: the user is typing or using the mouse with another window of the same "
+                        f"browser in front, and would lose keystrokes. Nothing was done; try again in a few seconds")
+                if check:
+                    check()
+                waited = True
+                time.sleep(0.02)
+            if waited and again:
+                again()
+            ready = look
+            try:
+                return act()
+            except _NotNow:
+                waited = True
+            finally:
+                ready = None
 
 
 def _title_of(h):
@@ -598,6 +732,7 @@ def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None, activate=True):
     if not h:
         return
     with _ui_turn(h):
+        _look()
         _click_at(h, x, y, btn, count, hold, activate)
 
 
@@ -736,6 +871,7 @@ def vkey(spec, times=1, hwnd=None, activate=True):
     if not h:
         return
     with _ui_turn(h):
+        _look()
         _vkey_at(h, spec, times, activate)
 
 

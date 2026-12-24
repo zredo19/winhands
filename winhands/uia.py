@@ -2290,6 +2290,7 @@ class WindowLocks:
 BROWSERS = {"brave.exe", "chrome.exe", "msedge.exe", "opera.exe", "vivaldi.exe", "chromium.exe", "thorium.exe"}
 _BTN = {"new_tab": ("nueva pestaña", "new tab"), "reload": ("volver a cargar", "reload"),
         "back": ("volver", "back"), "forward": ("adelante", "forward"), "close": ("cerrar", "close")}
+_CAPTION = ("minimizar", "minimize", "maximizar", "maximize", "restaurar", "restore")
 
 
 def browser_action(spec):
@@ -2348,6 +2349,7 @@ def _is_switcher(h):
     return cls in SWITCHERS or (cls not in ("CabinetWClass", "#32770") and _exe(_pid(root)).lower() == "explorer.exe")
 
 
+LENT_MAX = 30.0  # seconds a browser bubble may hold the front while no window is in view
 DEBUG_FOCUS = False  # trace every foreground event the guard sees
 _gil_users = [0, None]
 
@@ -2392,7 +2394,8 @@ class FocusGuard:
         self.done_grace = False    # True only during the short post-done() tail, NEVER between active steps
         self._retry_t = 0.0        # when to try again to give the front back (0: nothing pending)
         self._outside = 0          # last window in front that this session does not drive
-        self._lent = 0             # hidden window that had the front when a bubble of a driven window took it
+        self._lent = 0             # window that had the front when a bubble of a driven window took it
+        self._lent_end = 0.0       # when it goes back even if the bubble is still open
         self._stray = None         # (hwnd, when to look, give up at): browser window that came up maybe out of view
         self.on_stray = None       # on_stray(hwnd): the user picked a window that shows only a sliver
         self.on_summon = None      # on_summon(hwnd): the user picked a parked window (server unparks it)
@@ -2802,13 +2805,37 @@ class FocusGuard:
         elif self.user:
             self._lent = 0
         elif h != root:
-            self._lent = self._lent or self._outside
+            if not self._lent:
+                self._lent = self._outside or _u32.GetShellWindow()
+                self._lent_end = time.monotonic() + LENT_MAX
         elif self._lent:
-            lent, self._lent = self._lent, 0
-            if _u32.IsWindow(lent) and _parked_far(root) and not _is_switcher(lent):
-                ok = _give_foreground(lent)
-                self.trace.append((round(time.monotonic(), 3), h, "bubble closed: front returned" if ok else
-                                   "bubble closed: front NOT returned"))
+            self._give_lent(h, root, "bubble closed")
+
+    def _give_lent(self, h, root, why):
+        """The front goes back to the window that had it, or to the desktop when that one is gone. A failure is tried
+        again by the loop."""
+        lent = self._lent
+        if not _parked_far(root):  # its window came into view: the user has it
+            self._lent = 0
+            return
+        if not _u32.IsWindow(lent) or _is_switcher(lent):
+            lent = _u32.GetShellWindow()
+        ok = bool(lent) and _give_foreground(lent)
+        self._lent = 0 if ok else self._lent
+        self._lent_end = time.monotonic() + 0.7
+        self.trace.append((round(time.monotonic(), 3), h, f"{why}: front " + ("returned" if ok else "NOT returned")))
+
+    def _check_lent(self, now):
+        """Loop: a bubble holds the front. Give it back when it has been open too long, or the task ended, whatever
+        happened to the events that should have told that it closed."""
+        if now < self._lent_end and now <= self.until:
+            return
+        h = _u32.GetForegroundWindow() or 0
+        root = (_u32.GetAncestor(h, 3) or h) if h else 0
+        if root and root in self._live_hwnds():
+            self._give_lent(h, root, "bubble open too long" if h != root else "bubble closed")
+        else:
+            self._lent = 0  # the user, or another session, moved the front
 
     def check(self, h):
         prev, self.prev = self.prev, h
@@ -2986,7 +3013,8 @@ class FocusGuard:
                         blocking = False
                 d0 = self.desk() if callable(self.desk) else self.desk
                 parked = bool(getattr(d0, "ghosts", None))  # between tasks: still notice a click on the taskbar
-                wait_ms = (15 if self.until == float("inf") else 50) if armed else 50 if parked or self._stray else 0xFFFFFFFF
+                wait_ms = ((15 if self.until == float("inf") else 50) if armed
+                           else 50 if parked or self._stray or self._lent else 0xFFFFFFFF)
                 _u32.MsgWaitForMultipleObjects(0, None, False, wait_ms, 0x04FF)  # QS_ALLINPUT
                 while _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE (also runs WinEvents)
                     if msg.message == 0x0012:  # WM_QUIT
@@ -3004,6 +3032,14 @@ class FocusGuard:
                         self._check_stray(time.monotonic())
                     except Exception:
                         self._stray = None
+                if self._lent and not self._busy:
+                    self._busy = True
+                    try:
+                        self._check_lent(time.monotonic())
+                    except Exception:
+                        self._lent_end = time.monotonic() + 0.7
+                    finally:
+                        self._busy = False
                 if parked and not armed and getattr(_u32, "GetAsyncKeyState", lambda _: 0)(0x01) & 0x8000:
                     self._note_click(time.monotonic())
                 if armed and not self._busy:
@@ -5055,6 +5091,44 @@ class Desk:
                 or bool(_u32.IsIconic(h))
                 or _is_occluded(h, ghost=False))
 
+    @staticmethod
+    def _beside_user(h):
+        """True when the user has another window of h's browser in front: all of them share one keyboard focus."""
+        try:
+            fg = _u32.GetForegroundWindow()
+            fg = (_u32.GetAncestor(fg, 3) or fg) if fg else 0  # a bubble or dialog counts as its window
+            return bool(fg and fg != h and _user_window(fg) and inputs._beside_front(h, fg)
+                        and _exe(_pid(h)).lower() in BROWSERS)
+        except Exception:
+            return False
+
+    def _over_page(self, h, rect):
+        """Is it in the browser's bars, above the page? The buttons of an alert or of a side panel are not."""
+        page = max((n["rect"] for n in self.flat.get(h, ()) if n["role"] == "document" and not n.get("frame")),
+                   key=lambda r: (r[2] - r[0]) * (r[3] - r[1]), default=None)
+        return page is None or page[3] <= page[1] or rect[3] <= page[1] + 8
+
+    def _spare_user(self, i, rec, live, act, button="left"):
+        """Do act(), a click on rec. With the user in another window of the same browser, that window loses the keys
+        typed while a bubble of the browser opens (never open one) or a page loads (wait for a pause)."""
+        h, name = rec["hwnd"], rec["name"].strip().lower()
+        strip = rec["role"] == "tab item" and self._is_strip_tab(h, live["rect"][1])
+        own = bool(rec.get("frame") and not rec.get("popup") and rec["role"] == "button")
+        if not (own or strip or (rec["role"] == "hyperlink" and button != "right")) or not self._beside_user(h):
+            return act()
+        if (own and self._over_page(h, live["rect"]) and not any(name in names for names in _BTN.values())
+                and name not in _CAPTION):
+            raise inputs.UserInFront(
+                f"id {i} {rec['name']!r} is a button of the browser itself, not of the page. It would open a bubble or a "
+                "menu that takes the user's keystrokes: they have another window of the same browser in front. Nothing was "
+                "done; it can be used once that window is not in front")
+
+        def again():
+            why = stale_reason(rec, self._live(rec))
+            if why:
+                raise StaleTarget(f"id {i} {why}; observe again")
+        return inputs.in_user_pause(f"click {rec['name']!r}", act, again)
+
     # --- actions (REPL helpers) ---
     def click(self, id=None, name=None, role=None, button="left", double=False, real=False):
         """Act on an element in background via UIA patterns (Win32/WPF) or the agent's own virtual mouse cursor
@@ -5077,7 +5151,8 @@ class Desk:
         is_chrome = _class_name(ch_hwnd).startswith("Chrome_WidgetWin_")
         if button == "left" and not double and not real and inputs.virtual and is_chrome:
             if rec["role"] == "tab item" and not rec.get("selected") and not self._is_covered_bg(rec["hwnd"]):
-                if self._is_strip_tab(rec["hwnd"], y0) and self.detach_tab(rec, live):
+                if self._is_strip_tab(rec["hwnd"], y0) and self._spare_user(
+                        i, rec, live, lambda: (inputs._look(), self.detach_tab(rec, live))[1]):
                     return
         has_rect = x1 > x0 and y1 > y0
         # On Chromium in background mode, UIA Invoke/Select/Expand/Toggle patterns activate Chrome_RenderWidgetHostHWND
@@ -5174,9 +5249,9 @@ class Desk:
                     raise StaleTarget(f"id {i} {_clip(rec['name'])!r} is further up or down in the open list: "
                                       "set_value(id of the list, option) finds it and picks it")
                 option = bool(pop)
-            inputs.vclick_at(cx, cy, button, 2 if double else 1,
-                             hwnd=pop if pop and _u32.IsWindow(pop) else rec["hwnd"],
-                             **({"activate": False} if option else {}))
+            self._spare_user(i, rec, live, lambda: inputs.vclick_at(
+                cx, cy, button, 2 if double else 1, hwnd=pop if pop and _u32.IsWindow(pop) else rec["hwnd"],
+                **({"activate": False} if option else {})), button)
             return
         self._front(self._top_of(rec))
         inputs.click_at(cx, cy, button, 2 if double else 1, real=True)
@@ -5881,7 +5956,8 @@ class Desk:
     def action(self, id=None, what="invoke", name=None, role=None):
         """Semantic action: invoke | toggle | select | expand | collapse | scroll_into_view | focus."""
         self.acted = True
-        rec, live = self._checked(self._id(id, name, role))
+        i = self._id(id, name, role)
+        rec, live = self._checked(i)
         h = rec["hwnd"]
         self._reset_wake(h)
         c = self._ctl(rec)
@@ -5967,7 +6043,7 @@ class Desk:
                             return None
                         except Exception:
                             pass
-                inputs.vclick_at(cx, cy, hwnd=h)
+                self._spare_user(i, rec, live, lambda: inputs.vclick_at(cx, cy, hwnd=h))
                 return None
         if what == "scroll_into_view":
             lbl = self._row_label(rec)
@@ -6033,6 +6109,12 @@ class Desk:
                 self._reset_wake(h)
                 if is_chrome and self._is_address_bar(rec):
                     # Address bar: click + confirm keyboard focus, paste URL, verify Omnibox received it, ensure Enter navigates
+                    if self._beside_user(h):
+                        # it only takes keys while its window really has the keyboard: 0.4 s and more, measured
+                        raise inputs.UserInFront(
+                            "the address bar needs the keyboard, and the user has another window of the same browser in "
+                            "front: they would lose keystrokes. Nothing was done; it can be used once that window is not "
+                            "in front")
                     inputs.vclick_at(cx, cy, hwnd=h)
                     ctl_ab = None
                     try:
@@ -6148,9 +6230,8 @@ class Desk:
             return False
         kind, arg = act
         center = lambda n: ((n["rect"][0] + n["rect"][2]) // 2, (n["rect"][1] + n["rect"][3]) // 2)
-        for k in range(times):
-            if k:
-                time.sleep(0.15)  # let the tab strip update before the next one
+        def step(k):
+            """One shortcut. False: its button or tab was not found."""
             nodes = flatten(self._tree(w, h in self.ghosts))
             all_tabs = [n for n in nodes if n["role"] == "tab item"]
             strip_tabs = [n for n in all_tabs if self._is_strip_tab(h, n["rect"][1])]
@@ -6168,9 +6249,7 @@ class Desk:
                      "last": len(tabs) - 1}.get(arg, arg)
                 target = tabs[i] if isinstance(i, int) and 0 <= i < len(tabs) else None
             if target is None:
-                if k == 0:
-                    return False  # not found (other language, odd layout): send the keys as asked
-                break
+                return False
             inputs.vclick_at(*center(target), hwnd=h)
             # When opening a new tab (ctrl+t) in a visible/exposed side-monitor browser window, detach that new tab
             # into its own Ghost window so the user's active tab is never switched away. Covered/background/ghost
@@ -6194,6 +6273,16 @@ class Desk:
                             break
                     except Exception:
                         break
+            return True
+
+        for k in range(times):
+            if k:
+                time.sleep(0.15)  # let the tab strip update before the next one
+            done = (inputs.in_user_pause(f"send {spec!r}", lambda: step(k)) if self._beside_user(h) else step(k))
+            if not done:
+                if k == 0:
+                    return False  # not found (other language, odd layout): send the keys as asked
+                break
         return True
 
     def menu(self, *path, target=None):

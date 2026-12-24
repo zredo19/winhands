@@ -124,3 +124,63 @@ def test_the_guard_runs_from_the_first_step_with_nobody_in_front(monkeypatch):
     monkeypatch.setattr(g, "watch", lambda: started.append(1))
     g.arm()
     assert g.user == 0 and started
+
+
+def _open_bubble(monkeypatch, front=OTHERS):
+    g, gave, now = _with_bubble(monkeypatch, front)
+    clock = [100.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(uia._u32, "GetShellWindow", lambda: DESKTOP, raising=False)
+    g.arm()
+    now["front"] = BUBBLE
+    g.check(BUBBLE)
+    return g, gave, now, clock
+
+
+DESKTOP = 3
+
+
+def test_a_bubble_does_not_hold_the_front_for_ever(monkeypatch):
+    g, gave, now, clock = _open_bubble(monkeypatch)
+    clock[0] += uia.LENT_MAX - 1
+    g._check_lent(clock[0])
+    assert gave == []
+    clock[0] += 1
+    g._check_lent(clock[0])
+    assert gave == [OTHERS] and g._lent == 0
+
+
+def test_the_front_goes_back_when_the_task_ends_with_the_bubble_open(monkeypatch):
+    g, gave, now, clock = _open_bubble(monkeypatch)
+    g.until = clock[0] + 1  # done()
+    clock[0] += 2
+    g._check_lent(clock[0])
+    assert gave == [OTHERS] and g._lent == 0
+
+
+def test_a_failed_return_of_the_front_is_tried_again(monkeypatch):
+    g, gave, now, clock = _open_bubble(monkeypatch)
+    tries = []
+    monkeypatch.setattr(uia, "_give_foreground", lambda h: tries.append(h) or len(tries) > 1)
+    now["front"] = MINE
+    g.check(MINE)  # closed, and Windows refuses
+    assert tries == [OTHERS] and g._lent == OTHERS
+    clock[0] += 1
+    g._check_lent(clock[0])
+    assert tries == [OTHERS, OTHERS] and g._lent == 0
+
+
+def test_the_front_goes_to_the_desktop_when_its_window_is_gone(monkeypatch):
+    g, gave, now, clock = _open_bubble(monkeypatch)
+    monkeypatch.setattr(uia._u32, "IsWindow", lambda h: h != OTHERS)
+    now["front"] = MINE
+    g.check(MINE)
+    assert gave == [DESKTOP] and g._lent == 0
+
+
+def test_a_late_return_never_moves_the_front_the_user_took(monkeypatch):
+    g, gave, now, clock = _open_bubble(monkeypatch)
+    now["front"] = USER
+    clock[0] += uia.LENT_MAX + 1
+    g._check_lent(clock[0])
+    assert gave == [] and g._lent == 0
