@@ -124,6 +124,10 @@ def field_holds(got, want):
     return False
 
 
+def _bare_url(t):
+    return re.sub(r"^https?://", "", _squash(t), flags=re.I).rstrip("/").casefold()
+
+
 def completed(got, want, before):
     """Did the page complete what was typed (face -> facebook.com)? Not when the rest is what the field held before:
     that is old text that was never deleted."""
@@ -4637,7 +4641,15 @@ class Desk:
         lines = [node_line(i, n) for i, n in zip(ids, hits)]
         if len(lines) > FIND_LINES:
             lines[FIND_LINES:] = [f"... +{len(lines) - FIND_LINES} more (add name=, or raw=True for every id)"]
-        return "\n".join(lines) or "(none)"
+        return "\n".join(lines) or "(none)" + self._other_role(role, name)
+
+    def _other_role(self, role, name):
+        """Why a search found nothing: the same name under another role (an empty search box can be a group)."""
+        if not role or not name:
+            return ""
+        flat = self.__dict__.get("flat", {}).get(getattr(self.resolve(), "NativeWindowHandle", 0), ())
+        near = [f"""{self.reg.id_of(n)} {n['role']} "{_clip(n['name'])}\"""" for n in self._match(flat, None, name)[:3]]
+        return f" with role={role}; same name: {', '.join(near)}" if near else ""
 
     def _id(self, i, name, role):
         if i is not None:
@@ -4648,7 +4660,7 @@ class Desk:
             if stale_reason(reg.rec[ids[0]], self._live(reg.rec[ids[0]]), need_rect=True):
                 ids = self.find(role=role, name=name, raw=True, fresh=True)
         if not ids:
-            raise LookupError(f"no element name={name!r} role={role!r}")
+            raise LookupError(f"no element name={name!r} role={role!r}" + self._other_role(role, name))
         return ids[0]
 
     def _ctl(self, rec):
@@ -5184,14 +5196,17 @@ class Desk:
         except Exception:
             return None
 
+    def _is_secret(self, rec):
+        try:
+            return getattr(self._ctl(rec), "IsPassword", False) is True
+        except Exception:
+            return False
+
     def _settled(self, rec, text, before=None):
         """Wait for the page to show what was written -> (field_holds verdict, text seen). Waits longer while the
         field still shows its old value: a busy page is slow to report, not necessarily wrong."""
         t0 = time.monotonic()
-        try:
-            secret = getattr(self._ctl(rec), "IsPassword", False) is True
-        except Exception:
-            secret = False
+        secret = self._is_secret(rec)
         while True:
             got = self._read_value(rec)
             if got is None:
@@ -5573,6 +5588,60 @@ class Desk:
         return rec.get("role") == "edit" and any(
             k in (rec.get("name") or "").lower() for k in ("direcciones", "address", "search bar", "url"))
 
+    def _bar_holds(self, rec, want, h, timeout=0.8):
+        """Wait for the address bar to show exactly `want` -> (True / False / None when it cannot be read, text shown).
+        The browser's own completion (selected after what was typed) is deleted: Enter would open that address."""
+        goal, deleted = _bare_url(want), False
+        end = time.monotonic() + timeout
+        while True:
+            shown = self._read_value(rec)
+            if shown is None:
+                return None, ""
+            got = _bare_url(shown)
+            if got == goal:
+                return True, shown
+            if len(shown) >= UIA_VALUE_CAP and goal.startswith(got):
+                return None, shown  # the value itself is cut
+            if got.startswith(goal) and not deleted:
+                inputs.vkey("delete", hwnd=h)
+                deleted = True
+            elif time.monotonic() >= end:
+                return False, shown
+            self.stop()
+            time.sleep(0.05)
+
+    def _check_typed(self, rec, text, before, enter):
+        """type() adds text to a field: raise when the field shows a value and the text is not in it. No second try
+        (it could write twice). A field that shows nothing before and after (some rich editors) cannot be checked."""
+        plain = lambda t: "".join(c for c in t if c.isalnum()).casefold()
+        want, end = plain(text), time.monotonic() + 1.2
+        while want:
+            got = self._read_value(rec)
+            if not got and not before or got is None:
+                return
+            now = plain(got)
+            if (want in now and (got != before or now == want)) or len(got) >= UIA_VALUE_CAP or "\u2026" in got:
+                return  # (a long value is cut: the text may be in the part that is not shown)
+            if time.monotonic() >= end:
+                raise RuntimeError(f"{_clip(text)!r} was not written in {rec.get('role')} {_clip(rec.get('name') or '')!r}: "
+                                   f"it shows {_clip(got)!r}." + (" Enter was not pressed." if enter else "")
+                                   + " Use set_value(id, text) to replace the whole text")
+            self.stop()
+            time.sleep(0.05)
+
+    def info(self, id=None, name=None, role=None):
+        """One element read live and whole -> dict(id, role, name, value, rect, enabled, focused). observe() and find()
+        cut long names and values."""
+        i = self._id(id, name, role)
+        rec, live = self._checked(i)
+        try:
+            full = self._ctl(rec).Name
+        except Exception:
+            full = None
+        return {"id": i, "role": rec.get("role"), "name": full or rec.get("name") or "", "value": self._read_value(rec),
+                "rect": tuple(live["rect"]), "enabled": live.get("enabled", rec.get("enabled")),
+                "focused": live.get("focused", rec.get("focused"))}
+
     def set_value(self, id=None, value="", name=None, role=None):
         self.acted = True
         rec, live = self._checked(self._id(id, name, role))
@@ -5785,49 +5854,45 @@ class Desk:
                             self._wait_focus(rec, timeout=0.4)
                     else:
                         time.sleep(0.08)
-                    inputs.vkey("ctrl+a", hwnd=h)
-                    time.sleep(0.05)
-                    paste_failed = False
-                    try:
-                        self.paste(text, hwnd=h)
-                    except RuntimeError:
-                        paste_failed = True
                     want = text.strip()
-                    bare = re.sub(r"^https?://", "", want, flags=re.I).rstrip("/")
-                    if want and (paste_failed or ctl_ab is not None):
-                        if paste_failed:
-                            cur_val = ""
-                        else:
-                            try:
-                                cur_val = str(ctl_ab.GetValuePattern().Value or "").strip()
-                            except Exception:
-                                cur_val = want
-                        if paste_failed or (bare and bare.lower() not in cur_val.lower() and want.lower() not in cur_val.lower()):
+                    for attempt in range(3):
+                        if attempt:
                             inputs.fake_active.discard(h)
                             inputs.vclick_at(cx, cy, hwnd=h)
                             if ctl_ab is not None:
                                 self._wait_focus(rec, timeout=0.4)
                             else:
                                 time.sleep(0.08)
-                            inputs.vkey("ctrl+a", hwnd=h)
-                            time.sleep(0.04)
+                        inputs.vkey("ctrl+a", hwnd=h)
+                        time.sleep(0.05)
+                        if attempt:
                             inputs.vkey("backspace", hwnd=h)
                             time.sleep(0.03)
                             inputs.vtext(want, hwnd=h)
-                            time.sleep(0.06)
+                        else:
+                            try:
+                                self.paste(text, hwnd=h)
+                            except RuntimeError:
+                                continue
+                        ok, shown = self._bar_holds(rec, want, h) if want and ctl_ab is not None else (None, "")
+                        if ok is not False:
+                            break
+                    else:  # a cut address opens another page: never press Enter on it
+                        raise RuntimeError(f"the address bar shows {_clip(shown)!r} instead of {_clip(want)!r} after 3 "
+                                           "tries. Enter was not pressed: the browser is busy, try again")
                     if enter:
                         time.sleep(0.06)
                         inputs.vkey("enter", hwnd=h)
                         if ctl_ab is not None:
                             time.sleep(0.12)
                             try:
-                                if ctl_ab.HasKeyboardFocus:
-                                    cur_val = str(ctl_ab.GetValuePattern().Value or "").strip()
-                                    if bare and (bare.lower() in cur_val.lower() or want.lower() in cur_val.lower()):
-                                        inputs.vkey("enter", hwnd=h)
+                                if (want and ctl_ab.HasKeyboardFocus
+                                        and _bare_url(ctl_ab.GetValuePattern().Value or "") == _bare_url(want)):
+                                    inputs.vkey("enter", hwnd=h)
                             except Exception:
                                 pass
                     return
+                before = self._read_value(rec) if is_chrome and not self._is_secret(rec) else None
                 if is_chrome:
                     self._require_focus(rec, live, h)
                     if self._needs_paste(text):
@@ -5841,6 +5906,8 @@ class Desk:
                     inputs.vclick_at(cx, cy, hwnd=h)
                     time.sleep(0.04)
                     inputs.vtext(text, hwnd=h)
+                if before is not None:
+                    self._check_typed(rec, text, before, enter)
                 if enter:
                     time.sleep(0.04)
                     inputs.vkey("enter", hwnd=h)

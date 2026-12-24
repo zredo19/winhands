@@ -415,7 +415,7 @@ HOOKS = Hooks()
 
 # ---------- REPL ----------
 
-DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find",
+DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find", "info",
                 "wait_for", "wait_window", "focus", "minimize", "app", "windows", "sh", "reattach_tabs")
 INPUT_HELPERS = ("key_down", "key_up", "press", "hold", "type_keys", "move", "move_rel", "mouse_down",
                  "mouse_up", "click_at", "drag", "wheel", "vclick_at", "vmove", "vdrag", "vwheel",
@@ -1309,7 +1309,7 @@ def run(code: str, timeout: int = 30, confirm: bool = False, ctx: Context | None
     UIA/Bg: click(id|name=,role=) dclick rclick set_value(id,val) copy(id|name=,role=) paste(text,id=,replace=)
       action(id,'expand'|'collapse'|'toggle'|'select'|'scroll_into_view') type(text,id=|name=|role=,enter=)
       upload(path,id=|name=,role=) key('ctrl+s') menu('Archivo','Abrir...') scroll(id,dir,n)
-      find(role=,name=,raw=,fresh=) wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
+      find(role=,name=,raw=,fresh=) info(id)->dict wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
       windows() observe(target,mode='tree'|'diff'|'tabs',quiet=False) done() overlay(on) sh(cmd)
       [windows()/find() return str (raw=True -> list[int]); sh, risky clicks (Send/Buy/Delete/Publish) & chat Enter need confirm=True]
     Separate headless browser (only if the user asks for one, confirm=True): browser(url,kind=,show=,close=) tabs/tab/new_tab/close_tab/navigate/reload/back/js/hover/dialog.

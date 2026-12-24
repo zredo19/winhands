@@ -3383,13 +3383,13 @@ def test_address_bar_type_retries_paste_and_enter_when_cold_tab_drops_them(monke
     d._chat_guard = lambda *a, **k: None
     d._focus_edit = lambda r, lv, h: True
     d._wait_focus = lambda r, timeout=0.4: True
-    vals = iter(["", "https://web.whatsapp.com"])  # 1st paste dropped -> retry vtext -> 1st enter swallowed -> retry enter
+    events = []  # 1st paste dropped -> retry vtext -> 1st enter swallowed -> retry enter
     ctl = SimpleNamespace(
         HasKeyboardFocus=True,
-        GetValuePattern=lambda: SimpleNamespace(Value=next(vals, "https://web.whatsapp.com")),
+        GetValuePattern=lambda: SimpleNamespace(Value="".join(e[1] for e in events if e[0] == "vtext")),
     )
     d._ctl = lambda r: ctl
-    events = []
+    d.stop = lambda: None
     d.paste = lambda text, hwnd=None: events.append(("paste", text))
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "notify_move", lambda x, y: None)
