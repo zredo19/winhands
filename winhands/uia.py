@@ -1883,6 +1883,17 @@ def _on_screen(rect):
             and min(y1, ay1) - max(y0, ay0) >= min(120, y1 - y0))
 
 
+def _is_stray(h):
+    """A browser window that only shows a sliver at the side of a monitor. Chromium opens a new window beside the last
+    one it used; when that one is parked off-screen the new one ends up here, and nobody parked it."""
+    r = ctypes.wintypes.RECT()
+    if (_u32.IsIconic(h) or not _u32.IsWindowVisible(h) or not _u32.GetWindowRect(h, ctypes.byref(r))
+            or r.right - r.left < 240 or _is_parked_rect(r, h)):
+        return False
+    ax0, _, ax1, _ = _screen_area((r.left, r.top, r.right, r.bottom))
+    return min(r.right, ax1) - max(r.left, ax0) < 120
+
+
 def _sane_placement(wp):
     """Make sure a saved placement brings the window back where the user can see it. A window minimized while it was
     parked keeps an off-screen "normal" position, which Chromium clamps to a sliver on the left edge: saving that as
@@ -2349,6 +2360,8 @@ class FocusGuard:
         self._switch_click_t = -9.0  # when the user last pressed the mouse on the taskbar or a thumbnail
         self._user_min_t = 0.0     # when the user last minimized the window they had in front
         self.done_grace = False    # True only during the short post-done() tail, NEVER between active steps
+        self._stray = None         # (hwnd, when to look, give up at): browser window that came up maybe out of view
+        self.on_stray = None       # on_stray(hwnd): the user picked a window that shows only a sliver
         self.on_summon = None      # on_summon(hwnd): the user picked a parked window (server unparks it)
         self.on_minimize = None    # on_minimize(hwnd): the user minimized a driven window (server ghosts it)
         self.on_reveal = None      # on_reveal(hwnd): the user minimized/moved/closed covering window (reveal shielded ghosts)
@@ -2441,13 +2454,19 @@ class FocusGuard:
         if not self._gil_held:
             _fast_gil(True)
             self._gil_held = True
-        if (self.user or self.target) and not (self.thread and self.thread.is_alive()):
-            self.ready.clear()
-            self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-focus")
-            self.thread.start()
+        if (self.user or self.target) and self.watch():
             self.ready.wait(1)
         elif self.tid:
             _mu.PostThreadMessageW(self.tid, 0x0400, 0, 0)  # WM_USER: wake the loop so it starts polling
+
+    def watch(self):
+        """Start the guard's thread. It sleeps until a window comes to the front. True when it was not running."""
+        if self.thread and self.thread.is_alive():
+            return False
+        self.ready.clear()
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-focus")
+        self.thread.start()
+        return True
 
     def disarm(self, grace=30.0, done=False):
         """A run ended: keep watching while the agent thinks between steps (Chromium activates itself seconds
@@ -2466,6 +2485,10 @@ class FocusGuard:
                                f"until={round(self.until - time.monotonic(), 1)} driven={sorted(self.hwnds)}"))
         if self._busy:  # reclaiming pumps messages: a nested foreground event is the one we caused
             return
+        try:
+            self._note_stray(hwnd)
+        except Exception:
+            pass
         if self.user:
             fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
             if fg and (fg == self.user or _u32.GetAncestor(fg, 3) == self.user):
@@ -2663,6 +2686,37 @@ class FocusGuard:
                 pass
         return (now - self._lbtn_t) < 0.6
 
+    def _note_stray(self, h):
+        """A browser window came to the front: look at it again in a moment, in case it shows only a sliver. The wait
+        lets a session give the foreground back first when the window came up because of an agent."""
+        if not h or not self.on_stray or inputs.consent or inputs.user_idle() >= PICK_IDLE:
+            return
+        root = _u32.GetAncestor(h, 3) or h
+        if self._stray and self._stray[0] == root:
+            return
+        if (not _class_name(root).startswith("Chrome_WidgetWin_") or not (_u32.IsIconic(root) or _is_stray(root))
+                or _exe(_pid(root)).lower() not in BROWSERS):
+            return
+        due = time.monotonic() + (0.1 if self._picked(self.prev) or self._kbd_switched() else 0.35)
+        self._stray = (root, due, due + 1.0)
+
+    def _check_stray(self, now):
+        root, due, end = self._stray
+        fg = _u32.GetForegroundWindow()
+        if not fg or (_u32.GetAncestor(fg, 3) or fg) != root:
+            if fg or now > end:
+                self._stray = None
+            return
+        if now < due:
+            return
+        if _is_stray(root):
+            self._stray = None
+            _tell_picked(root)
+            self.trace.append((round(now, 3), root, "user picked a window that was almost off-screen"))
+            self.on_stray(root)
+        elif now > end or not _u32.IsIconic(root):
+            self._stray = None
+
     def _hand_over(self, root, why):
         self.hwnds.discard(root)
         self.user = root
@@ -2835,10 +2889,6 @@ class FocusGuard:
         hook = _mu.SetWinEventHook(0x0003, 0x0003, None, self._proc, 0, 0, 0x0000)  # FOREGROUND; OUTOFCONTEXT: our own calls count too
         min_hook = _mu.SetWinEventHook(0x0016, 0x0016, None, self._min_proc, 0, 0, 0x0000)  # EVENT_SYSTEM_MINIMIZESTART
         move_hook = _mu.SetWinEventHook(0x000B, 0x000B, None, self._move_proc, 0, 0, 0x0000)  # EVENT_SYSTEM_MOVESIZEEND
-        for vk in (0x87, 0x86, 0x84, 0x83, 0x82, 0x81, 0x80):  # F24, F23, F21..F17 (skip F22): supports multiple sessions
-            if _u32.RegisterHotKey(None, 0x5A00 + vk, 0x4000, vk):  # MOD_NOREPEAT, thread hotkey
-                self.hk_vk = vk
-                break
         # a driven window whose bid for the front was refused flashes its taskbar button for seconds: a hidden,
         # never shown window hears the shell's HSHELL_FLASH and stops it at once
         shell_msg = _mu.RegisterWindowMessageW("SHELLHOOK")
@@ -2850,6 +2900,11 @@ class FocusGuard:
         try:
             while True:
                 armed = (bool(self.user) or bool(self._live_hwnds())) and time.monotonic() <= self.until
+                if armed and not self.hk_vk:  # only sessions that work take one: there are few
+                    for vk in (0x87, 0x86, 0x84, 0x83, 0x82, 0x81, 0x80):  # F24, F23, F21..F17 (skip F22)
+                        if _u32.RegisterHotKey(None, 0x5A00 + vk, 0x4000, vk):  # MOD_NOREPEAT, thread hotkey
+                            self.hk_vk = vk
+                            break
                 if armed != blocking:
                     # Chromium (Chrome, Edge, Brave, Electron apps) brings itself to the front past Windows' focus
                     # lock with a hotkey it sends itself (ForegroundHelper: RegisterHotKey F22 + SendInput F22).
@@ -2862,7 +2917,7 @@ class FocusGuard:
                         blocking = False
                 d0 = self.desk() if callable(self.desk) else self.desk
                 parked = bool(getattr(d0, "ghosts", None))  # between tasks: still notice a click on the taskbar
-                wait_ms = (15 if self.until == float("inf") else 50) if armed else 50 if parked else 0xFFFFFFFF
+                wait_ms = (15 if self.until == float("inf") else 50) if armed else 50 if parked or self._stray else 0xFFFFFFFF
                 _u32.MsgWaitForMultipleObjects(0, None, False, wait_ms, 0x04FF)  # QS_ALLINPUT
                 while _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE (also runs WinEvents)
                     if msg.message == 0x0012:  # WM_QUIT
@@ -2875,6 +2930,11 @@ class FocusGuard:
                         continue
                     _u32.TranslateMessage(ctypes.byref(msg))
                     _u32.DispatchMessageW(ctypes.byref(msg))
+                if self._stray:
+                    try:
+                        self._check_stray(time.monotonic())
+                    except Exception:
+                        self._stray = None
                 if parked and not armed and getattr(_u32, "GetAsyncKeyState", lambda _: 0)(0x01) & 0x8000:
                     self._note_click(time.monotonic())
                 if armed and not self._busy:
@@ -3925,14 +3985,23 @@ class Desk:
                 if not _u32.GetWindowRect(h, ctypes.byref(r)):
                     continue
                 rows.append((h, nm, (r.left, r.top, r.right, r.bottom)))
+        listed, popups = {row[0] for row in rows}, {}
+        for h, nm, _ in rows:
+            main = _popup_owner(h)
+            if main in listed:  # a browser's bubble is part of its window, not one more window
+                popups.setdefault(main, []).append((h, nm))
+        bubbles = {h for own in popups.values() for h, _ in own}
         for h, nm, (rl, rt, rr, rb) in rows:
+            if h in bubbles:
+                continue
             st = ("background (ghost)" if h in occ
                   else "min (ghost)" if h in self.ghosts else "min" if _u32.IsIconic(h)
                   else "max" if _u32.IsZoomed(h) else "normal")
             other = self._other_session(h)
             peer = (f' [{"busy" if other["state"] == "busy" else "in use by"} pid={other["pid"]}]' if other else "")
             out.append(f'hwnd={h} "{_clip(nm)}" exe={_exe(_pid(h))} '
-                       f'[{rl},{rt},{rr},{rb}] {st}{" foreground" if h == fg else ""}{peer}')
+                       f'[{rl},{rt},{rr},{rb}] {st}{" foreground" if h == fg else ""}{peer}'
+                       + "".join(f' popup: "{_clip(p)}"' for _, p in popups.get(h, ())))
         return "\n".join(out)
 
     def mark(self):

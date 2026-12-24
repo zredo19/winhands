@@ -5857,3 +5857,107 @@ def test_between_tasks_a_parked_window_never_keeps_the_foreground(monkeypatch):
     g.prev = 0
     g.check(9)
     assert gave == [78]                                                  # nothing parked: not our business
+
+
+# --- windows Chromium opened almost off-screen, next to a parked one ---
+
+SLIVER = (-3804, 13, -1882, 1034)                                        # seen live: 38 px at the side of a monitor
+
+
+def _stray_guard(monkeypatch, rect=SLIVER, idle=0.05, switcher=True):
+    """Two monitors, browser window 5 at `rect` with bubble 6; nobody parked it."""
+    from types import SimpleNamespace
+    from winhands import uia
+    rects, state = {5: rect, 6: (-1900, 50, -1500, 200)}, {"fg": 5, "iconic": set(), "idle": idle}
+
+    def get_rect(h, r):
+        r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = rects[h]
+        return 1
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: 5 if f == 3 and h == 6 else h, GetWindowRect=get_rect, IsWindow=lambda h: 1,
+        IsWindowVisible=lambda h: 1, IsIconic=lambda h: h in state["iconic"],
+        GetForegroundWindow=lambda: state["fg"]))
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_pid", lambda h: 500)
+    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(uia, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(uia, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(uia, "_screen_area", lambda r: (-1920, 0, 0, 1032) if r[0] < 0 else (0, 0, 1920, 1032))
+    monkeypatch.setattr(uia, "_tell_picked", lambda h: None)
+    monkeypatch.setattr(uia.inputs, "user_idle", lambda: state["idle"])
+    monkeypatch.setattr(uia.inputs, "consent", False)
+    g = uia.FocusGuard(None)
+    monkeypatch.setattr(g, "_picked", lambda prev: switcher)
+    monkeypatch.setattr(g, "_kbd_switched", lambda: False)
+    shown = []
+    g.on_stray = shown.append
+    return g, shown, state, rects
+
+
+def test_picking_a_window_that_shows_only_a_sliver_brings_it_on_screen(monkeypatch):
+    from winhands import uia
+    for h in (5, 6):                                                     # Windows may activate its bubble instead
+        g, shown, state, _ = _stray_guard(monkeypatch)
+        state["fg"] = h
+        g._event(0, 3, h, 0, 0, 0, 0)                                    # no task running, nothing parked
+        g._check_stray(uia.time.monotonic() + 0.2)
+        assert shown == [5] and g._stray is None
+
+
+def test_picking_a_minimized_sliver_waits_for_the_restore(monkeypatch):
+    from winhands import uia
+    g, shown, state, _ = _stray_guard(monkeypatch)
+    state["iconic"] = {5}
+    g._event(0, 3, 5, 0, 0, 0, 0)
+    now = uia.time.monotonic()
+    g._check_stray(now + 0.2)
+    assert shown == [] and g._stray
+    state["iconic"] = set()
+    g._check_stray(now + 0.3)
+    assert shown == [5]
+
+
+def test_a_sliver_an_agent_opened_is_not_put_over_the_users_screen(monkeypatch):
+    from winhands import uia
+    g, shown, state, _ = _stray_guard(monkeypatch, switcher=False)       # the user is typing somewhere else
+    g._event(0, 3, 5, 0, 0, 0, 0)
+    now = uia.time.monotonic()
+    g._check_stray(now + 0.2)
+    assert shown == [] and g._stray                                      # time for its session to give the screen back
+    state["fg"] = 77
+    g._check_stray(now + 0.4)
+    assert shown == [] and g._stray is None
+    state["idle"] = 9.0                                                  # nobody at the PC: nobody picked it
+    g._event(0, 3, 5, 0, 0, 0, 0)
+    assert g._stray is None
+
+
+def test_only_a_sliver_of_a_browser_counts_as_out_of_view(monkeypatch):
+    from winhands import uia
+    for rect, stray in ((SLIVER, True), ((-3779, 38, -1852, 1063), True), ((1880, 0, 3800, 1000), True),
+                        ((-16000, 0, -14080, 1000), False), ((1919, 0, 3839, 1000), False),
+                        ((-2600, 0, -900, 1000), False), ((-1929, -9, 9, 1029), False), ((75, 25, 1825, 1000), False)):
+        g, shown, state, _ = _stray_guard(monkeypatch, rect=rect)
+        assert uia._is_stray(5) is stray, rect
+    g, shown, state, _ = _stray_guard(monkeypatch)
+    monkeypatch.setattr(uia, "_exe", lambda pid: "spotify.exe")
+    g._event(0, 3, 5, 0, 0, 0, 0)
+    assert g._stray is None
+
+
+def test_browser_bubble_is_listed_with_its_window_not_as_one_more(monkeypatch):
+    from winhands import uia
+    d, rects, log = _popup_desk(monkeypatch)
+    titles = {1: "Power Apps - Brave", 2: "Restore pages?", 77: "Notes"}
+    uia._u32.IsZoomed = lambda h: 0
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [2, 1, 77])
+    monkeypatch.setattr(uia, "_title", titles.get)
+    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(d, "check_ghosts", lambda: None)
+    monkeypatch.setattr(d, "_other_session", lambda h: None)
+    d.ghosts, d.hidden = {}, set()
+    lines = d.windows().splitlines()
+    assert [x.split()[0] for x in lines] == ["hwnd=1", "hwnd=77"]
+    assert lines[0].endswith('popup: "Restore pages?"') and "popup" not in lines[1]
+    d.hidden = {1}                                                       # its window is not listed: keep the bubble
+    assert [x.split()[0] for x in d.windows().splitlines()] == ["hwnd=2", "hwnd=77"]

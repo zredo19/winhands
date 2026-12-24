@@ -818,6 +818,13 @@ def _has_bg(d):
     return bool(d and getattr(d, "has_bg_state", lambda: bool(getattr(d, "ghosts", None)))())
 
 
+def _show_stray(h):
+    """The user picked a browser window that showed only a sliver at the side of the screen."""
+    d = state.get("desk")
+    if d and h not in d.ghosts:
+        d.show_on_screen(h)
+
+
 def _unpark_picked(h):
     """The user picked a parked or background-driven window (taskbar / Alt+Tab / exposed click):
     restore on screen, unpark its dialogs, and never fight or rip its tab back."""
@@ -889,6 +896,7 @@ def _ghost_minimized(h):
 
 GHOST_EXEC = ThreadPoolExecutor(1, thread_name_prefix="winhands-ghost")
 FOCUS.on_summon = lambda h: GHOST_EXEC.submit(_unpark_picked, h)
+FOCUS.on_stray = lambda h: GHOST_EXEC.submit(_show_stray, h)
 FOCUS.on_minimize = lambda h: GHOST_EXEC.submit(_ghost_minimized, h)
 FOCUS.on_reveal = lambda h: GHOST_EXEC.submit(_reveal_unoccluded, h)
 FOCUS.on_background = lambda h: GHOST_EXEC.submit(_keep_bg_awake, h)
@@ -1325,6 +1333,7 @@ def main():
             inputs.on_move = lambda x, y: _cursor_move(ov, x, y)
             inputs.on_click = lambda btn: None if state.get("overlay_off") else ov.click()
             EXEC.submit(lambda: state["desk"].hidden.update(ov.windows))
+    FOCUS.watch()  # from the start: a window left almost off-screen by an earlier session can be picked too
     mcp.run()
 
 
