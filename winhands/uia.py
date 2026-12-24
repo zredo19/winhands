@@ -2866,6 +2866,9 @@ class FocusGuard:
     def _give_back(self, h):
         u = self.user
         now = time.monotonic()
+        if _parked_far(u):  # a session parked it meanwhile: the user is not looking at it
+            self.user = 0
+            return
         self.gave = [t for t in self.gave if now - t < 2] + [now]
         if len(self.gave) > 6:
             self.trace.append((round(now, 3), h, "too many"))
@@ -3028,8 +3031,9 @@ def _may_take_front():
 
 
 def _user_window(h):
-    """A window the user has in front and would miss: not nothing, not the desktop or the taskbar."""
-    return bool(h) and _u32.IsWindowVisible(h) and _class_name(h) not in SHELL_CLASSES
+    """A window the user has in front and would miss: not nothing, not the desktop or the taskbar, and not one that a
+    session parked off-screen (each session gave the front back to a different hidden window, and they fought)."""
+    return bool(h) and _u32.IsWindowVisible(h) and _class_name(h) not in SHELL_CLASSES and not _parked_far(h)
 
 
 def _give_foreground(h):
