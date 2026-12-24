@@ -392,48 +392,84 @@ def _lost_focus(root):
         return False
 
 
-def _tell_active(root, quiet=False):
-    """WM_ACTIVATE(WA_ACTIVE) to a Chromium window. Windows' own answer to it is SetFocus, and that takes the front from
-    another window of the same thread: the user's own window of that browser. quiet: marked disabled for that moment,
-    the window hears it but gets no Win32 focus. Enough for the mouse; letters do need the focus."""
-    if quiet and not getattr(_u32, "IsHungAppWindow", lambda _: 0)(root):
+def _beside_front(root, fg=None):
+    """True when the window in front is another window of root's own UI thread: the user's window of that browser."""
+    try:
+        fg = fg or _u32.GetForegroundWindow()
+        if not fg or fg == root:
+            return False
+        t = _u32.GetWindowThreadProcessId(root, None)
+        return bool(t and _u32.GetWindowThreadProcessId(fg, None) == t)
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def _as_child(root):
+    """Windows never activates a child window. Hearing it is active, or a click, makes a Chromium window come to the
+    front, and beside the user's own window of that browser nothing stops it (same thread, same process: disabled or
+    hidden it still came, measured). Marked WS_CHILD for the few ms it takes to handle the message, it cannot."""
+    try:
         style = _u32.GetWindowLongW(root, -16)  # GWL_STYLE
-        if not style & 0x08000000:  # WS_DISABLED
-            try:
-                _u32.SetWindowLongW(root, -16, style | 0x08000000)
-                _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)
-            finally:
-                _u32.SetWindowLongW(root, -16, _u32.GetWindowLongW(root, -16) & ~0x08000000)
-            return
+    except Exception:
+        style = 0x40000000  # best effort: the message still goes
+    if style & 0x40000000:
+        yield
+        return
+    try:
+        _u32.SetWindowLongW(root, -16, style | 0x40000000)
+        yield
+    finally:
+        _u32.SetWindowLongW(root, -16, _u32.GetWindowLongW(root, -16) & ~0x40000000)
+
+
+def _tell_active(root, beside=False):
+    """WM_ACTIVATE(WA_ACTIVE) to a Chromium window. beside: the user's own window of that browser is in front and must
+    stay there. The page still takes posted clicks and letters: they go to its window, not to the Win32 focus."""
+    if beside and not getattr(_u32, "IsHungAppWindow", lambda _: 0)(root):
+        with _as_child(root):
+            _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)
+        return
     _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)  # WM_ACTIVATE WA_ACTIVE, SMTO_ABORTIFHUNG
 
 
-def _page_focus(h, force=False, mouse=False):
+def _beside_root(ch):
+    """Top window of a Chromium window that works beside the user's window of the same browser, else 0."""
+    try:
+        root = _u32.GetAncestor(ch, 2) or ch
+        return root if _class_name(root).startswith("Chrome_WidgetWin_") and _beside_front(root) else 0
+    except Exception:
+        return 0  # best effort: the input still goes
+
+
+def _press(ch, msg, mk, lp):
+    """Post a mouse button down. Beside the user's window of the same browser: sent, so the window handles it while it
+    cannot take the front. Only the button down: what the button up opens needs its real owner window."""
+    root = _beside_root(ch)
+    if root and not getattr(_u32, "IsHungAppWindow", lambda _: 0)(root):
+        with _as_child(root):
+            _u32.SendMessageTimeoutW(ch, msg, mk, lp, 0x0002, 300, None)
+        return
+    _u32.PostMessageW(ch, msg, mk, lp)
+
+
+def _page_focus(h, force=False):
     """Chromium (Chrome, Edge, Brave, Electron apps) hands keys to the page only while it believes its window is
     active, and a click on an inactive window makes it try to jump to the front. WM_ACTIVATE(WA_ACTIVE) sent to the
     window itself (the real foreground is untouched) gives the page its keyboard focus back and the click no
     reason to jump up. Re-arms whenever another window on the same UI thread (e.g. user's Chrome) is in front,
-    or the foreground window / user input tick changed since the last activation.
-    mouse: only a click or a move follows, which must not take the front from the user's window of that browser."""
+    or the foreground window / user input tick changed since the last activation."""
     try:
         root = _u32.GetAncestor(h, 2) or h  # GA_ROOT
         fg = _u32.GetForegroundWindow()
         if not _class_name(root).startswith("Chrome_WidgetWin_") or fg == root:
             return
         tick = _last_input_tick()
-        same_tid = False
-        if fg and fg != root:
-            get_tid = getattr(_u32, "GetWindowThreadProcessId", None)
-            if get_tid is not None:
-                try:
-                    t_r = get_tid(root, None)
-                    same_tid = bool(t_r and get_tid(fg, None) == t_r)
-                except Exception:
-                    same_tid = False
+        same_tid = _beside_front(root, fg)
         if (not force and root in fake_active and not same_tid and _fake_active_state.get(root) == (fg, tick)
                 and not _lost_focus(root)):
             return
-        _tell_active(root, quiet=mouse and same_tid)
+        _tell_active(root, beside=same_tid)
         fake_active.add(root)
         _fake_active_state[root] = (fg, tick)
     except Exception:
@@ -442,23 +478,15 @@ def _page_focus(h, force=False, mouse=False):
 
 def _keep_page_focus(h):
     """Between two letters: another window took the focus meanwhile, and the page would drop the rest of the text.
-    With the user's own window of that browser in front, the focus is only taken back when it is gone, and once they
-    stop typing: both windows share one keyboard focus."""
+    With the user's own window of that browser in front the Win32 focus is theirs: the page only has to hear again
+    that it is active when the window in front has changed."""
     try:
         root = _u32.GetAncestor(h, 2) or h
         fg = _u32.GetForegroundWindow()
-        shared = bool(fg) and fg != root and (_u32.GetWindowThreadProcessId(fg, None)
-                                              == _u32.GetWindowThreadProcessId(root, None))
-    except Exception:
-        shared = False
-    if shared:
-        if not _lost_focus(root):
+        if _beside_front(root, fg) and root in fake_active and (_fake_active_state.get(root) or (0,))[0] == fg:
             return
-        end = time.monotonic() + 2.0
-        while user_idle() < 0.4 and time.monotonic() < end:
-            if check:
-                check()
-            time.sleep(0.03)
+    except Exception:
+        pass
     _page_focus(h)
 
 
@@ -553,14 +581,14 @@ def vmove(x, y, hwnd=None, mk=0):
     last_v_hwnd[0] = h or 0
     notify_move(x, y)
     if h:
-        _page_focus(h, mouse=True)
+        _page_focus(h)
         ch = _child_target(h, x, y)
         _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, x, y))
 
 
-def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
+def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None, activate=True):
     """Click at screen (x, y) using the agent's own virtual cursor (PostMessageW: zero focus steal,
-    never moves the user's physical mouse)."""
+    never moves the user's physical mouse). activate=False: an open list closes when it hears it is active."""
     if check:
         check()
     _mark_action()
@@ -570,21 +598,25 @@ def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
     if not h:
         return
     with _ui_turn(h):
-        _click_at(h, x, y, btn, count, hold)
+        _click_at(h, x, y, btn, count, hold, activate)
 
 
-def _click_at(h, x, y, btn, count, hold):
-    _page_focus(h, mouse=True)
+def _click_at(h, x, y, btn, count, hold, activate=True):
+    if activate:
+        _page_focus(h)
     ch = _child_target(h, x, y)
     lp = _client_lp(ch, x, y)
     down_m, up_m, dbl_m, mk = VBTN[btn]
     _u32.PostMessageW(ch, 0x0200, 0, lp)
     for i in range(count):
         notify_click(x, y, btn)
-        _u32.PostMessageW(ch, dbl_m if (i == 1 and count == 2) else down_m, mk, lp)
+        _press(ch, dbl_m if (i == 1 and count == 2) else down_m, mk, lp)
         if hold:
             sleep(hold)
-        _u32.PostMessageW(ch, up_m, 0, lp)
+        if i < count - 1 and _beside_root(ch):
+            _u32.SendMessageTimeoutW(ch, up_m, 0, lp, 0x0002, 300, None)  # the next, sent, would overtake a posted one
+        else:
+            _u32.PostMessageW(ch, up_m, 0, lp)
         if i < count - 1:
             sleep(0.03)
 
@@ -627,13 +659,13 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     h = _resolve_hwnd_at(x0, y0, hwnd)
     last_v_hwnd[0] = h or 0
     if h:
-        _page_focus(h, mouse=True)
+        _page_focus(h)
     ch = _child_target(h, x0, y0) if h else None
     down_m, up_m, _, mk = VBTN[btn]
     vmove(x0, y0, hwnd=h)
     notify_click(x0, y0, btn)
     if ch:
-        _u32.PostMessageW(ch, down_m, mk, _client_lp(ch, x0, y0))
+        _press(ch, down_m, mk, _client_lp(ch, x0, y0))
     try:
         dt = duration / max(1, len(pts) - 1)
         for px, py in pts[1:]:
@@ -694,7 +726,7 @@ def _deliver(ch, msg, wp, lp, what):
                                 "may still arrive late; observe() and check the field before going on")
 
 
-def vkey(spec, times=1, hwnd=None):
+def vkey(spec, times=1, hwnd=None, activate=True):
     """Send key or shortcut ('enter', 'ctrl+t', 'ctrl+w', 'pgdn', etc.) directly to the target window
     in the background via PostMessageW (+ AttachThreadInput/SetKeyboardState for modifiers)."""
     if check:
@@ -704,11 +736,12 @@ def vkey(spec, times=1, hwnd=None):
     if not h:
         return
     with _ui_turn(h):
-        _vkey_at(h, spec, times)
+        _vkey_at(h, spec, times, activate)
 
 
-def _vkey_at(h, spec, times):
-    _page_focus(h)
+def _vkey_at(h, spec, times, activate=True):
+    if activate:
+        _page_focus(h)
     parts = [p.strip() for p in spec.split("+")] if isinstance(spec, str) else [spec]
     mods, main_k = parts[:-1], parts[-1]
     if not mods and isinstance(main_k, str) and main_k.lower() in ("enter", "return") and _class_name(h) == "#32770":
