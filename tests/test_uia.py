@@ -4862,6 +4862,7 @@ def test_set_value_replaces_type_passes_retry_rec_and_paste_handles_double_timeo
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
     d._focus_edit = lambda r, lv, h: True
     d.paste = lambda text, **kw: paste_calls.append((text, kw))
+    d._holds_all = lambda h, text: True
     d.resolve = lambda: SimpleNamespace(NativeWindowHandle=9)
 
     d.set_value(10, "If(a; 1; 2)\nSet(x; 3)")
@@ -5643,3 +5644,15 @@ def test_combo_box_focus_counts_when_its_inner_field_has_it():
     d._ctl = lambda rec: rec["el"]
     assert d._wait_focus({"role": "combo box", "el": el(False, el(False, el(True)))}, timeout=0.05) is True
     assert d._wait_focus({"role": "combo box", "el": el(False, el(False))}, timeout=0.05) is False
+
+
+def test_a_code_editor_view_with_an_ellipsis_is_part_of_the_text():
+    from winhands.uia import field_holds, shows_part_of
+    lines = [f"Set(var{i}; {i});" for i in range(200)]
+    full = "\n".join(lines)
+    view = "\n".join(lines[:10]) + "\u2026" + "\n".join(lines[-10:])         # Monaco with everything selected
+    assert shows_part_of(view, full) and shows_part_of(view[:450], full) and field_holds(view[:450], full)
+    assert not shows_part_of(view, lines[0])                              # only one line was copied: still an error
+    assert not shows_part_of("vieja\u2026" + lines[-1], full)
+    assert not shows_part_of(lines[5] + "\u2026" + lines[2], full)         # out of order
+    assert shows_part_of('Text: "a\u2026b"', 'Text: "a\u2026b"; Otro: 1')     # an ellipsis of the formula itself

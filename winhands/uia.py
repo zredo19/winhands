@@ -86,6 +86,18 @@ def _squash(t):
     return re.sub(r"[\s\u200b\ufeff\ufffc]+", "", t)
 
 
+def shows_part_of(shown, full):
+    """Is what a field shows a view of `full`? Code editors expose only some lines, and with everything selected the
+    first and the last ones joined by an ellipsis: every piece must be there, in order."""
+    text, at = _squash(full), 0
+    for piece in _squash(shown).split("\u2026"):
+        i = text.find(piece, at)
+        if i < 0:
+            return False
+        at = i + len(piece)
+    return True
+
+
 def field_holds(got, want):
     """Does a field showing `got` hold the text we wrote? True / False / None (cannot tell).
     A page may add separators of its own (1234567 -> 1.234.567) but never lose or keep other characters.
@@ -94,7 +106,7 @@ def field_holds(got, want):
     if g == w:
         return True
     if "\n" in want or len(want) >= UIA_VALUE_CAP:
-        return g in w if g else None
+        return (g in w or shows_part_of(got, want)) if g else None
     if not w or not g:
         return False
     rest, extra = iter(g), []
@@ -5163,14 +5175,14 @@ class Desk:
                 is_field = rec is not None and rec.get("role") in ("edit", "combo box")
                 shown = self._read_value(rec) if is_field else None
                 for wait in (0.4, 0.9):  # a busy editor had not selected everything yet: only one line was copied
-                    if got is None or not shown or _squash(shown[:UIA_VALUE_CAP]) in _squash(got):
+                    if got is None or not shown or shows_part_of(shown[:UIA_VALUE_CAP], got):
                         break
                     inputs.fake_active.discard(h)
                     _focus_target()
                     got = _grab_once(wait) or got
                     shown = self._read_value(rec)
                 if got is not None:
-                    if shown and _squash(shown[:UIA_VALUE_CAP]) not in _squash(got):
+                    if shown and not shows_part_of(shown[:UIA_VALUE_CAP], got):
                         raise RuntimeError(f"copy read text that is not in {rec['role']} {_clip(rec.get('name') or '')!r} "
                                            f"(it shows {_clip(shown)!r}): click the field and try again")
                     return got
