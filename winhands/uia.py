@@ -5426,20 +5426,22 @@ class Desk:
                 is_field = rec is not None and rec.get("role") in ("edit", "combo box")
                 shown = self._read_value(rec) if is_field else None
                 for wait in (0.4, 0.9):  # a busy editor had not selected everything yet: only one line was copied
-                    if got is None or not shown or shows_part_of(shown[:UIA_VALUE_CAP], got):
+                    if got is None or not shown or shows_part_of(shown, got):
                         break
                     inputs.fake_active.discard(h)
                     _focus_target()
                     got = _grab_once(wait) or got
                     shown = self._read_value(rec)
                 if got is not None:
-                    if shown and not shows_part_of(shown[:UIA_VALUE_CAP], got):
+                    if shown and not shows_part_of(shown, got):
                         raise RuntimeError(f"copy read text that is not in {rec['role']} {_clip(rec.get('name') or '')!r} "
                                            f"(it shows {_clip(shown)!r}): click the field and try again")
                     return got
-                if is_field and len(shown or rec.get("value") or "") >= UIA_VALUE_CAP:
-                    raise RuntimeError("copy got no answer from the page, and its accessible value is cut at 500 "
-                                       "characters: try again")
+                part = (shown or rec.get("value") or "") if is_field else ""
+                if len(part) >= UIA_VALUE_CAP or "\n" in part.strip() or "\u2026" in part:
+                    # a code editor only shows the lines around the cursor: never pass them off as the whole text
+                    raise RuntimeError("copy got no answer from the page, and its accessible value may be only a part "
+                                       "of the text: try again")
                 return "" if is_doc else (shown or rec.get("value", "")) if rec else ""
             finally:
                 try:

@@ -5658,6 +5658,58 @@ def test_a_code_editor_view_with_an_ellipsis_is_part_of_the_text():
     assert shows_part_of('Text: "a\u2026b"', 'Text: "a\u2026b"; Otro: 1')     # an ellipsis of the formula itself
 
 
+def _long_editor(monkeypatch, copied, shown):
+    """A focused code editor: Ctrl+C puts `copied` in the clipboard (None: the page does not answer) and its
+    accessible value is `shown`."""
+    from types import SimpleNamespace
+    from winhands import uia
+    clip = ["user_clip"]
+    now = [0.0]
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia, "_clip_get", lambda: clip[0])
+    monkeypatch.setattr(uia, "_clip_set", lambda s: clip.__setitem__(0, s))
+    monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **kw: None)
+    monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: clip.__setitem__(0, copied)
+                        if spec == "ctrl+c" and copied is not None else None)
+    monkeypatch.setattr(uia.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
+    d = object.__new__(uia.Desk)
+    d.stop = lambda: None
+    rec = {"hwnd": 9, "role": "edit", "name": "Power Fx", "value": shown, "rect": (467, 260, 1798, 400)}
+    d._id = lambda i, name, role: 72
+    d._checked = lambda i: (rec, {"role": "edit", "name": "Power Fx", "rect": rec["rect"]})
+    d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=True, GetValuePattern=lambda: SimpleNamespace(Value=shown))
+    return d, clip
+
+
+def _formula():
+    full = "\n".join(f"Set(var{i}; 'ID PMO' + {i * 7});;" for i in range(1200))
+    return full, full[:479] + "\u2026" + full[-344:]    # as measured in Power Apps Studio with everything selected
+
+
+def test_copy_of_a_long_formula_must_reach_the_end_the_editor_shows(monkeypatch):
+    import pytest
+    full, view = _formula()
+    d, clip = _long_editor(monkeypatch, full.replace("\n", "\r\n"), view)
+    assert d.copy(72) == full.replace("\n", "\r\n") and clip[0] == "user_clip"
+    d, clip = _long_editor(monkeypatch, full[:20000], view)               # the beginning is right, the end is missing
+    with pytest.raises(RuntimeError, match="copy read text that is not in"):
+        d.copy(72)
+    assert clip[0] == "user_clip"
+
+
+def test_copy_never_returns_the_visible_lines_as_the_whole_text(monkeypatch):
+    import pytest
+    full, _ = _formula()
+    for shown in (full[-344:], full[:100] + "\u2026" + full[-100:]):       # both under the 500-character limit
+        d, clip = _long_editor(monkeypatch, None, shown)
+        with pytest.raises(RuntimeError, match="copy got no answer"):
+            d.copy(72)
+        assert clip[0] == "user_clip"
+    assert _long_editor(monkeypatch, None, "RGBA(0;0;0;0)")[0].copy(72) == "RGBA(0;0;0;0)"
+    assert _long_editor(monkeypatch, None, "")[0].copy(72) == ""
+
+
 # --- popups of a browser winhands works on (bubbles like "Restore pages?", menus) never show over the user's screen ---
 
 def _popup_desk(monkeypatch, fg=77):
