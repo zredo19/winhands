@@ -56,3 +56,71 @@ def test_the_users_own_window_still_gets_the_front_back(monkeypatch):
         now["front"] = h
         g.check(h)
         assert gave[-1] == USER and now["front"] == USER and g.user == USER
+
+
+def _minimize(monkeypatch, *hwnds):
+    away = set(hwnds)
+    monkeypatch.setattr(uia._u32, "IsIconic", lambda h: h in away)
+    return away
+
+
+def test_a_minimized_window_that_holds_the_front_is_not_the_users(monkeypatch):
+    """A session minimized its idle window while it had the front: the next one took it for the user's."""
+    g, gave, now = _guard(monkeypatch, front=USER)
+    away = _minimize(monkeypatch, USER)
+    g.arm()
+    assert g.user == 0 and g._retry_t > 0  # it may be on its way up: look again
+    g.check(USER)
+    assert g.user == 0
+    away.clear()  # the user did bring it up
+    g.check(USER)
+    assert g.user == USER
+
+
+def test_the_front_is_not_given_back_to_a_window_minimized_meanwhile(monkeypatch):
+    g, gave, now = _guard(monkeypatch, front=MINE)
+    _minimize(monkeypatch, USER)
+    g.user, g.hwnds = USER, {MINE}
+    g.arm()  # its own window is in front when the step starts
+    assert gave == [] and g.user == 0
+
+
+def _with_bubble(monkeypatch, front):
+    g, gave, now = _guard(monkeypatch, front)
+    monkeypatch.setitem(LEFT, BUBBLE, -16000)
+    monkeypatch.setattr(uia._u32, "GetAncestor", lambda h, f: MINE if h == BUBBLE else h)
+    monkeypatch.setattr(uia, "_pid", lambda h: {USER: 100, OTHERS: 600}.get(h, 500))
+    return g, gave, now
+
+
+BUBBLE = 91  # a browser bubble of this session's window
+
+
+def test_the_front_goes_back_once_the_bubble_closes_and_only_once(monkeypatch):
+    g, gave, now = _with_bubble(monkeypatch, front=OTHERS)
+    g.arm()
+    now["front"] = BUBBLE
+    g.check(BUBBLE)
+    assert gave == []  # open: Chromium closes a bubble that loses the front
+    now["front"] = MINE
+    g.check(MINE)  # closed: Windows activates its owner
+    assert gave == [OTHERS]
+    now["front"] = MINE
+    g.check(MINE)  # not after a bubble: two sessions would fight over the front
+    assert gave == [OTHERS]
+
+
+def test_a_bubble_over_a_window_the_user_sees_gives_the_front_back_at_once(monkeypatch):
+    g, gave, now = _with_bubble(monkeypatch, front=USER)
+    g.arm()
+    now["front"] = BUBBLE
+    g.check(BUBBLE)
+    assert gave == [USER] and g.user == USER
+
+
+def test_the_guard_runs_from_the_first_step_with_nobody_in_front(monkeypatch):
+    g, gave, now = _guard(monkeypatch, front=OTHERS)
+    started = []
+    monkeypatch.setattr(g, "watch", lambda: started.append(1))
+    g.arm()
+    assert g.user == 0 and started

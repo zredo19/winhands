@@ -2391,6 +2391,8 @@ class FocusGuard:
         self._user_min_t = 0.0     # when the user last minimized the window they had in front
         self.done_grace = False    # True only during the short post-done() tail, NEVER between active steps
         self._retry_t = 0.0        # when to try again to give the front back (0: nothing pending)
+        self._outside = 0          # last window in front that this session does not drive
+        self._lent = 0             # hidden window that had the front when a bubble of a driven window took it
         self._stray = None         # (hwnd, when to look, give up at): browser window that came up maybe out of view
         self.on_stray = None       # on_stray(hwnd): the user picked a window that shows only a sliver
         self.on_summon = None      # on_summon(hwnd): the user picked a parked window (server unparks it)
@@ -2481,11 +2483,13 @@ class FocusGuard:
             if self.user and _u32.IsWindow(self.user):
                 self._give_back(fg)
         else:
-            self.user = fg if _user_window(fg) else 0
+            self._outside = fg
+            if not self._follow(fg):
+                self.user = 0
         if not self._gil_held:
             _fast_gil(True)
             self._gil_held = True
-        if (self.user or self.target) and self.watch():
+        if (self.user or self.target or fg) and self.watch():
             self.ready.wait(1)
         elif self.tid:
             _mu.PostThreadMessageW(self.tid, 0x0400, 0, 0)  # WM_USER: wake the loop so it starts polling
@@ -2778,6 +2782,34 @@ class FocusGuard:
             return root if (prev and _is_switcher(prev)) or self._clicked_switcher() else 0
         return root if self._picked(prev) or self._kbd_switched() else 0
 
+    def _follow(self, h):
+        """Take h for the user's window. A minimized one is not: a session put it away while it had the front, or it is
+        on its way up. Look again in a moment."""
+        if _user_window(h):
+            self.user = h
+            return True
+        if h and getattr(_u32, "IsIconic", lambda _: 0)(h):
+            self._retry_t = time.monotonic() + 0.1
+        return False
+
+    def _return_lent(self, h):
+        """Nobody has a window in view, and a bubble of a driven window took the front. It keeps it while it is open:
+        Chromium closes a bubble that loses it. Once it closes, the front goes back to the window that had it, and only
+        then: giving it back at any other time made two sessions fight over the front."""
+        root = _u32.GetAncestor(h, 3) or h
+        if root not in self._live_hwnds():
+            self._outside, self._lent = h, 0
+        elif self.user:
+            self._lent = 0
+        elif h != root:
+            self._lent = self._lent or self._outside
+        elif self._lent:
+            lent, self._lent = self._lent, 0
+            if _u32.IsWindow(lent) and _parked_far(root) and not _is_switcher(lent):
+                ok = _give_foreground(lent)
+                self.trace.append((round(time.monotonic(), 3), h, "bubble closed: front returned" if ok else
+                                   "bubble closed: front NOT returned"))
+
     def check(self, h):
         prev, self.prev = self.prev, h
         u = self.user
@@ -2800,9 +2832,9 @@ class FocusGuard:
         root = _u32.GetAncestor(h, 3) or h  # GA_ROOTOWNER: a dialog of the user's own window is theirs
         if not u:
             # User just minimized a driven window they were watching: adopt whatever window Windows focused next.
-            if root not in self._live_hwnds() and _user_window(h):
-                self.user = h
+            if root not in self._live_hwnds() and self._follow(h):
                 self.trace.append((round(time.monotonic(), 3), h, "user"))
+            self._return_lent(h)
             return
         if root == u:
             return
@@ -2814,7 +2846,9 @@ class FocusGuard:
                 self.user = 0  # Windows activated a parked window that stays off-screen: not one the user looks at
             else:
                 self.hwnds.discard(root)
-                self.user = h if _user_window(h) else 0
+                if not self._follow(h):
+                    self.user = 0
+            self._return_lent(h)
             if self.on_reveal:
                 try:
                     self.on_reveal(u)
@@ -2860,8 +2894,7 @@ class FocusGuard:
             # finished loading): follow, never fight
             if prev:
                 inputs.fake_active.discard(_u32.GetAncestor(prev, 2) or prev)
-            if _user_window(h):
-                self.user = h
+            if self._follow(h):
                 if self.on_background and d is not None:
                     bg_h = getattr(d, "_win_hwnd", 0) or 0
                     if bg_h and bg_h != root and _class_name(bg_h) == "Chrome_WidgetWin_1":
@@ -2892,7 +2925,7 @@ class FocusGuard:
     def _give_back(self, h):
         u = self.user
         now = time.monotonic()
-        if _parked_far(u):  # a session parked it meanwhile: the user is not looking at it
+        if _parked_far(u) or getattr(_u32, "IsIconic", lambda _: 0)(u):  # put away meanwhile: they are not looking at it
             self.user = 0
             return
         self.gave = [t for t in self.gave if now - t < 2] + [now]
@@ -3058,8 +3091,9 @@ def _may_take_front():
 
 def _user_window(h):
     """A window the user has in front and would miss: not nothing, not the desktop or the taskbar, and not one that a
-    session parked off-screen (each session gave the front back to a different hidden window, and they fought)."""
-    return bool(h) and _u32.IsWindowVisible(h) and _class_name(h) not in SHELL_CLASSES and not _parked_far(h)
+    session parked off-screen or minimized (each gave the front back to a different hidden window, and they fought)."""
+    return (bool(h) and _u32.IsWindowVisible(h) and _class_name(h) not in SHELL_CLASSES and not _parked_far(h)
+            and not getattr(_u32, "IsIconic", lambda _: 0)(h))
 
 
 def _give_foreground(h):

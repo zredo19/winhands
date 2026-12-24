@@ -678,3 +678,30 @@ def test_a_hung_window_is_never_marked_as_a_child(monkeypatch):
     monkeypatch.setattr(inputs._u32, "IsHungAppWindow", lambda h: 1)
     inputs._press(9, 0x0201, 1, 0)
     assert log == [("post", 9, 0x0201, False)]
+
+
+@pytest.mark.parametrize("key, bubble, goes_to", [("esc", 91, 91), ("Escape", 91, 91), ("esc", 0, 42), ("f5", 91, 42)])
+def test_escape_closes_the_open_bubble_and_other_keys_go_to_the_page(monkeypatch, key, bubble, goes_to):
+    """The bubble has the keyboard: Escape sent to the browser window never closed it, and it kept the front."""
+    posted, told = [], []
+
+    class U:
+        GetAncestor = staticmethod(lambda h, f: 42 if f == 3 else h)
+        GetWindowThreadProcessId = staticmethod(lambda h, p: 7)
+        IsWindowVisible = staticmethod(lambda h: 1)
+        GetAsyncKeyState = staticmethod(lambda vk: 0)
+        GetForegroundWindow = staticmethod(lambda: 5)
+        MapVirtualKeyW = staticmethod(lambda vk, t: 1)
+        PostMessageW = staticmethod(lambda h, m, w, l: posted.append((h, m)))
+
+        @staticmethod
+        def GetGUIThreadInfo(tid, p):
+            p._obj.hwndActive = bubble or 42
+            return 1
+    monkeypatch.setattr(inputs, "_u32", U)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: told.append(h))
+    inputs._vkey_at(42, key, 1)
+    assert posted == [(goes_to, 0x0100), (goes_to, 0x0101)]
+    assert told == ([] if goes_to == 91 else [42])  # telling the browser window it is active would move the front

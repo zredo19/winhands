@@ -739,8 +739,24 @@ def vkey(spec, times=1, hwnd=None, activate=True):
         _vkey_at(h, spec, times, activate)
 
 
+def _own_bubble(h):
+    """Browser bubble of window h (site information, downloads...) that is the active window of its UI thread, else 0."""
+    try:
+        root = _u32.GetAncestor(h, 2) or h
+        g = GUITHREADINFO(ctypes.sizeof(GUITHREADINFO))
+        if not _u32.GetGUIThreadInfo(_u32.GetWindowThreadProcessId(root, None), ctypes.byref(g)):
+            return 0
+        a = g.hwndActive
+        return a if (a and a != root and _u32.IsWindowVisible(a) and _u32.GetAncestor(a, 3) == root
+                     and _class_name(a).startswith("Chrome_WidgetWin_")) else 0
+    except Exception:
+        return 0
+
+
 def _vkey_at(h, spec, times, activate=True):
-    if activate:
+    # Escape closes the open bubble, as it does for the user. Its window never hears a key sent to the browser's one
+    bubble = _own_bubble(h) if isinstance(spec, str) and spec.strip().lower() in ("esc", "escape") else 0
+    if activate and not bubble:
         _page_focus(h)
     parts = [p.strip() for p in spec.split("+")] if isinstance(spec, str) else [spec]
     mods, main_k = parts[:-1], parts[-1]
@@ -748,7 +764,7 @@ def _vkey_at(h, spec, times, activate=True):
         for _ in range(times):
             _dialog_default(h)
         return
-    ch = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
+    ch = bubble or _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
     vk, sc = _vk_of(main_k)
     ext = (1 << 24) if sc > 0xFF else 0
     sc_b = (sc & 0xFF) << 16
