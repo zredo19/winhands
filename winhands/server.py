@@ -669,6 +669,8 @@ def _namespace(d, c=None):
                     sx += r.left - s.box[0]
                     sy += r.top - s.box[1]
             inputs.vclick_at(sx, sy, button, count, hwnd=s.hwnd)
+        elif s.hwnd and not real and inputs.virtual:
+            raise inputs.TargetClosed(f"the window of shot {s.id} was closed: nothing was clicked")
         else:
             inputs.click_at(sx, sy, button, count, real=real)
         return sx, sy
@@ -680,6 +682,8 @@ def _namespace(d, c=None):
                 raise LookupError(f"text {text!r} not found in tab")
             _cdp().click_at(*p, button, count)
             return p
+        if not region:
+            d._target_there()
         target_h = None if region else d.resolve().NativeWindowHandle
         p = vision.find_text(text, region, hwnd=target_h)
         if p is None:

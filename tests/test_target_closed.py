@@ -57,6 +57,81 @@ def test_raw_keys_do_not_fall_back_to_the_front_window(desk, monkeypatch):
     monkeypatch.setattr(inputs, "target_closed", d.target_closed, raising=False)
     with pytest.raises(inputs.TargetClosed):
         inputs._resolve_hwnd_at()
+    with pytest.raises(inputs.TargetClosed):
+        inputs._resolve_hwnd_at(300, 200)                  # a point where the user's window is now
     assert inputs._resolve_hwnd_at(hwnd=USER) == USER      # a window named by the agent
     d.__dict__.update(_win=None, _win_hwnd=0)
     assert inputs._resolve_hwnd_at() == USER               # no target yet: as before
+
+
+def _page(d, monkeypatch, new=()):
+    """Every window shows a field called Note; new: windows opened by this action."""
+    d.auto = SimpleNamespace(ControlFromHandle=lambda h: SimpleNamespace(NativeWindowHandle=h))
+    d.__dict__.update(flat={}, before={USER}, hidden=set(),
+                      reg=SimpleNamespace(id_of=lambda n: n["id"], rec={}, current={}))
+    d._snap = lambda w: (None, [{"id": w.NativeWindowHandle, "role": "edit", "name": "Note", "value": "", "focused": False}])
+    d._wins = lambda: {h: SimpleNamespace(NativeWindowHandle=h) for h in (USER, *new)}
+    d._claimed = lambda h: False
+    monkeypatch.setattr(uia, "_exe", lambda pid: "app.exe")
+    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+
+
+@pytest.mark.parametrize("act", [lambda d: d.type("abc", name="Note"), lambda d: d.paste("abc", name="Note"),
+                                 lambda d: d.copy(name="Note"), lambda d: d.find(name="Note", fresh=True),
+                                 lambda d: d.click(name="Note"), lambda d: d.set_value(name="Note", value="abc"),
+                                 lambda d: d.wait_for(name="Note", timeout=.2), lambda d: d.menu("File"),
+                                 lambda d: d.minimize()])
+def test_a_name_is_not_looked_up_in_the_front_window_when_the_target_was_closed(desk, monkeypatch, act):
+    d, sent = desk
+    _page(d, monkeypatch)
+    with pytest.raises(inputs.TargetClosed, match="observe"):
+        act(d)
+    assert sent == [] and d._win_hwnd == GONE
+
+
+def test_a_window_opened_by_the_action_that_closed_the_target_is_still_found(desk, monkeypatch):
+    d, _ = desk
+    _page(d, monkeypatch, new=(88,))
+    assert d.wait_for(name="Note", timeout=.2) == 88       # a splash screen gives way to the main window
+    assert d.win.NativeWindowHandle == 88
+
+
+def test_a_new_browser_window_is_not_taken_for_the_closed_one(desk, monkeypatch):
+    d, _ = desk
+    _page(d, monkeypatch, new=(88,))
+    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
+    with pytest.raises(inputs.TargetClosed):
+        d.find(name="Note")
+
+
+def test_a_name_is_looked_up_in_the_owner_of_a_closed_dialog(desk, monkeypatch):
+    d, _ = desk
+    _page(d, monkeypatch)
+    d._dialog_owners = {GONE: OWNER}
+    assert d.find(name="Note", raw=True) == [USER]         # what resolve() answers: it knows the owner
+
+
+def test_click_text_does_not_read_the_front_window_when_the_target_was_closed(desk, monkeypatch):
+    from winhands import server
+    d, clicked = desk
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})
+    monkeypatch.setattr(server.vision, "find_text", lambda *a, **k: (1, 2))
+    monkeypatch.setattr(inputs, "click_at", lambda *a, **k: clicked.append(a))
+    with pytest.raises(inputs.TargetClosed):
+        server._namespace(d, None)["click_text"]("Send")
+    assert clicked == []
+
+
+def test_a_shot_of_a_closed_window_is_not_clicked(desk, monkeypatch):
+    from winhands import server
+    d, clicked = desk
+    shot = SimpleNamespace(id=1, hwnd=GONE, space="screen", box=(0, 0, 9, 9), to_screen=lambda x, y: (x, y),
+                           contains_screen=lambda x, y: True)
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})
+    monkeypatch.setattr(server, "_u32", SimpleNamespace(IsWindow=lambda h: h == USER))
+    monkeypatch.setattr(server.vision, "SHOTS", {1: shot})
+    monkeypatch.setattr(inputs, "click_at", lambda *a, **k: clicked.append(a))
+    d.win = SimpleNamespace(NativeWindowHandle=USER)       # the target is another window by now
+    with pytest.raises(inputs.TargetClosed):
+        server._namespace(d, None)["click_xy"](1, 2)
+    assert clicked == []

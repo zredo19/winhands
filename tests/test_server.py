@@ -477,7 +477,7 @@ def test_click_text_passes_resolved_hwnd_to_click_at(monkeypatch):
 
     clicked = []
     d = SimpleNamespace(
-        resolve=lambda: SimpleNamespace(NativeWindowHandle=777),
+        resolve=lambda: SimpleNamespace(NativeWindowHandle=777), _target_there=lambda: None,
         **{m: (lambda *a, **k: None) for m in server.DESK_HELPERS},
     )
     monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})

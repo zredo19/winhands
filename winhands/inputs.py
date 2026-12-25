@@ -463,12 +463,12 @@ def _resolve_hwnd_at(x=None, y=None, hwnd=None):
         r = W.RECT()
         if _u32.GetWindowRect(th, ctypes.byref(r)) and r.left <= x <= r.right and r.top <= y <= r.bottom:
             return th
+    if not th and target_closed and target_closed():
+        raise TargetClosed()
     if x is not None and y is not None:
         h = _u32.WindowFromPoint(W.POINT(round(x), round(y)))
         if h:
             return _u32.GetAncestor(h, 2) or h  # GA_ROOT
-    if not th and target_closed and target_closed():
-        raise TargetClosed()
     return th or _foreground()
 
 

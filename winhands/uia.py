@@ -3924,6 +3924,8 @@ class Desk:
     def minimize(self, target=None):
         """Put a window into background Ghost Mode (minimized/invisible to the user, active for winhands)."""
         self.acted = True
+        if target is None:
+            self._target_there()
         w = self.resolve(target)
         h = w.NativeWindowHandle
         with self._glock():
@@ -4058,13 +4060,17 @@ class Desk:
         dead = self.__dict__.get("_win_hwnd", 0)
         return bool(dead and not _u32.IsWindow(dead))
 
+    def _target_lost(self):
+        """In the background, the target window was closed and it was not a dialog, which goes on in its owner."""
+        if not (inputs.virtual and self.target_closed()):
+            return False
+        owner = self.__dict__.get("_dialog_owners", {}).get(self._win_hwnd, 0)
+        return not (owner and _u32.IsWindow(owner))
+
     def _target_there(self):
-        """Before an action without a named element: never in the user's window because ours was closed. A closed
-        dialog goes on in its owner."""
-        if inputs.virtual and self.target_closed():
-            owner = self.__dict__.get("_dialog_owners", {}).get(self._win_hwnd, 0)
-            if not (owner and _u32.IsWindow(owner)):
-                raise inputs.TargetClosed()
+        """Before an action that names no window: never in the user's window because ours was closed."""
+        if self._target_lost():
+            raise inputs.TargetClosed()
 
     @staticmethod
     def _info(w):
@@ -4760,22 +4766,29 @@ class Desk:
     def find(self, role=None, name=None, raw=False, fresh=False):
         """Search the target window (+popups, + windows opened by this action). Uses the latest
         snapshot first (hits are re-validated live before any action), then a fresh one."""
-        w = self.resolve()
-        h = w.NativeWindowHandle
-        hits = []
-        if not fresh and h in self.flat:
-            hits = [n for n in self._match(self.flat[h], role, name) if self.reg.id_of(n) in self.reg.current[h]]
-        if not hits:
-            _, flat = self._snap(w)
-            hits = self._match(flat, role, name)
+        lost = self._target_lost()  # then only the windows this action opened count, not the one in front
+        cur, hits = 0, []
+        if not lost:
+            w = self.resolve()
+            h = cur = w.NativeWindowHandle
+            if not fresh and h in self.flat:
+                hits = [n for n in self._match(self.flat[h], role, name) if self.reg.id_of(n) in self.reg.current[h]]
+            if not hits:
+                _, flat = self._snap(w)
+                hits = self._match(flat, role, name)
         if not hits:
             for h, x in self._wins().items():
-                if h not in self.before and h != w.NativeWindowHandle and not self._not_ours(h, w.NativeWindowHandle):
+                if h in self.before or h == cur:
+                    continue
+                # nothing tells who opened one more browser window: with the target closed it may be the user's
+                if not (self._claimed(h) or _exe(_pid(h)).lower() in BROWSERS if lost else self._not_ours(h, cur)):
                     _, f2 = self._snap(x)
                     hits = self._match(f2, role, name)
                     if hits:
                         self.win = x
                         break
+        if lost and not hits:
+            raise inputs.TargetClosed()
         ids = [self.reg.id_of(n) for n in hits]
         if raw:
             return ids
@@ -6337,6 +6350,8 @@ class Desk:
         is enough). Returns the command text. Raises LookupError when the window has no such menu."""
         if not path:
             raise ValueError('menu() needs the item names, e.g. menu("File", "Open...")')
+        if target is None:
+            self._target_there()
         h = self.resolve(target).NativeWindowHandle
         menu, item_id, label = _mu.GetMenu(h), None, ""
         if not menu:
@@ -6504,6 +6519,7 @@ class Desk:
                     break
                 time.sleep(0.03)
         else:
+            self._target_there()
             w = self.resolve()
             h = w.NativeWindowHandle
             if _class_name(h) == "#32770":
@@ -6596,15 +6612,18 @@ class Desk:
                 skip_addr = False
         end = time.time() + timeout
         refresh = time.time() + 1.5
+        closed = None
         while time.time() < end:
             self.stop()
             if time.time() >= refresh:
                 # A background page can go on showing an old tree after a menu or dialog opened: wake it again.
                 refresh = time.time() + 2.0
-                if inputs.virtual and self.__dict__.get("win") is not None:
+                if inputs.virtual and self.__dict__.get("win") is not None and self._alive(self.win):
                     self._reset_wake(self.win.NativeWindowHandle)
             try:
                 ids = self.find(role=role, name=name, raw=True, fresh=True)
+            except inputs.TargetClosed as err:
+                closed, ids = err, ()  # its next window may still be on the way
             except Exception as err:
                 if type(err).__name__ == "COMError":
                     time.sleep(0.15)
@@ -6615,6 +6634,8 @@ class Desk:
             if ids:
                 return ids[0]
             time.sleep(0.15)
+        if closed is not None and self._target_lost():
+            raise closed
         what = f"{name!r} (role={role!r})" if role is not None else repr(name)
         raise TimeoutError(f"{what} not found in {timeout}s. If show() displays it, use click_text() or click_xy()"
                            + (self._skipped_windows() if self.__dict__.get("win") is not None else ""))
