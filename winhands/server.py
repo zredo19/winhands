@@ -416,7 +416,7 @@ HOOKS = Hooks()
 # ---------- REPL ----------
 
 DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find", "info",
-                "wait_for", "wait_window", "focus", "minimize", "app", "windows", "sh", "reattach_tabs")
+                "wait_for", "wait_window", "focus", "minimize", "app", "open_url", "windows", "sh", "reattach_tabs")
 INPUT_HELPERS = ("key_down", "key_up", "press", "hold", "type_keys", "move", "move_rel", "mouse_down",
                  "mouse_up", "click_at", "drag", "wheel", "vclick_at", "vmove", "vdrag", "vwheel",
                  "vkey", "vtext", "release_all", "cursor", "sleep")
@@ -716,8 +716,8 @@ def _namespace(d, c=None):
         if c_explicit is not None or d.confirmed or (cc and (cc.active or cc.running())):
             return
         raise GuardBlocked(f"{what} would start a separate browser with an empty profile. Use the user's own Brave/Chrome "
-                           "in the background instead: observe('Brave'), key('ctrl+t'), then type(url, id=<address bar>, "
-                           "enter=True). Only if the user asked for a separate browser: run(..., confirm=True)")
+                           "in the background instead: observe('Brave'), then open_url('https://...'). Only if the user "
+                           "asked for a separate browser: run(..., confirm=True)")
 
     def browser(url=None, kind=None, show=None, close=False):
         if not close:
@@ -1310,6 +1310,7 @@ def run(code: str, timeout: int = 30, confirm: bool = False, ctx: Context | None
       action(id,'expand'|'collapse'|'toggle'|'select'|'scroll_into_view') type(text,id=|name=|role=,enter=)
       upload(path,id=|name=,role=) key('ctrl+s') menu('Archivo','Abrir...') scroll(id,dir,n)
       find(role=,name=,raw=,fresh=) info(id)->dict wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
+      open_url('https://...') [background tab, same profile, no address bar; becomes the target]
       windows() observe(target,mode='tree'|'diff'|'tabs',quiet=False) done() overlay(on) sh(cmd)
       [windows()/find() return str (raw=True -> list[int]); sh, risky clicks (Send/Buy/Delete/Publish) & chat Enter need confirm=True]
     Separate headless browser (only if the user asks for one, confirm=True): browser(url,kind=,show=,close=) tabs/tab/new_tab/close_tab/navigate/reload/back/js/hover/dialog.

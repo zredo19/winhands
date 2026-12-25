@@ -2043,6 +2043,9 @@ def recover_ghosts():
             was_vis = v[1] in (1, 3)
             wp = _WP(ctypes.sizeof(_WP), v[0], 4 if was_vis else 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
             _sane_placement(wp)
+            style = getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -16)
+            if style & 0x40000000:  # marked as a child window by a session that died meanwhile (inputs._as_child)
+                _u32.SetWindowLongW(h, -16, style & ~0x40000000)
             for dlg in _owned_offscreen(h):  # its dialogs were parked too: on screen again when it is restored
                 _u32.SetWindowPos(dlg, 0, wp.rcNorm.left + 60, wp.rcNorm.top + 60, 0, 0, 0x0015)  # NOSIZE|NOZORDER|NOACTIVATE
             for dlg in _owned(h):
@@ -3158,6 +3161,26 @@ def window_entry(names, window_title):
     if len(hit) == 1:
         return hit[0]
     return others[0] if len(others) == 1 else None
+
+
+OPENER = """<!doctype html><meta charset="utf-8"><title>%(mark)s</title>
+<button id="b">Open address</button> Page of winhands: it opens addresses in the background. You can close it.
+<script>b.onclick = () => { const s = document.createElement("script"); s.src = "%(name)s.js?" + Date.now();
+s.onload = () => { s.remove(); const a = document.createElement("a"); a.href = self.next; a.target = "_blank";
+a.rel = "noopener noreferrer"; a.click(); }; document.head.append(s); };</script>"""
+_UNTITLED = ("", "sin título", "untitled", "about:blank", "nueva pestaña", "new tab")
+
+
+def _browser_command(h):
+    """The command a browser window declares for its taskbar button: its own program and profile. '' when it has none."""
+    try:
+        from win32com.propsys import propsys, pscon
+        cmd = propsys.SHGetPropertyStoreForWindow(h, propsys.IID_IPropertyStore).GetValue(
+            pscon.PKEY_AppUserModel_RelaunchCommand).GetValue() or ""
+    except Exception:
+        return ""
+    exe = re.match(r'"([^"]+)"|(\S+)', cmd)
+    return cmd if exe and os.path.basename(exe[1] or exe[2]).lower() in BROWSERS else ""
 
 
 class Desk:
@@ -4589,6 +4612,7 @@ class Desk:
         try:
             if not self.acted:
                 if getattr(self, "done_flag", False):
+                    self.close_openers()
                     self.release_ghosts()
                     self.done_flag = False
                 if self._alive(self.win):
@@ -4661,6 +4685,7 @@ class Desk:
         finally:
             self._run_consent = False
             if getattr(self, "done_flag", False):
+                self.close_openers()
                 self.release_ghosts()
             self.done_flag = False
 
@@ -6113,8 +6138,9 @@ class Desk:
                         # it only takes keys while its window really has the keyboard: 0.4 s and more, measured
                         raise inputs.UserInFront(
                             "the address bar needs the keyboard, and the user has another window of the same browser in "
-                            "front: they would lose keystrokes. Nothing was done; it can be used once that window is not "
-                            "in front")
+                            "front: they would lose keystrokes. Nothing was done. Use "
+                            f"open_url({text.strip() if len(text) < 300 else '<the address>'!r}) instead: it opens the "
+                            "address in a background window of its own, with this same profile")
                     inputs.vclick_at(cx, cy, hwnd=h)
                     ctl_ab = None
                     try:
@@ -6666,6 +6692,116 @@ class Desk:
                 return f"{prev or transient} (handed off to existing window)"
             return f"{transient} (transient window closed)"
         raise TimeoutError(f"no new window after launching {cmd!r}")
+
+    def open_url(self, url, timeout=20.0):
+        """Open an address without the address bar: in a tab of a background window of winhands' own, in the browser
+        and profile of the target window. That window becomes the target. The address reaches it through a file: no
+        keys, no clipboard. key('ctrl+w') closes the tab; observe(<hwnd>) goes back to another window."""
+        self.stop()
+        self.acted = True
+        url = str(url).strip()
+        if not re.match(r"https?://[^\s/]", url, re.I):
+            raise ValueError(f"open_url() needs a whole http(s) address, not {_clip(url)!r}")
+        cmd = _browser_command(self.resolve().NativeWindowHandle)
+        if not cmd:
+            raise RuntimeError("open_url() opens the address in the browser and profile of the target window, and the "
+                               "target is not a window of a known browser: observe(target='Brave') first")
+        h, mark, js = self._opener(cmd)
+        shows = lambda: _title(h).startswith(mark)
+        # Its own window, and nothing that opens here needs an owner: marked as a child window until the page has
+        # loaded, it cannot take the keyboard from the user's window of the same browser
+        with inputs._as_child(h):
+            if not shows():
+                self._click_center(self._opener_tab(h, mark), h)
+                self._until(shows, 3)
+            btn = next((n for n in self._opener_nodes(h) if n["role"] == "button" and n["name"] == "Open address"), None)
+            if not btn or not shows():
+                raise RuntimeError("the page of winhands that opens addresses does not answer. Nothing was opened: try again")
+            js.write_text("self.next = " + json.dumps(url), encoding="utf-8")
+            try:
+                self._click_center(btn, h)
+                if not self._until(lambda: not shows(), 6):
+                    raise RuntimeError("the browser did not open the address: try again")
+                self._until_titled(h, timeout)
+            finally:
+                js.unlink(missing_ok=True)
+        return _title(h)
+
+    def _until(self, ok, timeout):
+        end = time.monotonic() + timeout
+        while not ok():
+            self.stop()
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.03)
+        return True
+
+    def _until_titled(self, h, timeout):
+        """The page has loaded: its window has a title, and it has not changed for 0.6 s (redirections)."""
+        end, last, since = time.monotonic() + timeout, None, 0.0
+        while time.monotonic() < end:
+            self.stop()
+            t, now = _title(h), time.monotonic()
+            if t != last:
+                last, since = t, now
+            elif t.rsplit(" - ", 1)[0].strip().lower() not in _UNTITLED and now - since >= 0.6:
+                return True
+            time.sleep(0.03)
+        return False
+
+    def _click_center(self, node, h):
+        r = node["rect"]
+        inputs.vclick_at((r[0] + r[2]) // 2, (r[1] + r[3]) // 2, hwnd=h)
+
+    def _opener_nodes(self, h):
+        return flatten(self._tree(self.auto.ControlFromHandle(h), h in self.ghosts))
+
+    def _opener_tab(self, h, mark):
+        return next((n for n in self._opener_nodes(h) if n["role"] == "tab item" and n["name"].startswith(mark)), None)
+
+    def _opener(self, cmd):
+        """(window, title mark, file) of the page that opens addresses for this browser and profile. Made once."""
+        openers = self.__dict__.setdefault("_openers", {})
+        got = openers.get(cmd)
+        if got and _u32.IsWindow(got[0]):
+            self.win = self.auto.ControlFromHandle(got[0])
+            self.resolve()
+            if _title(got[0]).startswith(got[1]) or self._opener_tab(got[0], got[1]):
+                return got
+        folder = _GHOST_DIR / "open"
+        folder.mkdir(parents=True, exist_ok=True)
+        for f in folder.glob("open-*"):  # left by sessions that are gone
+            pid = f.name.split("-")[1]
+            if pid.isdigit() and int(pid) != os.getpid() and not _alive_pid(int(pid)):
+                f.unlink(missing_ok=True)
+        name = f"open-{os.getpid()}-{int(time.time() * 1000)}"
+        page, mark = folder / f"{name}.html", "winhands " + name
+        page.write_text(OPENER % {"mark": mark, "name": name}, encoding="utf-8")
+        launch = lambda: (inputs._look(), self.app(f'{cmd} --new-window "{page.as_uri()}"', title=mark, timeout=30,
+                                                   background=True))
+        fg = _u32.GetForegroundWindow()
+        front = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
+        if front and _user_window(front) and "\\" + _exe(_pid(front)).lower() in cmd.lower():
+            inputs.in_user_pause("open its window for addresses", launch)
+        else:
+            launch()
+        self.resolve()
+        openers[cmd] = got = (self.win.NativeWindowHandle, mark, folder / f"{name}.js")
+        return got
+
+    def close_openers(self):
+        """The task is over: close the windows that open addresses, unless they hold a page the agent opened."""
+        for cmd, (h, mark, js) in list(self.__dict__.get("_openers", {}).items()):
+            try:
+                if _u32.IsWindow(h):
+                    tabs = [n for n in self._opener_nodes(h) if n["role"] == "tab item" and self._is_strip_tab(h, n["rect"][1])]
+                    if not _title(h).startswith(mark) or len(tabs) != 1:
+                        continue
+                    _u32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE
+                js.with_suffix(".html").unlink(missing_ok=True)
+                self._openers.pop(cmd, None)
+            except Exception:
+                pass  # best effort: the page says what it is
 
     def wait_window(self, title=None, exe=None, timeout=30.0):
         """Block until a top-level window matching title substring and/or exe name exists, then target it."""
