@@ -2142,6 +2142,23 @@ def test_window_locks_windows_tag_observe_notice_and_unghost_protection(tmp_path
     d.unlock_windows(clear_claims=True)
 
 
+def test_a_slow_disk_is_not_reported_as_waiting_for_another_session(tmp_path, monkeypatch):
+    """The lease is written after the lock is taken: how long that takes is not a wait."""
+    import json, time
+    from winhands import uia
+
+    (tmp_path / "hwnd-42.json").write_text(json.dumps({"pid": 424242, "hwnd": 42, "state": "idle", "ts": time.time() - 2,
+                                                       "title": "Brave"}), encoding="utf-8")
+    monkeypatch.setattr(uia, "_alive_pid", lambda pid: True)
+    locks = uia.WindowLocks(lock_dir=tmp_path, prefix=f"Local\\winhands-ut-{time.monotonic_ns()}")
+    write = locks._write_claim
+    monkeypatch.setattr(locks, "_write_claim", lambda *a, **k: (time.sleep(0.08), write(*a, **k)))
+    try:
+        assert "was used" in locks.acquire(42)
+    finally:
+        locks.release_run(clear_claims=True)
+
+
 def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_action(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia

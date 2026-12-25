@@ -2235,12 +2235,12 @@ class WindowLocks:
             label = f" ({title!r})" if title else ""
             raise WindowBusy(f"window hwnd={h}{label} is busy ({who} held the lock for {wait_s:.1f}s); "
                              "retry or target a separate window/tab")
+        waited = time.monotonic() - t0  # before the lease is written: a slow disk is not another session
         with self._rlock:
             self._ensure_atexit()
             self._held[h] = (hm, tid)
             self._claimed.add(h)
         self._write_claim(h, "busy")
-        waited = time.monotonic() - t0
         msg = None
         if abandoned:
             msg = f"recovered abandoned lock on hwnd={h} (previous winhands session exited unexpectedly)"
