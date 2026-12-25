@@ -162,3 +162,65 @@ def test_the_page_before_is_forgotten(desk):
     d.flat = {OWN: ["what find() saw in the page before"], TARGET: ["kept"]}
     d.open_url(URL)
     assert d.flat == {TARGET: ["kept"]}
+
+
+def late(d, s, monkeypatch, reads, rect=(0, 100, 10, 110)):
+    """The browser gives the page of winhands without its button for the first `reads` looks."""
+    nodes, n = d._opener_nodes, [0]
+
+    def look(h):
+        n[0] += 1
+        out = nodes(h)
+        if n[0] <= reads:
+            return [x for x in out if x["name"] != "Open address"]
+        return [dict(x, rect=rect) if x["name"] == "Open address" else x for x in out]
+    d._opener_nodes = look
+    return n
+
+
+def test_it_waits_for_its_page_to_be_ready(desk, monkeypatch):
+    d, s = desk
+    late(d, s, monkeypatch, 5)
+    assert d.open_url(URL) == "Page 1 - Brave" and s.opened == [URL]
+
+
+def test_a_page_that_is_never_ready_ends_in_an_error_with_nothing_pressed(desk, monkeypatch):
+    d, s = desk
+    late(d, s, monkeypatch, 10 ** 9)
+    t = uia.time.monotonic()
+    with pytest.raises(RuntimeError, match="does not answer. Nothing was opened"):
+        d.open_url(URL)
+    assert uia.time.monotonic() - t < 6 and s.marked == [] and s.opened == [] and s.style[OWN] == 0
+
+
+def test_a_button_without_a_place_yet_is_not_pressed(desk, monkeypatch):
+    d, s = desk
+    late(d, s, monkeypatch, 0, rect=(0, 0, 0, 0))
+    with pytest.raises(RuntimeError, match="does not answer. Nothing was opened"):
+        d.open_url(URL)
+    assert s.marked == []
+
+
+def test_its_window_closed_while_waiting_ends_at_once(desk, monkeypatch):
+    d, s = desk
+    n = late(d, s, monkeypatch, 10 ** 9)
+    look = d._opener_nodes
+
+    def closes(h):
+        s.windows.discard(OWN)
+        return look(h)
+    d._opener_nodes = closes
+    with pytest.raises(inputs.TargetClosed):
+        d.open_url(URL)
+    assert n[0] <= 2 and s.marked == []
+
+
+def test_its_tab_is_found_when_the_browser_adds_its_memory_to_the_name(desk):
+    d, s = desk
+    d.open_url("https://a.example/1")
+    nodes = d._opener_nodes
+    d._opener_nodes = lambda h: [dict(x, name=f"Uso de memoria de {x['name']}: 18,8 MB") if x["role"] == "tab item" else x
+                                 for x in nodes(h)]
+    d.win = SimpleNamespace(NativeWindowHandle=TARGET)
+    d.open_url("https://a.example/2")
+    assert len(s.launched) == 1 and s.opened[-1] == "https://a.example/2"

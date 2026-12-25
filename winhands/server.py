@@ -1047,7 +1047,11 @@ def _exec(code, confirm):
             state["task_active"] = False
             if c and c.active:
                 c.done()
-            d.release_ghosts()
+            away = d.release_ghosts()
+            if away:
+                after += ("\nnote: window(s) " + ", ".join(f"hwnd={h}" for h in away) + " could not be put back yet: "
+                          f"winhands tries again within {GHOST_IDLE:g} s")
+                _ghost_wake.set()
         elif _has_bg(d):
             _ghost_wake.set()
         d.unlock_windows(clear_claims=bool(state["done"]))

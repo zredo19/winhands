@@ -2620,7 +2620,10 @@ class FocusGuard:
             return False
         ev = [inputs.INPUT(1, inputs._U(ki=inputs.KEYBDINPUT(self.hk_vk, 0, up, 0, 0))) for up in (0, 2)]
         inputs.last_tick[0] = inputs._k32.GetTickCount()  # user_idle() must not take this for the user
-        inputs._raw(*ev)
+        try:
+            inputs._raw(*ev)
+        except OSError:
+            return False  # Windows refuses input (locked PC, another desktop): that must not end the agent's step
         msg, end, got = ctypes.wintypes.MSG(), time.monotonic() + 0.1, False
         if not (self.thread and threading.get_ident() == self.thread.ident):
             time.sleep(0.03)  # the WM_HOTKEY lands on the guard's thread: our process got the input all the same
@@ -3902,24 +3905,47 @@ class Desk:
             return False
 
     def release_ghosts(self):
-        """Restore all ghosted windows back to their original WINDOWPLACEMENT and release OcclusionKeeper."""
-        locks = self.__dict__.get("locks")
-        skip = {h for h in list(inputs.fake_active) if self._other_session(h)} if locks is not None else ()
-        inputs.release_page_focus(skip=skip, sync=locks is not None)
+        """Restore all ghosted windows back to their original WINDOWPLACEMENT and release OcclusionKeeper. A window
+        that fails does not leave the others away: it stays parked for the next try. -> those windows."""
+        failed = []
+        try:
+            locks = self.__dict__.get("locks")
+            skip = {h for h in list(inputs.fake_active) if self._other_session(h)} if locks is not None else ()
+            inputs.release_page_focus(skip=skip, sync=locks is not None)
+        except Exception:
+            pass  # the windows go back all the same
         self.__dict__.get("_driven_hwnds", set()).clear()
         with self._glock():
             awake = self.__dict__.get("_awake_bg")
             if awake:
                 for h in list(awake):
                     awake.discard(h)
-                    self._unpark(h)
+                    try:
+                        self._unpark(h)
+                    except Exception:
+                        pass  # only its dialogs: the window itself never left its place
             for h in list(self.ghosts):
-                self.unghost(h, minimize=True)
+                known = [(k, x[h]) for k in ("ghosts", "_occluded_rects", "_occluded_above")
+                         if h in (x := self.__dict__.get(k) or {})]
+                covered = h in self.__dict__.get("_occluded_ghosts", ())
+                try:
+                    self.unghost(h, minimize=True)
+                except Exception:
+                    failed.append(h)
+                    for k, v in known:  # unghost() forgets the window before it moves it
+                        self.__dict__[k].setdefault(h, v)
+                    if covered:
+                        self._occluded_ghosts.add(h)
             if not self.ghosts and getattr(self, "parker", None):
                 self.parker.stop()
             occ = self.__dict__.get("occlusion")
             if occ is not None:
                 occ.release()
+            if failed:
+                self.last_ghost_use = time.monotonic()  # release_idle() tries again, not at once
+                if getattr(self, "parker", None):
+                    self.parker.start()
+        return failed
 
     def minimize(self, target=None):
         """Put a window into background Ghost Mode (minimized/invisible to the user, active for winhands)."""
@@ -6755,8 +6781,8 @@ class Desk:
             if not shows():
                 self._click_center(self._opener_tab(h, mark), h)
                 self._until(shows, 3)
-            btn = next((n for n in self._opener_nodes(h) if n["role"] == "button" and n["name"] == "Open address"), None)
-            if not btn or not shows():
+            btn = self._opener_button(h, shows)
+            if not btn:
                 raise RuntimeError("the page of winhands that opens addresses does not answer. Nothing was opened: try again")
             js.write_text("self.next = " + json.dumps(url), encoding="utf-8")
             try:
@@ -6800,8 +6826,21 @@ class Desk:
     def _opener_nodes(self, h):
         return flatten(self._tree(self.auto.ControlFromHandle(h), h in self.ghosts))
 
-    def _opener_tab(self, h, mark):
-        return next((n for n in self._opener_nodes(h) if n["role"] == "tab item" and n["name"].startswith(mark)), None)
+    def _opener_tab(self, h, mark):  # Brave names a tab "Uso de memoria de <title>: 18,8 MB" (mark: unique)
+        return next((n for n in self._opener_nodes(h) if n["role"] == "tab item" and mark in n["name"]), None)
+
+    def _opener_button(self, h, shows, timeout=5.0):
+        """Button of winhands' own page, once the browser gives it with its place: the window has its title a little
+        before the page can be read. None when it does not come in time, or another page is in front."""
+        got = []
+
+        def ready():
+            if not _u32.IsWindow(h):
+                raise inputs.TargetClosed("the window that opens addresses was closed: nothing was opened")
+            got[:] = [n for n in self._opener_nodes(h) if n["role"] == "button" and n["name"] == "Open address"
+                      and n["rect"][2] > n["rect"][0] and n["rect"][3] > n["rect"][1]]
+            return bool(got) and shows()
+        return got[0] if self._until(ready, timeout) else None
 
     def _opener(self, cmd):
         """(window, title mark, file) of the page that opens addresses for this browser and profile. Made once."""
