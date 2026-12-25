@@ -4053,6 +4053,19 @@ class Desk:
             self.ensure_ghost(w.NativeWindowHandle)
         return w
 
+    def target_closed(self):
+        """The target window was closed and nothing took its place: resolve() would answer the window in front."""
+        dead = self.__dict__.get("_win_hwnd", 0)
+        return bool(dead and not _u32.IsWindow(dead))
+
+    def _target_there(self):
+        """Before an action without a named element: never in the user's window because ours was closed. A closed
+        dialog goes on in its owner."""
+        if inputs.virtual and self.target_closed():
+            owner = self.__dict__.get("_dialog_owners", {}).get(self._win_hwnd, 0)
+            if not (owner and _u32.IsWindow(owner)):
+                raise inputs.TargetClosed()
+
     @staticmethod
     def _info(w):
         return {"title": w.Name or "", "hwnd": w.NativeWindowHandle, "exe": _exe(w.ProcessId)}
@@ -5527,6 +5540,7 @@ class Desk:
             except Exception:
                 pass
         elif not h:
+            self._target_there()
             h = self.resolve().NativeWindowHandle
         else:
             self.lock_window(h)
@@ -5667,6 +5681,7 @@ class Desk:
                 inputs.click_at(cx, cy, real=True)
                 time.sleep(0.04)
         elif not h:
+            self._target_there()
             h = self.resolve().NativeWindowHandle
         else:
             self.lock_window(h)
@@ -6106,6 +6121,8 @@ class Desk:
         if id is not None or name is not None or role is not None:
             rec, live = self._checked(self._id(id, name, role))
             w = self._top_of(rec)
+        elif not real:
+            self._target_there()
         if enter:
             self._chat_guard(w, real=real)  # before anything is typed or set
         if w is not None:
@@ -6235,6 +6252,8 @@ class Desk:
         by default (real=True forces foreground + scan codes).
         Enter / ctrl+enter in a chat app (CHAT_APPS) needs confirm=True: it sends the message."""
         self.acted = True
+        if not real:
+            self._target_there()
         if isinstance(spec, str) and spec.lower().split("+")[-1] in ("enter", "return"):
             self._chat_guard(real=real)
         if inputs.virtual and not real:
@@ -6702,6 +6721,7 @@ class Desk:
         url = str(url).strip()
         if not re.match(r"https?://[^\s/]", url, re.I):
             raise ValueError(f"open_url() needs a whole http(s) address, not {_clip(url)!r}")
+        self._target_there()
         cmd = _browser_command(self.resolve().NativeWindowHandle)
         if not cmd:
             raise RuntimeError("open_url() opens the address in the browser and profile of the target window, and the "
@@ -6725,6 +6745,7 @@ class Desk:
                 self._until_titled(h, timeout)
             finally:
                 js.unlink(missing_ok=True)
+                self.__dict__.get("flat", {}).pop(h, None)  # find() must not answer with the page before
         return _title(h)
 
     def _until(self, ok, timeout):
@@ -6741,6 +6762,8 @@ class Desk:
         end, last, since = time.monotonic() + timeout, None, 0.0
         while time.monotonic() < end:
             self.stop()
+            if not _u32.IsWindow(h):
+                raise inputs.TargetClosed("the window that was opening the address was closed: the page is gone")
             t, now = _title(h), time.monotonic()
             if t != last:
                 last, since = t, now

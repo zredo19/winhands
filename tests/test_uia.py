@@ -1756,6 +1756,7 @@ def test_chat_guard_ignores_foreground_discord_during_background_brave_enter(mon
 
     d = object.__new__(uia.Desk)
     d.confirmed = False
+    d.target_closed = lambda: False  # its window number is made up
     d.win = SimpleNamespace(NativeWindowHandle=9, Name="LinkedIn - Brave", ProcessId=1)
     d.resolve = lambda target=None: d.win
     d._front = lambda w=None: None
@@ -2578,6 +2579,7 @@ def test_guards_allow_chat_file_dialog_enter_and_publish_labeled_edit_click(monk
     d.confirmed = False
     d.stop = lambda: None
     d.ghosts = {}
+    d.target_closed = lambda: False  # its window number is made up
     d.win = SimpleNamespace(NativeWindowHandle=6752078, Name="web.whatsapp.com desea abrir", ProcessId=1)
     d.resolve = lambda target=None: d.win
     d._browser_key = lambda w, s, t=1: False

@@ -130,6 +130,7 @@ def _init():
     d.on_first_ghost = _ensure_watchdog
     inputs.virtual = VIRTUAL
     inputs.target_hwnd = lambda: (d.win.NativeWindowHandle if d._alive(d.win) else 0)
+    inputs.target_closed = d.target_closed
 
     def _on_input_action():
         d.acted = True

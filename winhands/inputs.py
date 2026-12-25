@@ -113,6 +113,7 @@ last_v = [0.0]      # monotonic time of our latest virtual input
 last_v_hwnd = [0]   # top-level HWND of our latest virtual pointer action
 virtual = False     # set True by server (WINHANDS_VIRTUAL=1): own virtual cursor + background messages
 target_hwnd = None  # set by server: () -> int hwnd of the current target window
+target_closed = None  # set by server: () -> True when the target window was closed and no other was chosen since
 on_action = None    # set by server: marks that a UI action occurred in the current run
 guard = None        # set by the server (shared mode): raises if the user is using the PC right now
 on_move = None      # set by the server: (x, y) of each absolute move, drawn as the overlay cursor
@@ -466,6 +467,8 @@ def _resolve_hwnd_at(x=None, y=None, hwnd=None):
         h = _u32.WindowFromPoint(W.POINT(round(x), round(y)))
         if h:
             return _u32.GetAncestor(h, 2) or h  # GA_ROOT
+    if not th and target_closed and target_closed():
+        raise TargetClosed()
     return th or _foreground()
 
 
@@ -842,6 +845,14 @@ def _dialog_default(h):
     ok = _u32.SendMessageTimeoutW(h, 0x0400, 0, 0, 0x0002, 200, ctypes.byref(res))  # DM_GETDEFID, SMTO_ABORTIFHUNG
     cid = res.value & 0xFFFF if ok and (res.value >> 16) & 0xFFFF == 0x534B else 1  # DC_HASDEFID, else IDOK
     _u32.PostMessageW(h, 0x0111, cid, _u32.GetDlgItem(h, cid) or 0)  # WM_COMMAND(id, BN_CLICKED), button hwnd
+
+
+class TargetClosed(RuntimeError):
+    """The target window was closed. The action was not sent: it would have landed in the user's window in front."""
+
+    def __init__(self, what="The target window was closed: nothing was sent, because it would have landed in the "
+                            "window in front"):
+        super().__init__(what + ". observe(target=...) first")
 
 
 class InputNotDelivered(RuntimeError):

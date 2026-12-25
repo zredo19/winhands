@@ -142,3 +142,23 @@ def test_done_closes_its_window_only_when_no_page_is_left(desk, tmp_path):
     s.tabs.pop()
     d.close_openers()
     assert s.posted == [(OWN, 0x10)] and not list((tmp_path / "open").iterdir()) and d._openers == {}
+
+
+def test_a_window_closed_while_the_page_loads_is_an_error(desk, monkeypatch):
+    d, s = desk
+    click = inputs.vclick_at
+
+    def closes(x, y, hwnd=None):
+        click(x, y, hwnd)
+        s.windows.discard(OWN)
+        s.tabs[:] = [""]
+    monkeypatch.setattr(inputs, "vclick_at", closes)
+    with pytest.raises(inputs.TargetClosed, match="closed"):
+        d.open_url(URL)
+
+
+def test_the_page_before_is_forgotten(desk):
+    d, s = desk
+    d.flat = {OWN: ["what find() saw in the page before"], TARGET: ["kept"]}
+    d.open_url(URL)
+    assert d.flat == {TARGET: ["kept"]}
