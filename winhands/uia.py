@@ -6104,7 +6104,8 @@ class Desk:
                 return
             if seen and not got and text.rstrip(" ")[-1:] not in (",", ";"):  # (a separator makes a tag: not sent yet)
                 time.sleep(0.15)  # not just blank for a moment while the page draws it again
-                if not self._read_value(rec):
+                got = self._read_value(rec) or ""
+                if not got:
                     return True
             now = plain(got)
             if (want in now and (got != before or now == want)) or len(got) >= UIA_VALUE_CAP or "\u2026" in got:
@@ -6267,8 +6268,14 @@ class Desk:
         if self._state_now(rec, "CurrentIsEnabled", "enabled") is False:
             raise ValueError(f"{label} is disabled: it cannot be changed now")
         old = set()  # list items of the page that were there before the list opened
-        was_open = self._expanded(rec)
-        if not was_open:
+        if self._expanded(rec):
+            # A <select> tells its options. In a list that the page draws they are only known by looking before and after
+            # it opens. It is not closed to find out: a click on its box can land on an option drawn over it, and Escape
+            # can close the dialog around it
+            if not self._until(lambda: self._own_options(self._ctl(rec)), 1):
+                raise RuntimeError(f"{label} is already open, and its options cannot be told from the rest of the page: "
+                                   "nothing was changed. Click the option itself, or close the list and try again")
+        else:
             old = {self.reg.id_of(n) for n in self._snap(self._top_of(rec))[1] if n["role"] == "list item"}
             self.click(i)
         names, end = [], time.monotonic() + 3
@@ -6296,11 +6303,6 @@ class Desk:
                 opts = [n for n in flat if n["role"] == "list item" and self.reg.id_of(n) not in old]
                 names = [n["name"] for n in opts]
                 hit = choice(opts, lambda n: n["name"])
-                if hit and was_open and sum(loose(n["name"]) == want for n in opts) > 1:
-                    # which one is of the list is not known. It is not closed to find out: a click on its box can land on
-                    # an option drawn over it, and Escape can close the dialog around it
-                    raise LookupError(f"{label} was already open and the page has several items called {_clip(value)!r}: "
-                                      "nothing was changed. Click the option itself")
                 if hit and first == want and len(alike) == 1:
                     self._close_list(rec)
                     return

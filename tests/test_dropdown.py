@@ -211,23 +211,20 @@ def test_the_wrong_option_of_two_alike_is_told(monkeypatch):
         d.set_value(10, "MW")
 
 
-@pytest.mark.parametrize("twice", [True, False])
-def test_a_list_of_the_page_that_is_already_open_is_not_mixed_with_other_items(monkeypatch, twice):
-    """The side menu of the page can have an item with the same name, before the list."""
+def test_a_list_of_the_page_that_is_already_open_is_not_touched(monkeypatch):
+    """Its options cannot be told from other items of the page, such as those of a side menu."""
     d, box, keys = _list(monkeypatch, [], "Todo")
-    menu, opt = ({"role": "list item", "name": n, "id": i} for n, i in (("Reports" if twice else "Home", 3), ("Reports", 7)))
     d.reg = SimpleNamespace(id_of=lambda n: n["id"])
-    d._snap = lambda w: (None, [menu, opt])
+    d._snap = lambda w: (None, [{"role": "list item", "name": "Reports", "id": 3}])
     clicked = []
-
-    def click(i):
-        clicked.append(i)
-        box.update(open=False, v="Reports" if i == 7 else box["v"])
-    d.click, box["open"] = click, True
-    if twice:
-        with pytest.raises(LookupError, match="already open.*nothing was changed"):
-            d.set_value(10, "Reports")
-        assert clicked == keys == [] and box["v"] == "Todo"
-    else:
+    d.click, box["open"] = clicked.append, True
+    with pytest.raises(RuntimeError, match="already open.*nothing was changed"):
         d.set_value(10, "Reports")
-        assert clicked == [7] and box["v"] == "Reports" and keys == []
+    assert clicked == keys == [] and box["v"] == "Todo"
+
+
+def test_a_select_that_is_already_open_is_set(monkeypatch):
+    d, box, keys = _list(monkeypatch, ["a", "b"], "a")
+    box.update(open=True, at=0)
+    d.set_value(10, "b")
+    assert box["v"] == "b" and keys == [("down", 1), ("enter", 1)]

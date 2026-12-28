@@ -590,7 +590,9 @@ def _namespace(d, c=None):
             return builtins.type(text)  # Python's own type(x)
         if _cdp_on() and not real:
             return _cdp().type(text, id, name, role, enter, keys)
-        return d.type(text, id, name, role, enter, real)
+        told = d.type(text, id, name, role, enter, real)
+        if told:  # printed: a run only shows the value of its last line
+            ns["print"](told)
 
     def _route_key(spec, times=1, real=False):
         if _cdp_on() and not real:
