@@ -228,3 +228,19 @@ def test_a_select_that_is_already_open_is_set(monkeypatch):
     box.update(open=True, at=0)
     d.set_value(10, "b")
     assert box["v"] == "b" and keys == [("down", 1), ("enter", 1)]
+
+
+def test_an_open_select_that_closes_meanwhile_clicks_nothing(monkeypatch):
+    d, box, keys = _list(monkeypatch, ["a", "Reports"], "a")
+    d.reg = SimpleNamespace(id_of=lambda n: n["id"])
+    d._snap = lambda w: (None, [{"role": "list item", "name": "Reports", "id": 3}])  # a side menu
+    clicked, look, n = [], d._own_options, [0]
+
+    def closes(ctl, depth=4):
+        n[0] += 1
+        box["open"] = n[0] < 2
+        return look(ctl, depth)
+    d.click, d._own_options, box["open"] = clicked.append, closes, True
+    with pytest.raises(RuntimeError, match="closed before picking"):
+        d.set_value(10, "Reports")
+    assert clicked == keys == []

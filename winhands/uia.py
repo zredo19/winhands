@@ -6268,7 +6268,8 @@ class Desk:
         if self._state_now(rec, "CurrentIsEnabled", "enabled") is False:
             raise ValueError(f"{label} is disabled: it cannot be changed now")
         old = set()  # list items of the page that were there before the list opened
-        if self._expanded(rec):
+        was_open = self._expanded(rec)
+        if was_open:
             # A <select> tells its options. In a list that the page draws they are only known by looking before and after
             # it opens. It is not closed to find out: a click on its box can land on an option drawn over it, and Escape
             # can close the dialog around it
@@ -6298,6 +6299,8 @@ class Desk:
                 hit = None
                 if time.monotonic() >= end - 2:
                     break  # its options are all there at once
+            elif was_open:  # a <select> that closed meanwhile: the items left are not its options
+                raise RuntimeError(f"{label} closed before picking: nothing was changed, try again")
             else:  # a list the page draws itself
                 _, flat = self._snap(self._top_of(rec))
                 opts = [n for n in flat if n["role"] == "list item" and self.reg.id_of(n) not in old]
