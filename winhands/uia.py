@@ -543,9 +543,9 @@ for _f, _a, _r in (
     (_u32.ShowWindow, (_W.HWND, ctypes.c_int), _W.BOOL),
     (_u32.GetWindowLongW, (_W.HWND, ctypes.c_int), _W.LONG),
     (_u32.SetWindowLongW, (_W.HWND, ctypes.c_int, _W.LONG), _W.LONG),
-    (_u32.SetLayeredWindowAttributes, (_W.HWND, _W.COLORREF, _W.BYTE, _W.DWORD), _W.BOOL),
+    (_u32.SetLayeredWindowAttributes, (_W.HWND, _W.COLORREF, ctypes.c_ubyte, _W.DWORD), _W.BOOL),
     (_u32.GetLayeredWindowAttributes,
-     (_W.HWND, ctypes.POINTER(_W.COLORREF), ctypes.POINTER(_W.BYTE), ctypes.POINTER(_W.DWORD)), _W.BOOL),
+     (_W.HWND, ctypes.POINTER(_W.COLORREF), ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(_W.DWORD)), _W.BOOL),
     (_u32.RedrawWindow, (_W.HWND, ctypes.POINTER(_W.RECT), _W.HRGN, _W.UINT), _W.BOOL),
     (_u32.GetWindowRgnBox, (_W.HWND, ctypes.POINTER(_W.RECT)), ctypes.c_int),
     (_u32.MonitorFromWindow, (_W.HWND, _W.DWORD), _W.HMONITOR),
@@ -1618,7 +1618,7 @@ def _occluder_rect(x):
     if ex & 0x80 and cls != "Shell_TrayWnd":         # WS_EX_TOOLWINDOW
         return None
     if ex & 0x80000:                                 # WS_EX_LAYERED
-        alpha, flags = _W.BYTE(0), _W.DWORD(0)
+        alpha, flags = ctypes.c_ubyte(0), _W.DWORD(0)
         get_attr = getattr(_u32, "GetLayeredWindowAttributes", None)
         try:
             ok = bool(get_attr and get_attr(x, None, ctypes.byref(alpha), ctypes.byref(flags)))

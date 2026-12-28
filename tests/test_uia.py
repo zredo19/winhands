@@ -2999,6 +2999,15 @@ def test_occluder_rect_mirrors_chromium_is_window_visible_and_fully_opaque(monke
     assert {h for h in win if uia._occluder_rect(h)} == {1, 4, 9, 13}
 
 
+def test_window_alpha_is_read_unsigned_on_every_python():
+    # wintypes.BYTE is signed before Python 3.12: an opaque window (alpha 255) read as -1.
+    import ctypes
+    from winhands import overlay, uia
+
+    for get_attr in (uia._u32.GetLayeredWindowAttributes, overlay._u.GetLayeredWindowAttributes):
+        assert get_attr.argtypes[2] is ctypes.POINTER(ctypes.c_ubyte)
+
+
 def test_reveal_unoccluded_keeps_maximized_browser_ghosted_while_a_maximized_window_covers_it(monkeypatch):
     uia, ids, iconic = _dual_monitor_desktop(monkeypatch)
     brave, chrome = ids["BRAVE"], ids["CHROME"]

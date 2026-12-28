@@ -138,7 +138,7 @@ for _f, _res, _args in [
     (_u.GetSystemMetrics, ctypes.c_int, (ctypes.c_int,)),
     (_u.GetCursorPos, W.BOOL, (_P(W.POINT),)),
     (_u.GetForegroundWindow, W.HWND, ()),
-    (_u.GetLayeredWindowAttributes, W.BOOL, (W.HWND, _P(W.COLORREF), _P(W.BYTE), _P(W.DWORD))),
+    (_u.GetLayeredWindowAttributes, W.BOOL, (W.HWND, _P(W.COLORREF), _P(ctypes.c_ubyte), _P(W.DWORD))),
     (_u.MonitorFromWindow, W.HMONITOR, (W.HWND, W.DWORD)),
     (_u.MonitorFromPoint, W.HMONITOR, (W.POINT, W.DWORD)),
     (_u.GetMonitorInfoW, W.BOOL, (W.HMONITOR, _P(MONITORINFO))),
@@ -241,7 +241,7 @@ def _is_occluded(hwnd, bounds, skip=()):
         if ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW):
             return True
         if ex & WS_EX_LAYERED:
-            a, fl = W.BYTE(255), W.DWORD(0)
+            a, fl = ctypes.c_ubyte(255), W.DWORD(0)
             # UpdateLayeredWindow windows (no LWA_ALPHA) or low-alpha overlays don't solidly occlude
             if not _u.GetLayeredWindowAttributes(h, None, ctypes.byref(a), ctypes.byref(fl)) or not (fl.value & 2) or a.value < 200:
                 return True
