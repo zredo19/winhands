@@ -152,7 +152,7 @@ rules). To do those two steps yourself: `claude mcp add winhands --scope user --
 [`winhands/SKILL.md`](winhands/SKILL.md) to `~/.claude/skills/winhands/SKILL.md`.
 
 Any MCP client works: the server command is just `winhands` (stdio). Set `WINHANDS_OVERLAY=0` for silent mode,
-`WINHANDS_BORDER=0` for cursor-only, `WINHANDS_LINGER=15` for how long the thinking indicator stays up between
+`WINHANDS_BORDER=0` for cursor-only, `WINHANDS_LINGER=90` for how long the thinking indicator stays up between
 actions, and `WINHANDS_SHARED=0` for strict mode. From source:
 `pip install -e .` in a venv, then point the client at `python -m winhands`.
 

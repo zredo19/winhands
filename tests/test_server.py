@@ -479,7 +479,7 @@ def test_click_text_passes_resolved_hwnd_to_click_at(monkeypatch):
 
     clicked = []
     d = SimpleNamespace(
-        resolve=lambda: SimpleNamespace(NativeWindowHandle=777),
+        resolve=lambda: SimpleNamespace(NativeWindowHandle=777), _target_there=lambda: None,
         **{m: (lambda *a, **k: None) for m in server.DESK_HELPERS},
     )
     monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})
@@ -731,3 +731,14 @@ def test_new_tab_never_starts_a_browser_unasked_even_with_an_idle_browser_object
         ns["new_tab"]("https://x")
     d.confirmed = True
     assert ns["new_tab"]("https://x") == "started"
+
+
+def test_type_tells_in_the_output_of_run_when_enter_was_not_pressed(monkeypatch, capsys):
+    from types import SimpleNamespace
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+    said = []
+    ns = server._namespace(SimpleNamespace(**{**dict.fromkeys(server.DESK_HELPERS),
+                                           "type": lambda *a: "Enter was not pressed"}), c=None)
+    ns["print"] = said.append                                            # what run() puts there: it is not sys.stdout
+    ns["type"]("123456", id=1, enter=True)
+    assert said == ["Enter was not pressed"] and capsys.readouterr().out == ""

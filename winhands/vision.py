@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 
 def _np():
-    import numpy as np
+    from ._np import np
     return np
 
 
@@ -67,6 +67,7 @@ class Shot:
     size: tuple         # image (w, h)
     space: str = "screen"  # coordinates of box: "screen", or "tab:<targetId>" (viewport of a browser tab)
     hwnd: int = 0       # source window HWND when captured via grab_window (enables move-aware click_xy)
+    lost: bool = False  # of the window in front, taken because the target was closed: to look at, not to click
 
     def to_screen(self, x, y):
         return (round(self.box[0] + (x - self.margin) * self.scale),

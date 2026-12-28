@@ -12,10 +12,12 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import inputs, memory, vision
-from .uia import INTERACTIVE, Desk, FocusGuard, GuardBlocked, recover_ghosts
+from .tabwatch import TabWatch
+from .uia import (BROWSERS, INTERACTIVE, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
+                  _popup_owner, _title, free_children, recover_ghosts)
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
-LINGER = float(os.environ.get("WINHANDS_LINGER", "15"))           # s overlay stays in "thinking" between steps
+LINGER = float(os.environ.get("WINHANDS_LINGER", "90"))           # s overlay stays in "thinking" between steps
 SHARED = os.environ.get("WINHANDS_SHARED", "1") != "0"            # 0 = strict: any user input aborts a run
 VIRTUAL = os.environ.get("WINHANDS_VIRTUAL", "1") != "0"          # 1 = own virtual mouse + background input
 DENY = ["bitwarden", "1password", "keepass", "lastpass", "banco", "bank"]
@@ -128,24 +130,32 @@ def _init():
     state["tid"] = threading.get_ident()
     d = Desk(DENY)
     d.stop = inputs.check = vision.check = _check
-    d.on_first_ghost = _ensure_watchdog
+    d.on_first_ghost = inputs.on_mark = _ensure_watchdog
     inputs.virtual = VIRTUAL
-    inputs.target_hwnd = lambda: (d.win.NativeWindowHandle if d._alive(d.win) else 0)
+    inputs.target_hwnd = d.live_hwnd
+    inputs.target_closed = d.input_lost
 
     def _on_input_action():
         d.acted = True
         if d.win and d._alive(d.win):
             h = d.win.NativeWindowHandle
-            d.lock_window(h)
+            d.lock_window(h, show=False)  # the action may be on another window: that one was shown already
             d._reset_wake(h)
 
     inputs.on_action = _on_input_action
+    d.on_target = _target_used
     vision.cover = lambda region: _covered_target(d, region)
     vision.ensure_window = d.ensure_ready
     if SHARED:
         inputs.guard = _guard
     state["desk"] = d
     def _teardown():
+        try:
+            if d.__dict__.get("_openers") or d.__dict__.get("_lost_openers"):  # the session ended without done()
+                with auto.UIAutomationInitializerInThread():
+                    d.close_openers()
+        except Exception:
+            pass  # the windows below matter more
         try:
             d.release_ghosts()
         finally:
@@ -166,6 +176,8 @@ def _init():
             recover_ghosts()
         except Exception:
             pass
+    else:
+        free_children()
 
 
 def _covered_target(d, region):
@@ -416,8 +428,8 @@ HOOKS = Hooks()
 
 # ---------- REPL ----------
 
-DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find",
-                "wait_for", "wait_window", "focus", "minimize", "app", "windows", "sh", "reattach_tabs")
+DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find", "info",
+                "wait_for", "wait_window", "focus", "minimize", "app", "open_url", "windows", "sh", "reattach_tabs")
 INPUT_HELPERS = ("key_down", "key_up", "press", "hold", "type_keys", "move", "move_rel", "mouse_down",
                  "mouse_up", "click_at", "drag", "wheel", "vclick_at", "vmove", "vdrag", "vwheel",
                  "vkey", "vtext", "release_all", "cursor", "sleep")
@@ -535,12 +547,15 @@ def _namespace(d, c=None):
             cc = _cdp()
             if cc and cc.active:
                 cc.detach_active()
+            was = getattr(d, "_win_hwnd", 0)
             res = fn(*a, **k)
+            if getattr(d, "_win_hwnd", 0) != was:
+                _overlay_on(d)  # the program just opened, or the window it waited for, is where the work goes on
             _notify_overlay()
             return res
         return wrap
 
-    for name in ("app", "focus", "wait_window", "minimize"):
+    for name in ("app", "focus", "wait_window", "minimize", "open_url"):
         ns[name] = _to_desk(getattr(d, name))
 
     def _route_click(id=None, name=None, role=None, button="left", double=False, real=False, force=False):
@@ -575,7 +590,9 @@ def _namespace(d, c=None):
             return builtins.type(text)  # Python's own type(x)
         if _cdp_on() and not real:
             return _cdp().type(text, id, name, role, enter, keys)
-        return d.type(text, id, name, role, enter, real)
+        told = d.type(text, id, name, role, enter, real)
+        if told:  # printed: a run only shows the value of its last line
+            ns["print"](told)
 
     def _route_key(spec, times=1, real=False):
         if _cdp_on() and not real:
@@ -635,8 +652,10 @@ def _namespace(d, c=None):
                 vision.pending.append((jpeg, f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} of tab viewport "
                                              f"{shot.box}{'; ' + caption if caption else ''}"))
                 return shot.id
+            lost = not what and getattr(d, "_target_lost", lambda: False)()
             h = None if what else d.resolve().NativeWindowHandle
             shot, jpeg = vision.make_shot(tuple(what) if what else None, max_edge, grid, hwnd=h)
+            shot.lost = lost
             vision.pending.append((jpeg, f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} of screen "
                                          f"{shot.box}{'; ' + caption if caption else ''}"))
             return shot.id
@@ -649,6 +668,9 @@ def _namespace(d, c=None):
         if not vision.SHOTS:
             raise LookupError("no shot yet: observe(mode='shot') or show() first")
         s = vision.SHOTS[shot or max(vision.SHOTS)]
+        if getattr(s, "lost", False):
+            raise inputs.TargetClosed(f"shot {s.id} is of the window in front, because the target window was closed: "
+                                      "nothing was clicked. observe(target=...) the window to work in and take a new shot")
         sx, sy = s.to_screen(x, y)
         if not s.contains_screen(sx, sy):
             raise ValueError(f"({x},{y}) maps to ({sx},{sy}) outside shot {s.id} {s.box}")
@@ -669,6 +691,8 @@ def _namespace(d, c=None):
                     sx += r.left - s.box[0]
                     sy += r.top - s.box[1]
             inputs.vclick_at(sx, sy, button, count, hwnd=s.hwnd)
+        elif s.hwnd and not real and inputs.virtual:
+            raise inputs.TargetClosed(f"the window of shot {s.id} was closed: nothing was clicked")
         else:
             inputs.click_at(sx, sy, button, count, real=real)
         return sx, sy
@@ -680,6 +704,8 @@ def _namespace(d, c=None):
                 raise LookupError(f"text {text!r} not found in tab")
             _cdp().click_at(*p, button, count)
             return p
+        if not region:
+            d._target_there()
         target_h = None if region else d.resolve().NativeWindowHandle
         p = vision.find_text(text, region, hwnd=target_h)
         if p is None:
@@ -717,8 +743,8 @@ def _namespace(d, c=None):
         if d.confirmed or (cc and (cc.active or cc.running())):
             return
         raise GuardBlocked(f"{what} would start a separate browser with an empty profile. Use the user's own Brave/Chrome "
-                           "in the background instead: observe('Brave'), key('ctrl+t'), then type(url, id=<address bar>, "
-                           "enter=True). Only if the user asked for a separate browser: run(..., confirm=True)")
+                           "in the background instead: observe('Brave'), then open_url('https://...'). Only if the user "
+                           "asked for a separate browser: run(..., confirm=True)")
 
     def browser(url=None, kind=None, show=None, close=False):
         if not close:
@@ -772,10 +798,13 @@ def _window_visible_gate(hwnd):
     c = state.get("cdp")
     if c and c.active:
         return False
-    d = state.get("desk")
-    if d and hwnd in getattr(d, "ghosts", ()):
-        return False
-    return True
+    return not _parked_now(state.get("desk"), hwnd) and TABS.shown(hwnd)
+
+
+def _parked_now(d, h):
+    """Is h one of the windows parked off-screen? The book may be late: the user, or another session that shares the
+    window, can have brought it back. What counts is whether it is on the screen."""
+    return bool(d and h in getattr(d, "ghosts", ()) and not getattr(d, "_seen", lambda _: False)(h))
 
 
 def _cursor_visible(pos):
@@ -786,7 +815,7 @@ def _cursor_visible(pos):
         return True
     h = state.get("cursor_hwnd") or 0
     d = state.get("desk")
-    if not h or not _u32.IsWindow(h) or _u32.IsIconic(h) or (d and h in getattr(d, "ghosts", ())):
+    if not h or not _u32.IsWindow(h) or _u32.IsIconic(h) or _parked_now(d, h) or not TABS.shown(h):
         return False
     at = _u32.WindowFromPoint(wt.POINT(int(pos[0]), int(pos[1])))
     root = _u32.GetAncestor(at, 2) if at else None
@@ -800,15 +829,61 @@ def _cursor_move(ov, x, y):
     if state.get("overlay_off"):
         return
     try:
-        vh = getattr(inputs, "last_v_hwnd", [0])[0]
-        if vh and _u32.IsWindow(vh):
-            state["cursor_hwnd"] = vh
-        else:
-            d = state["desk"]
-            state["cursor_hwnd"] = d.win.NativeWindowHandle if d.win else 0
+        # last_v_hwnd is from the last background click: real input goes to the target instead
+        vh = getattr(inputs, "last_v_hwnd", [0])[0] if inputs.virtual and not inputs.consent else 0
+        h = vh if vh and _u32.IsWindow(vh) else getattr(state["desk"], "_win_hwnd", 0)
     except Exception:
+        h = 0
+    if h:
+        _show_on(h)  # before point(): it would come up where the previous task ended
+    else:
         state["cursor_hwnd"] = 0
     ov.point(x, y)
+
+
+TABS = TabWatch(title=_title, front=lambda: _u32.GetForegroundWindow(), idle=lambda: inputs.user_idle(),
+                working=lambda: bool(state.get("busy")) or time.monotonic() - state.get("run_end", -9.0) < 2.0,
+                active=lambda: bool(getattr(state.get("overlay"), "active", False)), on_change=_notify_overlay)
+
+
+def _show_on(h):
+    """winhands works in window h now: border, pill and cursor go there. A menu counts as the window it belongs to."""
+    h = _popup_owner(h) or h
+    state["cursor_hwnd"] = h
+    state["target_old"] = False
+    ov = _ov()
+    if not ov:
+        return
+    try:
+        TABS.mark(h if _is_browser(h) else 0)
+        ov.locate = lambda: state.get("cursor_hwnd") or 0
+        _overlay_state(ov, "acting")
+        ov.show(h)
+    except Exception:
+        pass
+
+
+def _is_browser(h):
+    return _class_name(h) == "Chrome_WidgetWin_1" and _exe_name(_pid(h)).lower() in BROWSERS
+
+
+def _target_used(h):
+    """Desk.on_target: a step of the running code is about to use window h."""
+    if state.get("acting"):
+        _show_on(h)
+
+
+def _follow_target(d, was, lost):
+    """A run ended and the target may have changed by itself: a dialog opened or closed, or the window is gone."""
+    h = getattr(d, "_win_hwnd", 0)
+    if lost:  # what observe() answers now is the window in front, the user's: not a place where winhands works
+        state["cursor_hwnd"], state["target_old"] = 0, True
+        ov = _ov_raw()
+        if ov:
+            ov.hide(0)
+    elif h and h != was:
+        state["cursor_hwnd"] = _popup_owner(h) or h
+        TABS.mark(h if _is_browser(h) else 0)
 
 
 FOCUS = FocusGuard(lambda: state.get("desk"))
@@ -817,6 +892,13 @@ Desk.reclaim = staticmethod(FOCUS._reclaim)
 
 def _has_bg(d):
     return bool(d and getattr(d, "has_bg_state", lambda: bool(getattr(d, "ghosts", None)))())
+
+
+def _show_stray(h):
+    """The user picked a browser window that showed only a sliver at the side of the screen."""
+    d = state.get("desk")
+    if d and h not in d.ghosts:
+        d.show_on_screen(h)
 
 
 def _unpark_picked(h):
@@ -890,6 +972,7 @@ def _ghost_minimized(h):
 
 GHOST_EXEC = ThreadPoolExecutor(1, thread_name_prefix="winhands-ghost")
 FOCUS.on_summon = lambda h: GHOST_EXEC.submit(_unpark_picked, h)
+FOCUS.on_stray = lambda h: GHOST_EXEC.submit(_show_stray, h)
 FOCUS.on_minimize = lambda h: GHOST_EXEC.submit(_ghost_minimized, h)
 FOCUS.on_reveal = lambda h: GHOST_EXEC.submit(_reveal_unoccluded, h)
 FOCUS.on_background = lambda h: GHOST_EXEC.submit(_keep_bg_awake, h)
@@ -939,6 +1022,7 @@ def _wants_screen(tree):
 
 
 def _exec(code, confirm):
+    _overlay_warm()
     d, c = state["desk"], state.get("cdp")
     first = state["ns"] is None
     if first:
@@ -952,6 +1036,8 @@ def _exec(code, confirm):
         print(*a, file=out, **k)
     ns["print"] = _print
     ns["observe"] = _echoing_observe(d, _print, c)
+    # after done(), or a long silence, the target is the last task's: the overlay waits for the first window used
+    going_on = not state.get("target_old") and time.monotonic() - state.get("run_end", -LINGER) < LINGER
     state.update(killed=False, timed_out=False, user=False, mouse0=None, done=False, task_active=True)
     t0 = time.monotonic()
     tree, parse_err = None, None
@@ -967,6 +1053,7 @@ def _exec(code, confirm):
     vision.pending.clear()
     inputs.fake_active.clear()
     d.mark()
+    inputs.last_v_hwnd[0] = 0
     err = ""
     aborted = False
     focus_armed = False
@@ -974,7 +1061,7 @@ def _exec(code, confirm):
         if not inputs.consent:
             FOCUS.arm()
             focus_armed = True
-        if not (c and c.active):
+        if going_on and not (c and c.active):
             _overlay_on(d)
         HOOKS.start(full_hooks=bool(inputs.consent))
         state["acting"] = True
@@ -1001,8 +1088,10 @@ def _exec(code, confirm):
         if c:
             c.confirmed = False
         _overlay_end(_ov_raw(), state["killed"] or state["user"] or aborted, state["done"])
+    state["run_end"] = time.monotonic()
     text = _clip_run_output(out.getvalue())
     tabs = ""
+    was, lost = getattr(d, "_win_hwnd", 0), False
     try:
         if d.detached and state["done"] and not aborted:
             try:
@@ -1018,6 +1107,7 @@ def _exec(code, confirm):
             after = "(aborted)"
         else:
             try:
+                lost = bool(getattr(d, "_target_lost", lambda: False)())
                 after = c.after_action() if (c and (c.active or c.acted)) else d.after_action()
             except BaseException as e:
                 if isinstance(e, (KeyboardInterrupt, SystemExit)):
@@ -1030,11 +1120,26 @@ def _exec(code, confirm):
                     after = f"(validate failed: {e})"
     finally:
         state["timed_out"] = False
+        state["run_end"] = time.monotonic()
+        if state["done"]:
+            state["target_old"] = True
+        else:
+            _follow_target(d, was, lost)
         if state["done"]:
             state["task_active"] = False
             if c and c.active:
                 c.done()
-            d.release_ghosts()
+            if getattr(d, "done_flag", False):  # after_action() did not run on the desktop: it does this
+                d.done_flag = False
+                try:
+                    d.close_openers()
+                except (Exception, Killed, RunTimeout):
+                    pass  # the windows below matter more
+            away = d.release_ghosts()
+            if away:
+                after += ("\nnote: window(s) " + ", ".join(f"hwnd={h}" for h in away) + " could not be put back yet: "
+                          f"winhands tries again within {GHOST_IDLE:g} s")
+                _ghost_wake.set()
         elif _has_bg(d):
             _ghost_wake.set()
         d.unlock_windows(clear_claims=bool(state["done"]))
@@ -1133,6 +1238,16 @@ def _ov_raw():
     return None if state.get("overlay_off") else state["overlay"]
 
 
+WARM_AFTER = 3  # s after the server starts, so it does not slow the client's connection down
+
+
+def _overlay_warm():
+    """A task that starts before WARM_AFTER does not wait for it."""
+    ov = _ov()
+    if ov and hasattr(ov, "warm"):
+        ov.warm()
+
+
 def _overlay_state(ov, s):
     if ov:
         try:
@@ -1166,33 +1281,23 @@ def _overlay_on(d):
     """Attach the window-scoped AI border + pill + cursor to `d.win`.
     The overlay itself hides automatically whenever the target is ghosted, minimized, off-screen, or 100% covered,
     and reappears instantaneously if the user summons/reveals the window to watch live."""
-    try:
-        h = d.win.NativeWindowHandle if d.win else 0
-    except Exception:
-        h = 0
-    state["cursor_hwnd"] = h
+    h = getattr(d, "_win_hwnd", 0)  # a plain number: asking a busy window through UIA could take seconds
     state["overlay_quiet"] = False
-    ov = _ov()
-    if ov and h:
-        _overlay_state(ov, "acting")
-
-        def target():
-            try:
-                return d.win.NativeWindowHandle if d.win else 0
-            except Exception:
-                return 0
-
-        ov.locate = target
-        ov.show(h)
+    if h:
+        _show_on(h)
+    else:
+        state["cursor_hwnd"] = 0
 
 
 def _observe(target, mode, region, grid, marks, frames, interval, scale):
     state["done"] = False
+    _overlay_warm()
     FOCUS.arm()
     try:
         return _observe_body(target, mode, region, grid, marks, frames, interval, scale)
     finally:
         state["timed_out"] = False
+        state["run_end"] = time.monotonic()
         d = state["desk"]
         d.unlock_windows(clear_claims=False)
         if _has_bg(d):
@@ -1237,12 +1342,17 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
     reg = tuple(region) if region else None
     if _cdp_route(d, c, target):
         return _observe_cdp(state.get("cdp") or c, mode, reg, grid, marks, scale)
-    info = None
+    info, lost = None, target is None and getattr(d, "_target_lost", lambda: False)()
     if mode in ("tree", "auto", "both", "diff") or marks:
         info = d.observe(target, "diff" if mode == "diff" else "tree")
     elif target is not None or reg is None:
-        d.win = d.resolve(target)
-    _overlay_on(d)
+        w = d.resolve(target)
+        if not lost:  # as in Desk.observe(): the window in front is shown, not made the target
+            d.win = w
+    if lost:
+        state["cursor_hwnd"] = 0  # the user's window: winhands does not work there
+    elif info or target is not None or reg is None:
+        _overlay_on(d)  # a region of the screen alone says nothing about the target, maybe the last task's
     head = ""
     if info:
         head = info["text"]
@@ -1263,11 +1373,12 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
     if mode in ("shot", "both") or (mode == "auto" and info and info["canvas"]):
         items = None
         if marks:
-            wh = d.win.NativeWindowHandle
+            wh = info["hwnd"]
             recs = [(i, d.reg.rec[i]) for i in sorted(d.reg.current.get(wh, ()))]
             items = [(i, r["rect"]) for i, r in recs
                      if r["role"] in INTERACTIVE and r["rect"][2] > r["rect"][0]][:60]
         shot, jpeg = vision.make_shot(reg, scale, grid, items, hwnd=h)
+        shot.lost = bool(h and lost)
         cap = (f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} image of screen {shot.box} "
                f"(click_xy(x, y, shot={shot.id}){'; rulers show screen coords' if grid else ''})")
         if state.get("client") == "antigravity":
@@ -1301,7 +1412,8 @@ def run(code: str, timeout: int = 30, confirm: bool = False, ctx: Context | None
     UIA/Bg: click(id|name=,role=) dclick rclick set_value(id,val) copy(id|name=,role=) paste(text,id=,replace=)
       action(id,'expand'|'collapse'|'toggle'|'select'|'scroll_into_view') type(text,id=|name=|role=,enter=)
       upload(path,id=|name=,role=) key('ctrl+s') menu('Archivo','Abrir...') scroll(id,dir,n)
-      find(role=,name=,raw=,fresh=) wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
+      find(role=,name=,raw=,fresh=) info(id)->dict wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
+      open_url('https://...') [background tab, same profile, no address bar; becomes the target]
       windows() observe(target,mode='tree'|'diff'|'tabs',quiet=False) done() overlay(on) sh(cmd)
       [windows()/find() return str (raw=True -> list[int]); sh, risky clicks (Send/Buy/Delete/Publish) & chat Enter need confirm=True]
     Separate headless browser (only if the user asks for one, confirm=True): browser(url,kind=,show=,close=) tabs/tab/new_tab/close_tab/navigate/reload/back/js/hover/dialog.
@@ -1325,6 +1437,10 @@ def main():
             inputs.on_move = lambda x, y: _cursor_move(ov, x, y)
             inputs.on_click = lambda btn: None if state.get("overlay_off") else ov.click()
             EXEC.submit(lambda: state["desk"].hidden.update(ov.windows))
+            warm = threading.Timer(WARM_AFTER, ov.warm)
+            warm.daemon = True
+            warm.start()
+    FOCUS.watch()  # from the start: a window left almost off-screen by an earlier session can be picked too
     mcp.run()
 
 

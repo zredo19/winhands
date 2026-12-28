@@ -1,6 +1,7 @@
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import pytest
 from winhands import inputs
 from winhands.inputs import _norm, interpolate, scan_of, combo
 
@@ -361,7 +362,7 @@ def test_virtual_pointer_actions_update_last_v_hwnd_before_on_move(monkeypatch):
     monkeypatch.setattr(inputs, "_u32", fake)
     monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda x=None, y=None, hwnd=None: hwnd or 55)
     monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
-    monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h, **k: None)
     monkeypatch.setattr(inputs, "_class_name", lambda h: "Notepad")
     monkeypatch.setattr(inputs, "on_move", lambda x, y: seen.append((x, y, inputs.last_v_hwnd[0])))
     monkeypatch.setattr(inputs, "on_click", None)
@@ -592,21 +593,138 @@ def test_page_focus_comes_back_when_another_window_of_the_browser_took_it(monkey
     assert sent == [(9, 0x0006)]
 
 
-def test_typing_does_not_take_the_focus_again_for_every_letter_next_to_the_users_window(monkeypatch):
+def _beside(monkeypatch):
+    """Window 9 is worked on; 77 is the user's window of the same browser (same UI thread) and is in front; 88 is
+    another program. log: (how, hwnd, msg, was it marked as a child window at that moment)."""
     from types import SimpleNamespace
-    sent, lost, idle = [], [False], [0.0]
-    monkeypatch.setattr(inputs, "_page_focus", lambda h, force=False: sent.append(h))
-    monkeypatch.setattr(inputs, "_lost_focus", lambda r: lost[0])
-    monkeypatch.setattr(inputs, "user_idle", lambda: idle[0])
+    style, log, tids, front = {9: 0x16CF0000, 77: 0x16CF0000}, [], {9: 2, 77: 2, 88: 3}, [77]
+    child = lambda h: bool(style[h] & 0x40000000)
     monkeypatch.setattr(inputs, "check", None)
-    monkeypatch.setattr(inputs.time, "sleep", lambda s: idle.__setitem__(0, idle[0] + 0.2))
-    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(                    # 77: the user's window, same browser
-        GetAncestor=lambda h, f: h, GetForegroundWindow=lambda: 77, GetWindowThreadProcessId=lambda h, p: 1))
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_client_lp", lambda *a: 0)
+    monkeypatch.setattr(inputs, "fake_active", set())
+    monkeypatch.setattr(inputs, "_fake_active_state", {})
+    monkeypatch.setattr(inputs, "_last_input_tick", lambda: 1)
+    monkeypatch.setattr(inputs, "_lost_focus", lambda r: False)
+    monkeypatch.setattr(inputs, "sleep", lambda s: None)
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        GetAncestor=lambda h, f: h, GetForegroundWindow=lambda: front[0], IsHungAppWindow=lambda h: 0,
+        GetWindowThreadProcessId=lambda h, p: tids[h], GetWindowLongW=lambda h, i: style[h],
+        SetWindowLongW=lambda h, i, v: style.__setitem__(h, v),
+        PostMessageW=lambda h, m, *a: log.append(("post", h, m, child(h))) or 1,
+        SendMessageTimeoutW=lambda h, m, *a: log.append(("send", h, m, child(h))) or 1))
+    return style, log, front
+
+
+def test_the_page_hears_it_is_active_beside_the_users_window_without_taking_the_front(monkeypatch):
+    style, log, front = _beside(monkeypatch)
+    inputs._page_focus(9)
+    assert log == [("send", 9, 6, True)] and style[9] == 0x16CF0000      # heard it as a child, a normal window again
+    front[0] = 88                                                        # the user is in another program: as always
+    inputs._page_focus(9)
+    assert log[-1] == ("send", 9, 6, False) and style[9] == 0x16CF0000
+
+
+def test_a_click_beside_the_users_window_is_handled_while_it_cannot_take_the_front(monkeypatch):
+    style, log, front = _beside(monkeypatch)
+    inputs._click_at(9, 5, 5, "left", 1, 0)
+    log[:] = [x for x in log if x[2]]                                    # without the waits for the queue (WM_NULL)
+    assert log == [("send", 9, 0x0006, True), ("post", 9, 0x0200, False), ("send", 9, 0x0201, True),
+                   ("post", 9, 0x0202, False)]                           # the button up needs a normal owner window
+    assert style[9] == 0x16CF0000
+    front[0] = 88
+    log.clear()
+    inputs._click_at(9, 5, 5, "left", 1, 0)
+    assert [x for x in log if x[2] == 0x0201] == [("post", 9, 0x0201, False)]
+
+
+def test_a_double_click_beside_the_users_window_keeps_its_order(monkeypatch):
+    _, log, _ = _beside(monkeypatch)
+    inputs._click_at(9, 5, 5, "left", 2, 0)
+    presses = [(how, m) for how, _, m, _ in log if m in (0x0201, 0x0202, 0x0203)]
+    # a sent message overtakes a posted one: the first button up has to be sent too
+    assert presses == [("send", 0x0201), ("send", 0x0202), ("send", 0x0203), ("post", 0x0202)]
+
+
+def test_two_clicks_beside_the_users_window_keep_their_order_on_a_busy_page(monkeypatch):
+    _beside(monkeypatch)
+    queue, done = [], []
+
+    def send(h, m, *a):  # Windows hands over sent messages first; each answer lets the thread take one posted message
+        if m:
+            done.append(m)
+        elif queue:
+            done.append(queue.pop(0))
+        return 1
+    monkeypatch.setattr(inputs, "_pointer_queue", {})
+    monkeypatch.setattr(inputs._u32, "PostMessageW", lambda h, m, *a: queue.append(m) or 1)
+    monkeypatch.setattr(inputs._u32, "SendMessageTimeoutW", send)
+    inputs._click_at(9, 5, 5, "left", 1, 0)
+    inputs._click_at(9, 50, 5, "left", 1, 0)
+    assert [m for m in done + queue if m != 6] == [0x200, 0x201, 0x202] * 2
+
+
+def test_an_open_list_is_clicked_without_telling_it_that_it_is_active(monkeypatch):
+    _, log, _ = _beside(monkeypatch)
+    inputs._click_at(9, 5, 5, "left", 1, 0, activate=False)
+    assert not [x for x in log if x[2] == 0x0006]
+
+
+def test_typing_beside_the_users_window_does_not_repeat_the_focus_for_every_letter(monkeypatch):
+    _, log, front = _beside(monkeypatch)
     inputs._keep_page_focus(9)
-    assert sent == []                                                       # still has it: leave the user's typing alone
-    lost[0] = True
     inputs._keep_page_focus(9)
-    assert sent == [9] and idle[0] >= 0.4                                   # gone: back once they stop typing
+    assert log == [("send", 9, 6, True)]                                 # once, and never with the real focus
+    front[0] = 88
+    inputs._keep_page_focus(9)
+    assert len(log) == 2                                                 # the window in front changed: tell it again
+
+
+def test_window_is_normal_again_when_the_click_is_stopped_halfway(monkeypatch):
+    style, _, _ = _beside(monkeypatch)
+
+    def stop(*a):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(inputs._u32, "SendMessageTimeoutW", stop)
+    for act in (lambda: inputs._tell_active(9, beside=True), lambda: inputs._press(9, 0x0201, 1, 0)):
+        with pytest.raises(KeyboardInterrupt):
+            act()
+        assert style[9] == 0x16CF0000
+
+
+def test_a_hung_window_is_never_marked_as_a_child(monkeypatch):
+    _, log, _ = _beside(monkeypatch)
+    monkeypatch.setattr(inputs._u32, "IsHungAppWindow", lambda h: 1)
+    inputs._press(9, 0x0201, 1, 0)
+    assert log == [("post", 9, 0x0201, False)]
+
+
+@pytest.mark.parametrize("key, bubble, goes_to", [("esc", 91, 91), ("Escape", 91, 91), ("esc", 0, 42), ("f5", 91, 42)])
+def test_escape_closes_the_open_bubble_and_other_keys_go_to_the_page(monkeypatch, key, bubble, goes_to):
+    """The bubble has the keyboard: Escape sent to the browser window never closed it, and it kept the front."""
+    posted, told = [], []
+
+    class U:
+        GetAncestor = staticmethod(lambda h, f: 42 if f == 3 else h)
+        GetWindowThreadProcessId = staticmethod(lambda h, p: 7)
+        IsWindowVisible = staticmethod(lambda h: 1)
+        GetAsyncKeyState = staticmethod(lambda vk: 0)
+        GetForegroundWindow = staticmethod(lambda: 5)
+        MapVirtualKeyW = staticmethod(lambda vk, t: 1)
+        PostMessageW = staticmethod(lambda h, m, w, l: posted.append((h, m)))
+        SendMessageTimeoutW = staticmethod(lambda h, m, *a: m and posted.append((h, m)) or 1)
+
+        @staticmethod
+        def GetGUIThreadInfo(tid, p):
+            p._obj.hwndActive = bubble or 42
+            return 1
+    monkeypatch.setattr(inputs, "_u32", U)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+    monkeypatch.setattr(inputs, "_page_focus", lambda h: told.append(h))
+    inputs._vkey_at(42, key, 1)
+    assert [x for x in posted if x[1] != 0x0102] == [(goes_to, 0x0100), (goes_to, 0x0101)]
+    assert told == ([] if goes_to == 91 else [42])  # telling the browser window it is active would move the front
 
 
 def _slow_window():
