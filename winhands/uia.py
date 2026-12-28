@@ -5595,14 +5595,14 @@ class Desk:
 
     def _control_below(self, rec, live, y):
         """Did the last snapshot show another control at height y, under the middle of this thin field? One that
-        also holds the field itself is its wrapper, not a neighbour."""
-        x0, y0, x1, y1 = live["rect"]
-        ro, lo = rec.get("win_origin"), live.get("win_origin")
-        dx, dy = (lo[0] - ro[0], lo[1] - ro[1]) if (ro and lo) else (0, 0)  # the window moved since the snapshot
-        cx, cy, y = (x0 + x1) // 2 - dx, (y0 + y1) // 2 - dy, y - dy
+        holds the whole field is its wrapper, not a neighbour."""
+        x0, y0, x1, y1 = rec["rect"]
+        y -= live["rect"][1] - y0  # the window or the page moved since the snapshot
+        cx = (x0 + x1) // 2
         for n in self.__dict__.get("flat", {}).get(rec["hwnd"], ()):
             a, b, c, e = n["rect"]
-            if n["role"] in ROW_CONTROLS and a <= cx < c and b <= y < e and not b <= cy < e:
+            wraps = a <= x0 and b <= y0 and c >= x1 and e >= y1
+            if n["role"] in INTERACTIVE and n["role"] != "document" and a <= cx < c and b <= y < e and not wraps:
                 return True
         return False
 
@@ -5620,11 +5620,12 @@ class Desk:
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         seen = rec.get("rect") or live["rect"]
-        if (was_focused and rec.get("role") == "edit" and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40
-                and not self._control_below(rec, live, y0 + 14)):
+        if was_focused and rec.get("role") == "edit" and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
             # A code editor (Power Apps formula bar) shows a 2 px strip on the edge of its bar: a click on the strip
             # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
             # Without the focus it may be a plain field almost out of view, with a button below: its centre is clicked.
+            if self._control_below(rec, live, y0 + 14):
+                return True  # it has the keyboard, and keys wake the page themselves: no click, so nothing is pressed
             cy = y0 + 14
         inputs.vclick_at(cx, cy, hwnd=h)
         if self._wait_focus(rec):

@@ -2259,9 +2259,14 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
     wrap, below = {"role": "combo box", "rect": (470, 255, 1800, 290)}, {"role": "button", "rect": (1000, 265, 1200, 290)}
     d.flat = {9: [strip, wrap]}  # what holds the strip itself is not below it
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
-    d.flat = {9: [strip, below]}  # a button right there: the click must not press it
-    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
-    assert clicks == [(1136, 261), (1136, 274), (1136, 261)]
+    assert clicks == [(1136, 261), (1136, 274)]
+    # A control right there: no click at all. On it, it would be pressed; on the strip, the focus would be lost
+    moved = {"rect": (476, 360, 1797, 362)}  # a banner pushed the page down since the snapshot
+    for other in (below, {**below, "role": "tab item"}, {**below, "rect": (1000, 261, 1200, 290)}):  # 1 px over it
+        d.flat = {9: [strip, other]}
+        assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+        assert d._focus_edit(strip, moved, 9) is True
+    assert len(clicks) == 2
 
 
 def test_a_page_that_goes_blank_again_with_the_same_title_is_woken_again(monkeypatch):
