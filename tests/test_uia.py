@@ -1580,14 +1580,14 @@ def test_copy_timeout_returns_rec_value_without_keyerror_and_retries_2px_monaco(
     d._id = lambda i, name, role: 72
     d._checked = lambda i: (rec, {"role": "edit", "name": "Power Fx", "rect": rec["rect"]})
     d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=False)
-    d._wait_focus = lambda r, timeout=0.45: len(clicks) >= 2  # fails 1st click on 2px strip, succeeds on y0+14 retry
+    d._wait_focus = lambda r, timeout=0.45: len(clicks) >= 2  # the 1st click is lost, the retry gets there
 
     # Clipboard never changes from sentinel -> falls back to rec["value"] cleanly (never KeyError on live["value"])
     ticks = iter([0.0, 0.0, 1.0])
     monkeypatch.setattr(uia.time, "monotonic", lambda: next(ticks, 2.0))
     assert d.copy(72) == "RGBA(0;0;0;0)"
     assert clip[0] == "user_prev"
-    assert clicks == [(1132, 261), (1132, 274)]
+    assert clicks == [(1132, 274), (1132, 274)]  # never the strip itself: it is the edge of the bar
 
 
 def test_action_expand_and_collapse_chromium_tree_item_uses_aria_label_and_arrows(monkeypatch):
@@ -2226,6 +2226,44 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
     d.resolve = lambda target=None: d.win
     out3 = d.after_action()
     assert d.win is picker and "Abrir" in out3
+
+
+def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the_focus(monkeypatch):
+    """Power Apps Studio: a click on the 2 px strip of the focused formula bar gives the focus to the property box
+    beside it, and the focus read right after the click is still the old one: set_value() could not replace it."""
+    from winhands import uia
+    clicks = []
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: clicks.append((x, y)))
+    d = object.__new__(uia.Desk)
+    d._wait_focus = lambda rec, timeout=0.45: True
+    d._scroll_if_clipped = lambda rec, live, cy, force=False: live
+    strip = {"hwnd": 9, "role": "edit", "rect": (476, 260, 1797, 262)}
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    dot = {"hwnd": 9, "role": "edit", "rect": (100, 300, 101, 301)}  # a visually hidden input is not an editor
+    assert d._focus_edit(dot, {"rect": dot["rect"]}, 9) is True
+    half_hidden = {"hwnd": 9, "role": "edit", "rect": (100, 200, 500, 232)}  # a plain field, now under a sticky header
+    assert d._focus_edit(half_hidden, {"rect": (100, 200, 500, 204)}, 9) is True
+    assert d._focus_edit({**half_hidden, "rect": (100, 200, 500, 207)}, {"rect": (100, 200, 500, 207)}, 9) is True
+    assert clicks == [(1136, 274), (100, 300), (300, 202), (300, 203)]
+
+
+def test_a_page_that_goes_blank_again_with_the_same_title_is_woken_again(monkeypatch):
+    from winhands import uia
+    now, pulses = [100.0], []
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(uia, "_needs_wake", lambda tree: tree == "blank")
+    monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
+    d = object.__new__(uia.Desk)
+    d._pulse_wake = lambda h, hold=0.14: pulses.append(now[0])
+    assert d._wake_page(-9, "blank") is True
+    now[0] = 110.0
+    assert d._wake_page(-9, "blank") is False  # never filled in: a real canvas app is not pulsed again and again
+    assert d._wake_page(-9, "page") is False
+    now[0] = 120.0
+    assert d._wake_page(-9, "blank") is True
+    assert pulses == [100.0, 120.0]
 
 
 def test_focus_edit_wakes_occluded_chromium_and_rearms_active_on_retry(monkeypatch):
