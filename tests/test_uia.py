@@ -2228,6 +2228,108 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
     assert d.win is picker and "Abrir" in out3
 
 
+def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the_focus(monkeypatch):
+    """Power Apps Studio: a click on the 2 px strip of the focused formula bar gives the focus to the property box
+    beside it, and the focus read right after the click is still the old one: set_value() could not replace it."""
+    from types import SimpleNamespace
+    from winhands import uia
+    clicks, focused = [], [True]
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: clicks.append((x, y)))
+    d = object.__new__(uia.Desk)
+    d._ctl = lambda rec: SimpleNamespace(HasKeyboardFocus=focused[0])
+    d._wait_focus = lambda rec, timeout=0.45: True
+    d._scroll_if_clipped = lambda rec, live, cy, force=False: live
+    strip = {"hwnd": 9, "role": "edit", "rect": (476, 260, 1797, 262)}
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    dot = {"hwnd": 9, "role": "edit", "rect": (100, 300, 101, 301)}  # a visually hidden input is not an editor
+    assert d._focus_edit(dot, {"rect": dot["rect"]}, 9) is True
+    half_hidden = {"hwnd": 9, "role": "edit", "rect": (100, 200, 500, 232)}  # a plain field, now under a sticky header
+    assert d._focus_edit(half_hidden, {"rect": (100, 200, 500, 204)}, 9) is True
+    assert d._focus_edit({**half_hidden, "rect": (100, 200, 500, 207)}, {"rect": (100, 200, 500, 207)}, 9) is True
+    assert clicks == [(1136, 274), (100, 300), (300, 202), (300, 203)]
+    clicks.clear()
+    focused[0] = False  # maybe a plain field with 2 px in view: below it there can be a button
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    assert clicks == [(1136, 261)]
+    clicks.clear()
+    focused[0] = True
+    slider = {**strip, "role": "slider"}  # thin by design, not a text field
+    assert d._focus_edit(slider, {"rect": strip["rect"]}, 9) is True
+    wrap, below = {"role": "combo box", "rect": (470, 255, 1800, 290)}, {"role": "button", "rect": (1000, 265, 1200, 290)}
+    d.flat = {9: [strip, wrap]}  # what holds the strip itself is not below it
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    assert clicks == [(1136, 261), (1136, 274)]
+    # A control right there: no click at all. On it, it would be pressed; on the strip, the focus would be lost
+    moved = {"rect": (476, 360, 1797, 362)}  # a banner pushed the page down since the snapshot
+    for other in (below, {**below, "role": "tab item"}, {**below, "rect": (1000, 261, 1200, 290)}):  # 1 px over it
+        d.flat = {9: [strip, other]}
+        assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+        assert d._focus_edit(strip, moved, 9) is True
+    d.flat = {9: [strip, {**below, "rect": (900, 265, 1000, 290)}]}
+    assert d._focus_edit(strip, {"rect": (476, 260, 1397, 262)}, 9) is True  # narrower now: its middle is over it
+    d.flat = {9: [strip, {**below, "rect": (1000, 365, 1200, 390)}]}  # a fixed panel: the page moved, it did not
+    assert d._focus_edit(strip, moved, 9) is True
+    reads = iter([True, False])  # the first read was the old focus: nothing may be typed
+    d._ctl = lambda rec: SimpleNamespace(HasKeyboardFocus=next(reads))
+    d.flat = {9: [strip, below]}
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is False
+    assert len(clicks) == 2
+    reads = iter([True, False])  # the click gave the focus to something else, and the read right after it is old
+    d.flat = {9: [strip]}
+    d._wait_focus = lambda rec, timeout=0.45: timeout == 0.45
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is False
+
+
+def test_a_page_that_goes_blank_again_with_the_same_title_is_woken_again(monkeypatch):
+    from winhands import uia
+    now, pulses = [100.0], []
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(uia, "_needs_wake", lambda tree: tree == "blank")
+    monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
+    d = object.__new__(uia.Desk)
+    d._pulse_wake = lambda h, hold=0.14: pulses.append(now[0])
+    assert d._wake_page(-9, "blank") is True
+    now[0] = 110.0
+    assert d._wake_page(-9, "blank") is False  # never filled in: a real canvas app is not pulsed again and again
+    assert d._wake_page(-9, "page") is False
+    now[0] = 120.0
+    assert d._wake_page(-9, "blank") is True
+    assert pulses == [100.0, 120.0]
+    for t in range(121, 135):  # content that comes and goes (an ad, an embedded canvas) does not pulse every time
+        now[0] = float(t)
+        assert d._wake_page(-9, "page") is False
+        assert d._wake_page(-9, "blank") is False
+    now[0] = 135.0
+    assert d._wake_page(-9, "blank") is True
+
+
+def test_snap_remembers_that_the_pulse_filled_the_page_so_it_can_be_woken_again(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    now, pulses = [100.0], []
+    page = {"rid": 1, "role": "window", "name": "", "rect": (0, 0, 100, 100), "children": []}
+    trees = iter(["blank", page, "blank", page])
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(uia, "_needs_wake", lambda tree: tree == "blank")
+    monkeypatch.setattr(uia, "_top_docs", lambda tree: [])
+    monkeypatch.setattr(uia, "flatten", lambda tree: [])
+    monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    d = object.__new__(uia.Desk)
+    d.reg, d.flat = uia.Registry(), {}
+    d.ensure_ghost = d._is_ghost = lambda h: False
+    d._popups = lambda w: []
+    d._tree = lambda w, g: next(trees)
+    d._pulse_wake = lambda h, **kw: pulses.append(now[0])
+    d._snap(SimpleNamespace(NativeWindowHandle=-9))
+    now[0] = 120.0  # blank again, and no snapshot in between saw the page filled
+    d._snap(SimpleNamespace(NativeWindowHandle=-9))
+    assert pulses == [100.0, 120.0]
+
+
 def test_focus_edit_wakes_occluded_chromium_and_rearms_active_on_retry(monkeypatch):
     from winhands import uia
     events = []

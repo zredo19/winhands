@@ -4537,6 +4537,8 @@ class Desk:
             if _needs_wake(main):
                 # Still blank (e.g. OAuth popup / slow SPA still loading over network): allow future wake after cooldown
                 self.__dict__.get("woken", {}).pop((h, _title(h)), None)
+            else:
+                self.__dict__.setdefault("_refilled", set()).update(k for k in self.__dict__.get("woken", ()) if k[0] == h)
         else:
             dirty = self.__dict__.get("_occ_dirty")
             if dirty and h in dirty and _class_name(h) == "Chrome_WidgetWin_1":
@@ -4759,14 +4761,20 @@ class Desk:
         navigations with the same title still wake; 1.5 s cooldown protects real canvas apps."""
         if _class_name(h) != "Chrome_WidgetWin_1" or h == _u32.GetForegroundWindow():
             return False
-        if not _needs_wake(tree):
-            return False
         woken = self.__dict__.setdefault("woken", {})
-        last_w = self.__dict__.setdefault("_wake_ts", {})
+        refilled = self.__dict__.setdefault("_refilled", set())
         key = (h, _title(h))
-        now = time.monotonic()
-        if key in woken or now - last_w.get(h, 0.0) < 1.5:
+        if not _needs_wake(tree):
+            if key in woken:
+                refilled.add(key)  # it can go blank again with the same title: then it is woken again
             return False
+        last_w = self.__dict__.setdefault("_wake_ts", {})
+        now = time.monotonic()
+        if now - last_w.get(h, 0.0) < 1.5:
+            return False
+        if key in woken and (key not in refilled or now - woken[key] < 15):  # 15 s: content that comes and goes
+            return False
+        refilled.discard(key)
         woken[key] = last_w[h] = now
         self.__dict__.get("_occ_dirty", set()).discard(h)
         self._pulse_wake(h, hold=0.30)  # initial wake of blank canvas pane needs ~300ms for heavy SPAs (WhatsApp/Power Apps)
@@ -5585,6 +5593,29 @@ class Desk:
             time.sleep(0.03)
         return False
 
+    def _control_below(self, rec, live, y):
+        """Did the last snapshot show another control at height y, under the middle of this thin field? One that
+        holds the whole field is its wrapper, not a neighbour."""
+        x0, y0, x1, y1 = rec["rect"]
+        lx0, ly0, lx1, _ = live["rect"]
+        ys = {y, y - (ly0 - y0)}  # the page moved since the snapshot; a fixed panel over it did not
+        cx = (lx0 + lx1) // 2 - (lx0 - x0)
+        for n in self.__dict__.get("flat", {}).get(rec["hwnd"], ()):
+            a, b, c, e = n["rect"]
+            wraps = a <= x0 and b <= y0 and c >= x1 and e >= y1
+            if n["role"] in INTERACTIVE and n["role"] != "document" and a <= cx < c and not wraps \
+                    and any(b <= v < e for v in ys):
+                return True
+        return False
+
+    def _still_focused(self, rec):
+        """Focus read once more after a pause: the read right after an action can still be the old one."""
+        time.sleep(0.10)
+        try:
+            return bool(self._ctl(rec).HasKeyboardFocus)
+        except Exception:
+            return False
+
     def _focus_edit(self, rec, live, h):
         """Focus a Chromium edit/Monaco/Lexical field in background: auto-scrolls clipped edits into view first;
         if an occluded renderer or sticky footer blocks the first click, scrolls via ScrollIntoView + flushes
@@ -5598,8 +5629,18 @@ class Desk:
         live = self._scroll_if_clipped(rec, live, (y0 + y1) // 2)
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        seen, below = rec.get("rect") or live["rect"], False
+        if was_focused and rec.get("role") == "edit" and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
+            # A code editor (Power Apps formula bar) shows a 2 px strip on the edge of its bar: a click on the strip
+            # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
+            # Without the focus it may be a plain field almost out of view, with a button below: its centre is clicked.
+            if self._control_below(rec, live, y0 + 14):
+                # It has the keyboard, and keys wake the page themselves: no click, so nothing is pressed. Read the
+                # focus again first: the one above can be older than the last action.
+                return self._still_focused(rec)
+            cy, below = y0 + 14, True
         inputs.vclick_at(cx, cy, hwnd=h)
-        if self._wait_focus(rec):
+        if self._wait_focus(rec) and (not below or self._still_focused(rec)):
             time.sleep(0.03 if was_focused else 0.10)  # let heavy Monaco/Power Fx editors mount keybindings on focus
             return True
         # First click missed (e.g. sticky footer covered the edit or occluded renderer dropped it):
