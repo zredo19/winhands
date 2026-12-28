@@ -166,3 +166,18 @@ def test_a_list_drawn_by_the_page_may_show_a_short_label_or_nothing(monkeypatch,
     else:
         with pytest.raises(RuntimeError, match="after picking"):
             d.set_value(10, "Chile (+56)")
+
+
+def test_a_search_list_with_a_field_inside_is_written_in_that_field(monkeypatch):
+    d, box, _ = _list(monkeypatch, [], "")
+    field = {"role": "edit", "name": "interior", "id": 11, "children": []}
+    combo = {"role": "combo box", "name": "Fruta", "id": 10, "children": [field]}
+    d.flat, d.reg = {9: [combo, field]}, SimpleNamespace(id_of=lambda n: n["id"])
+    outer, wrote = d._checked, []
+    d._id = lambda i, n, r: i
+    d._checked = lambda i: outer(i) if i == 10 else ({"hwnd": 9, "role": "edit", "name": "interior", "settable": True},
+                                                     {"rect": (1, 1, 80, 19)})
+    d._require_focus = lambda *a: None
+    d._write_checked = lambda rec, h, value, write: wrote.append((rec["name"], value))
+    d.set_value(10, "nuevo")
+    assert wrote == [("interior", "nuevo")] and not box["open"]

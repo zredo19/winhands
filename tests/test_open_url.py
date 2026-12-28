@@ -7,6 +7,7 @@ import pytest
 from winhands import inputs, uia
 
 TARGET, OWN, FRONT = 5, 9, 77
+PRIVATE = getattr(uia, "_private_window", None)
 CMD = r'"C:\Apps\brave.exe" --profile-directory="Profile 3"'
 CHILD = 0x40000000
 
@@ -16,7 +17,7 @@ def desk(monkeypatch, tmp_path):
     """A browser: `tabs` of the own window (the last one is selected) and what each click did."""
     d = uia.Desk.__new__(uia.Desk)
     s = SimpleNamespace(tabs=[], launched=[], opened=[], style={OWN: 0}, marked=[], posted=[], front=0, windows={TARGET},
-                        answers=True)
+                        answers=True, private=False)
     d.stop, d.ghosts, d.win = (lambda: None), {}, SimpleNamespace(NativeWindowHandle=TARGET)
     d.auto = SimpleNamespace(ControlFromHandle=lambda h: SimpleNamespace(NativeWindowHandle=h))
 
@@ -46,7 +47,9 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(uia.time, "sleep", lambda x: t.__setitem__(0, t[0] + x))
     monkeypatch.setattr(uia, "_GHOST_DIR", tmp_path)
     monkeypatch.setattr(uia, "_browser_command", lambda h: CMD if h in (TARGET, OWN) else "")
-    monkeypatch.setattr(uia, "_title", lambda h: s.tabs[-1])
+    monkeypatch.setattr(uia, "_title", lambda h: s.tabs[-1] if h == OWN and s.tabs else "Target - Brave")
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: sorted(s.windows))
+    monkeypatch.setattr(uia, "_private_window", lambda ctl: s.private, raising=False)
     monkeypatch.setattr(uia, "_user_window", lambda h: True)
     monkeypatch.setattr(uia, "_pid", lambda h: h)
     monkeypatch.setattr(uia, "_exe", lambda p: "brave.exe")
@@ -224,3 +227,51 @@ def test_its_tab_is_found_when_the_browser_adds_its_memory_to_the_name(desk):
     d.win = SimpleNamespace(NativeWindowHandle=TARGET)
     d.open_url("https://a.example/2")
     assert len(s.launched) == 1 and s.opened[-1] == "https://a.example/2"
+
+
+@pytest.mark.parametrize("private", [True, None])               # None: it cannot be told
+def test_an_address_of_a_private_window_never_goes_to_the_normal_profile(desk, private):
+    d, s = desk
+    s.private = private
+    with pytest.raises(RuntimeError, match="private"):
+        d.open_url(URL)
+    assert s.launched == []
+
+
+@pytest.mark.parametrize("name, private", [
+    ("Correo - Google Chrome", False), ("Correo - Google Chrome - Ana (trabajo)", False), ("a (b) - Brave", False),
+    ("Correo - Google Chrome (inc\u00f3gnito)", True), ("x - Brave (Privado)", True),
+    ("x - Perfil 1: Microsoft\u200b Edge", False), ("x - Microsoft\u200b Edge (InPrivate)", True), (None, None)])
+def test_a_private_window_is_known_by_the_name_of_its_root_view(name, private):
+    view = SimpleNamespace(ClassName="BraveBrowserRootView", Name=name, GetChildren=list)
+    kids = [SimpleNamespace(ClassName="Other", Name="", GetChildren=lambda: [view] if name else [])]
+    assert PRIVATE(SimpleNamespace(ClassName="Chrome_WidgetWin_1", Name="x", GetChildren=lambda: kids)) is private
+
+
+def test_it_says_so_when_the_page_does_not_load(desk, monkeypatch):
+    d, s = desk
+    monkeypatch.setattr(uia, "_title", lambda h: "Untitled - Brave" if s.opened else s.tabs[-1])
+    with pytest.raises(TimeoutError, match="has not loaded"):
+        d.open_url(URL, timeout=3)
+
+
+def test_a_window_that_opened_too_late_is_used_next_time_or_closed_at_the_end(desk):
+    d, s = desk
+    launch = d.app
+
+    def late(cmd, title=None, **kw):
+        launch(cmd, title=title, **kw)
+        d.win = SimpleNamespace(NativeWindowHandle=TARGET)
+        raise TimeoutError("no new window")
+    d.app, parked = late, []
+    d.minimize = lambda h: parked.append(h) or setattr(d, "win", SimpleNamespace(NativeWindowHandle=h))
+    with pytest.raises(TimeoutError):
+        d.open_url(URL)
+    assert d.open_url(URL) == "Page 1 - Brave"
+    assert len(s.launched) == 1 and parked == [OWN]
+    d.__dict__.update(_openers={})
+    s.windows.discard(OWN)
+    with pytest.raises(TimeoutError):
+        d.open_url(URL)
+    d.close_openers()
+    assert s.posted == [(OWN, 0x10)]

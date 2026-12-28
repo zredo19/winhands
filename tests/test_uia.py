@@ -6101,11 +6101,36 @@ def _stray_guard(monkeypatch, rect=SLIVER, idle=0.05, switcher=True):
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: state["idle"])
     monkeypatch.setattr(uia.inputs, "consent", False)
     g = uia.FocusGuard(None)
+    monkeypatch.setattr(uia, "_mouse_on", lambda h: state.get("mouse", False), raising=False)
     monkeypatch.setattr(g, "_picked", lambda prev: switcher)
     monkeypatch.setattr(g, "_kbd_switched", lambda: False)
     shown = []
     g.on_stray = shown.append
     return g, shown, state, rects
+
+
+def test_a_sliver_the_user_clicks_or_drags_stays_where_they_left_it(monkeypatch):
+    from winhands import uia
+    g, shown, state, _ = _stray_guard(monkeypatch, switcher=False)
+    state["mouse"] = True
+    g._note_stray(5)
+    assert g._stray is None
+    state["mouse"] = False
+    g._note_stray(5)
+    state["mouse"] = True                                                # they took it before the wait was over
+    g._check_stray(uia.time.monotonic() + 0.5)
+    assert shown == [] and g._stray is None
+
+
+def test_minimize_puts_away_a_window_shared_by_a_session_that_found_it_open(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    d, wp = object.__new__(uia.Desk), uia._WP(showCmd=3)
+    d._ghost_lock, d.ghosts = uia.threading.RLock(), {9: wp}
+    d.resolve = lambda t=None: SimpleNamespace(NativeWindowHandle=9, Name="w")
+    monkeypatch.setattr(uia.inputs, "virtual", False)
+    d.minimize(9)
+    assert d.ghosts[9].showCmd == 2 and d.ghosts[9].flags & 2            # it was maximized: so when it is opened
 
 
 def test_picking_a_window_that_shows_only_a_sliver_brings_it_on_screen(monkeypatch):

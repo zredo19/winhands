@@ -547,7 +547,7 @@ def _namespace(d, c=None):
             return res
         return wrap
 
-    for name in ("app", "focus", "wait_window", "minimize"):
+    for name in ("app", "focus", "wait_window", "minimize", "open_url"):
         ns[name] = _to_desk(getattr(d, name))
 
     def _route_click(id=None, name=None, role=None, button="left", double=False, real=False, force=False):

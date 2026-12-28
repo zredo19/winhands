@@ -141,3 +141,24 @@ def test_a_text_from_the_users_own_browser_is_told_by_what_the_page_answers(clip
     monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 9, GetWindowRect=lambda *a: 0))
     assert d.copy(id=1) == "texto de la página"
     assert len(pressed) == 2 and clip.data == kept
+
+
+@pytest.mark.parametrize("late, kept", [("el campo", "de antes"), ("algo mío", "algo mío")])
+def test_when_the_page_never_answers_what_the_field_shows_tells_whose_text_it_was(clip, monkeypatch, late, kept):
+    pressed = []
+
+    def keep(*a, _real=uia._clip_keep):
+        if len(pressed) == 1:
+            clip.data, clip.owner = late, 9
+        return _real(*a)
+    monkeypatch.setattr(uia, "_clip_keep", keep)
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: k == "ctrl+c" and pressed.append(k))
+    monkeypatch.setattr(uia.inputs, "user_idle", lambda: 0.2)
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 9, GetWindowRect=lambda *a: 0))
+    d = _desk()
+    rec = {"hwnd": 9, "role": "edit", "name": "Nota", "value": "el campo", "rect": (0, 0, 9, 9)}
+    d._id, d._checked = lambda *a: 1, lambda i: (rec, {"rect": rec["rect"]})
+    d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=True, NativeWindowHandle=0)
+    d._read_value = lambda r: "el campo"
+    d._require_focus = lambda *a: None
+    assert d.copy(id=1) == "el campo" and clip.data == kept

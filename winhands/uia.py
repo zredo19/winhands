@@ -1982,6 +1982,14 @@ def _is_stray(h):
     return min(r.right, ax1) - max(r.left, ax0) < 120
 
 
+def _mouse_on(h):
+    """Is the user clicking or dragging window h itself? Then they see it, and it is where they want it."""
+    r, p = ctypes.wintypes.RECT(), inputs._cursor()
+    if _u32.GetAsyncKeyState(1) & 0x8000 or _u32.GetAsyncKeyState(2) & 0x8000:
+        return True
+    return bool(p and _u32.GetWindowRect(h, ctypes.byref(r)) and r.left <= p[0] < r.right and r.top <= p[1] < r.bottom)
+
+
 def _sane_placement(wp):
     """Make sure a saved placement brings the window back where the user can see it. A window minimized while it was
     parked keeps an off-screen "normal" position, which Chromium clamps to a sliver on the left edge: saving that as
@@ -2801,7 +2809,7 @@ class FocusGuard:
         if self._stray and self._stray[0] == root:
             return
         if (not _class_name(root).startswith("Chrome_WidgetWin_") or not (_u32.IsIconic(root) or _is_stray(root))
-                or _exe(_pid(root)).lower() not in BROWSERS):
+                or _exe(_pid(root)).lower() not in BROWSERS or _mouse_on(root)):
             return
         due = time.monotonic() + (0.1 if self._picked(self.prev) or self._kbd_switched() else 0.35)
         self._stray = (root, due, due + 1.0)
@@ -2815,7 +2823,9 @@ class FocusGuard:
             return
         if now < due:
             return
-        if _is_stray(root):
+        if _mouse_on(root):
+            self._stray = None
+        elif _is_stray(root):
             self._stray = None
             _tell_picked(root)
             self.trace.append((round(now, 3), root, "user picked a window that was almost off-screen"))
@@ -3251,6 +3261,25 @@ def _browser_command(h):
         return ""
     exe = re.match(r'"([^"]+)"|(\S+)', cmd)
     return cmd if exe and os.path.basename(exe[1] or exe[2]).lower() in BROWSERS else ""
+
+
+def _private_window(ctl):
+    """Is it an incognito / InPrivate window? True / False, or None when it cannot be told. It declares the same
+    program and profile as a normal one; only the name of its root view says it, in any language:
+    "Page - Google Chrome (incógnito)", "Page - Brave (Privado)", "Page - Microsoft Edge (InPrivate)"."""
+    level = [ctl]
+    try:
+        for _ in range(4):
+            for c in level:
+                if (c.ClassName or "").endswith("BrowserRootView"):
+                    name = re.sub(r"[\u200b-\u200f]", "", c.Name or "")
+                    last = name.rsplit(" - ", 1)[-1]
+                    return bool(re.match(r"(Google Chrome|Chromium|Brave|Microsoft Edge|Vivaldi|Opera)\b.*\(.+\)$", last)
+                                ) if name else None
+            level = [k for c in level if c.ClassName != "Chrome_RenderWidgetHostHWND" for k in c.GetChildren()]
+    except Exception:
+        pass
+    return None
 
 
 class Desk:
@@ -4040,10 +4069,12 @@ class Desk:
                 self._occluded_ghosts.discard(h)
                 self.__dict__.get("_occluded_rects", {}).pop(h, None)
                 self.__dict__.get("_occluded_above", {}).pop(h, None)
-                wp0 = self.ghosts.get(h)
-                if isinstance(wp0, _WP):
-                    wp0.showCmd = 2
-                    self.ghosts[h] = wp0
+            wp0 = self.ghosts.get(h)
+            if isinstance(wp0, _WP) and wp0.showCmd != 2:  # also one that another session found open
+                if wp0.showCmd == 3:
+                    wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
+                wp0.showCmd = 2
+                self.ghosts[h] = wp0
             if h not in self.ghosts:
                 if not _u32.IsIconic(h):
                     wp0 = _WP(ctypes.sizeof(_WP))
@@ -5727,7 +5758,7 @@ class Desk:
             prev = _clip_save()
             sentinel = f"__WINHANDS_COPY_{time.monotonic_ns()}__"
             ours = {sentinel}  # any other text found at the end was copied by the user
-            used, unsure = False, None  # unsure: (text, snapshot) that may be the user's copy or the page's late answer
+            shown, used, unsure = None, False, None  # unsure: (text, snapshot) that may be the user's copy or the page's late answer
             min_len = 0 if is_doc else (len((rec.get("value") or "").rstrip("…").strip()) if rec else 0)
             doc_url = (rec.get("value") or "").strip() if (is_doc and rec) else ""
             bare_url = re.sub(r"^https?://", "", doc_url, flags=re.I).rstrip("/") if doc_url else ""
@@ -5813,7 +5844,9 @@ class Desk:
             finally:
                 try:
                     seen = [t for t in ours if t != sentinel]
-                    if unsure and seen and not any((unsure[0] or "") in t for t in seen):
+                    known = seen or ([shown] if shown and inputs.user_idle() < 3 else [])
+                    if unsure and known and not any((unsure[0] or "") in t or shows_part_of(t, unsure[0] or "")
+                                                    for t in known):
                         prev = unsure[1]  # not a text of the page (or it is an image): the user copied it
                     _clip_give_back(prev, ours, h)
                 except Exception:
@@ -5974,6 +6007,8 @@ class Desk:
         the field (tags). The tiny field where a terminal or code editor catches the keys never shows a value."""
         x0, y0, x1, y1 = rec["rect"]
         tiny = x1 - x0 < 40 or y1 - y0 < 12
+        if rec.get("role") == "document":
+            return  # its value is the address of the page, not its text
         plain = lambda t: "".join(c for c in t if c.isalnum()).casefold()
         want, end = plain(text), time.monotonic() + 1.2
         while want:
@@ -5988,6 +6023,10 @@ class Desk:
                 if all(c in rest for c in want):
                     return  # all there, in order, with characters the page added
             if time.monotonic() >= end:
+                if not got and text.rstrip(" ")[-1:] in (",", ";"):
+                    return  # a separator: the page made a tag of it and emptied the field
+                if got and got != before and not self._has_focus(rec):
+                    return  # one box of several (a code): the page moved on to the next ones
                 if "\n" in text and (got or before):
                     return  # code editors show only some of the lines: cannot tell
                 if got != before:
@@ -6002,6 +6041,21 @@ class Desk:
                                    + " Use set_value(id, text) to replace the whole text")
             self.stop()
             time.sleep(0.05)
+
+    def _has_focus(self, rec):
+        try:
+            return bool(self._ctl(rec).HasKeyboardFocus)
+        except Exception:
+            return True
+
+    def _inner_edit(self, i, rec):
+        """Id of the text field inside a combo box of a page (a search with a list), where the text goes; else i."""
+        if rec.get("role") != "combo box" or not _class_name(rec["hwnd"]).startswith("Chrome_WidgetWin_"):
+            return i
+        reg, flat = self.__dict__.get("reg"), self.__dict__.get("flat", {}).get(rec["hwnd"], ())
+        box = next((n for n in flat if n["role"] == "combo box" and reg.id_of(n) == i), None)
+        edit = next((n for n in all_nodes(box) if n["role"] == "edit"), None) if box else None
+        return reg.id_of(edit) if edit else i
 
     @staticmethod
     def _state_now(rec, prop, key):
@@ -6142,6 +6196,9 @@ class Desk:
         self.acted = True
         i = self._id(id, name, role)
         rec, live = self._checked(i)
+        inner = self._inner_edit(i, rec)
+        if inner != i:
+            i, (rec, live) = inner, self._checked(inner)
         h = rec["hwnd"]
         self._reset_wake(h)
         x0, y0, x1, y1 = live["rect"]
@@ -6321,7 +6378,11 @@ class Desk:
         self.acted = True
         w, rec, live = None, None, None
         if id is not None or name is not None or role is not None:
-            rec, live = self._checked(self._id(id, name, role))
+            i = self._id(id, name, role)
+            rec, live = self._checked(i)
+            inner = self._inner_edit(i, rec)
+            if inner != i:
+                rec, live = self._checked(inner)
             w = self._top_of(rec)
         elif not real:
             self._target_there()
@@ -6939,6 +7000,10 @@ class Desk:
         if not cmd:
             raise RuntimeError("open_url() opens the address in the browser and profile of the target window, and the "
                                "target is not a window of a known browser: observe(target='Brave') first")
+        if _private_window(self.auto.ControlFromHandle(self.resolve().NativeWindowHandle)) is not False:
+            raise RuntimeError("open_url() opens the address in the normal profile, with its history and accounts, and the "
+                               "target is a private window, or it could not be told. Nothing was opened: use the address "
+                               "bar of that window")
         h, mark, js = self._opener(cmd)
         shows = lambda: _title(h).startswith(mark)
         # Its own window, and nothing that opens here needs an owner: marked as a child window until the page has
@@ -6955,11 +7020,15 @@ class Desk:
                 self._click_center(btn, h)
                 if not self._until(lambda: not shows(), 6):
                     raise RuntimeError("the browser did not open the address: try again")
-                self._until_titled(h, timeout)
+                loaded = self._until_titled(h, timeout)
             finally:
                 js.unlink(missing_ok=True)
                 self.__dict__.get("flat", {}).pop(h, None)  # find() must not answer with the page before
-        return _title(h)
+        title = _title(h)
+        if not loaded and title.rsplit(" - ", 1)[0].strip().lower() in _UNTITLED:  # a title that keeps changing has loaded
+            raise TimeoutError(f"the page has not loaded after {timeout:g} s: its window shows {title!r}. It may be slow, or "
+                               "a download. wait_for() what you need there")
+        return title
 
     def _until(self, ok, timeout):
         end = time.monotonic() + timeout
@@ -7024,10 +7093,21 @@ class Desk:
             if pid.isdigit() and int(pid) != os.getpid() and not _alive_pid(int(pid)):
                 f.unlink(missing_ok=True)
         name = f"open-{os.getpid()}-{int(time.time() * 1000)}"
+        lost = self.__dict__.setdefault("_lost_openers", [])  # the browser was too slow: their window may be open by now
+        for item in list(lost):
+            late = self._opener_window(item[1]) if item[0] == cmd else 0
+            if late:
+                self.minimize(late)
+                lost.remove(item)
+                openers[cmd] = got = (late, *item[1:])
+                return got
         page, mark = folder / f"{name}.html", "winhands " + name
         page.write_text(OPENER % {"mark": mark, "name": name}, encoding="utf-8")
-        launch = lambda: (inputs._look(), self.app(f'{cmd} --new-window "{page.as_uri()}"', title=mark, timeout=30,
-                                                   background=True))
+
+        def launch():
+            inputs._look()
+            lost.append((cmd, mark, folder / f"{name}.js"))
+            self.app(f'{cmd} --new-window "{page.as_uri()}"', title=mark, timeout=30, background=True)
         fg = _u32.GetForegroundWindow()
         front = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
         if front and _user_window(front) and "\\" + _exe(_pid(front)).lower() in cmd.lower():
@@ -7036,7 +7116,11 @@ class Desk:
             launch()
         self.resolve()
         openers[cmd] = got = (self.win.NativeWindowHandle, mark, folder / f"{name}.js")
+        lost.pop()
         return got
+
+    def _opener_window(self, mark):
+        return next((h for h in _top_hwnds() if _title(h).startswith(mark)), 0)
 
     def close_openers(self):
         """The task is over: close the windows that open addresses, unless they hold a page the agent opened."""
@@ -7051,6 +7135,12 @@ class Desk:
                 self._openers.pop(cmd, None)
             except Exception:
                 pass  # best effort: the page says what it is
+        for item in list(self.__dict__.get("_lost_openers", ())):
+            h = self._opener_window(item[1])
+            if h:
+                _u32.PostMessageW(h, 0x0010, 0, 0)
+                item[2].with_suffix(".html").unlink(missing_ok=True)
+                self._lost_openers.remove(item)
 
     def wait_window(self, title=None, exe=None, timeout=30.0):
         """Block until a top-level window matching title substring and/or exe name exists, then target it."""

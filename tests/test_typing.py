@@ -13,7 +13,8 @@ def _set(value):
     return lambda box, text: box.__setitem__("v", value(text) if callable(value) else value)
 
 
-def _typing(monkeypatch, name, value, paste=None, vtext=None, on_key=None, rect=(100, 40, 600, 68), **more):
+def _typing(monkeypatch, name, value, paste=None, vtext=None, on_key=None, rect=(100, 40, 600, 68), focused_now=False,
+            **more):
     """A Chromium field with a live value: paste(box, text), vtext(box, text) and on_key(box, key) change box["v"]."""
     box, events, now = {"v": value}, [], [0.0]
 
@@ -29,7 +30,7 @@ def _typing(monkeypatch, name, value, paste=None, vtext=None, on_key=None, rect=
     d._checked = lambda i: (rec, {"rect": rec["rect"], "role": "edit"})
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
     d._require_focus = lambda *a: None
-    d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=False, IsPassword=False, Name=name,
+    d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=focused_now, IsPassword=False, Name=name,
                                        GetValuePattern=lambda: SimpleNamespace(Value=box["v"]))
     d._wait_focus = lambda r, timeout=0.4: True
 
@@ -205,7 +206,22 @@ def test_type_accepts_a_field_that_changes_what_it_shows(monkeypatch, text, befo
 
 @pytest.mark.parametrize("text, before, after", [("260", "", "26"), ("hola mundo", "a ", "a hola m")])
 def test_type_tells_when_a_field_took_only_the_start(monkeypatch, text, before, after):
-    d, box, events = _typing(monkeypatch, "Campo", before, vtext=_set(after))
+    d, box, events = _typing(monkeypatch, "Campo", before, vtext=_set(after), focused_now=True)
     with pytest.raises(RuntimeError, match="was not written"):
         d.type(text, id=10, enter=True)
     assert "enter" not in events
+
+
+def test_an_editable_document_is_not_checked_by_its_value_the_address(monkeypatch):
+    d, box, events = _typing(monkeypatch, "Cuerpo", "https://a.example/", vtext=lambda b, t: None, role="document")
+    d.type("hola", id=10, enter=True)
+    assert events == ["vtext", "enter"]
+
+
+def test_type_accepts_boxes_that_share_a_code_and_tags(monkeypatch):
+    d, box, events = _typing(monkeypatch, "Digito 1", "", vtext=_set("1"))  # the page moved on to the next box
+    d.type("123456", id=10, enter=True)
+    assert events[-1] == "enter"
+    d, box, events = _typing(monkeypatch, "Etiqueta", "", vtext=lambda b, t: None)
+    d.type("foo,", id=10)
+    assert events == ["vtext"]
