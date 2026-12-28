@@ -6225,13 +6225,25 @@ class Desk:
         inputs.vkey("enter", hwnd=h, activate=False)
 
     def _choose(self, i, rec, value):
-        """Open a drop-down list, pick the option called `value` and check that the list shows it."""
-        want = _squash(value).casefold()
-        shows = lambda: _squash(self._read_value(rec) or "").casefold()
-        same = lambda name: _squash(name).casefold() == want
-        first, drawn = shows(), False
-        if first == want:
+        """Open a drop-down list, pick the option called `value` and check that the list shows it. Case and spaces only
+        matter when the list has several options that differ in nothing else ("mW" and "MW")."""
+        loose, exact = lambda t: _squash(t).casefold(), lambda t: " ".join(t.split())
+        want, alike = loose(value), []
+        shown = lambda: self._read_value(rec) or ""
+        first, drawn = loose(shown()), False
+        if exact(shown()) == exact(value):
             return
+
+        def choice(opts, name):
+            """The option to pick, else None. alike: the names it could be taken for."""
+            hits = [o for o in opts if loose(name(o)) == want]
+            alike[:] = dict.fromkeys(exact(name(o)) for o in hits)
+            hit = next((o for o in hits if exact(name(o)) == exact(value)), hits[0] if len(alike) == 1 else None)
+            if hits and not hit:
+                self._close_list(rec)
+                raise LookupError(f"{_clip(value)!r} can be any of {', '.join(repr(_clip(n)) for n in alike)}: nothing was "
+                                  "changed. Write it as the list does")
+            return hit
         label = f"{rec.get('role')} {_clip(rec.get('name') or '')!r}"
         if self._state_now(rec, "CurrentIsEnabled", "enabled") is False:
             raise ValueError(f"{label} is disabled: it cannot be changed now")
@@ -6246,7 +6258,10 @@ class Desk:
             own = self._own_options(self._ctl(rec))
             if own:  # a <select>
                 names = [c.Name for c in own]
-                hit = next((c for c in own if same(c.Name)), None)
+                hit = choice(own, lambda c: c.Name)
+                if hit and first == want and len(alike) == 1:
+                    self._close_list(rec)  # it was picked already
+                    return
                 if hit and risky(hit.Name) and not self.confirmed:
                     self._close_list(rec)
                     raise GuardBlocked(f"picking {hit.Name!r} is risky: ask the user, then run(..., confirm=True)")
@@ -6260,7 +6275,10 @@ class Desk:
                 _, flat = self._snap(self._top_of(rec))
                 opts = [n for n in flat if n["role"] == "list item" and self.reg.id_of(n) not in old]
                 names = [n["name"] for n in opts]
-                hit = next((n for n in opts if same(n["name"])), None)
+                hit = choice(opts, lambda n: n["name"])
+                if hit and first == want and len(alike) == 1:
+                    self._close_list(rec)
+                    return
                 if hit:
                     self.click(self.reg.id_of(hit))
                     drawn = True
@@ -6272,7 +6290,9 @@ class Desk:
             raise LookupError(f"{label} has no option {_clip(value)!r} to pick: nothing was changed. Options: "
                               + (", ".join(repr(_clip(n)) for n in names[:60]) or "(none could be read)"))
         def done():
-            now = shows()
+            if len(alike) > 1 and loose(shown()) == want:
+                return exact(shown()) == exact(value)
+            now = loose(shown())
             # one drawn by the page may show a shorter label ("+56" for "Chile (+56)") or tell no value at all
             return now == want or drawn and not self._expanded(rec) and (now != first or not now)
         end = time.monotonic() + 2
@@ -7125,7 +7145,8 @@ class Desk:
             try:
                 self._click_center(btn, h)
                 if not self._until(lambda: not shows(), 6):
-                    raise RuntimeError("the browser did not open the address: try again")
+                    raise RuntimeError("the browser did not open the address in 6 s. It is busy and may still open it: "
+                                       "look at windows() before you try again")
                 self._nothing_open = False
                 loaded = self._until_titled(h, timeout, mark)
             finally:
@@ -7225,8 +7246,11 @@ class Desk:
             inputs.in_user_pause("open its window for addresses", launch)
         else:
             launch()
+        h = self.win.NativeWindowHandle if self.win else 0
+        if not _u32.IsWindow(h) or not _title(h).startswith(mark):  # app() leaves the target when the window is gone
+            raise RuntimeError("the window that opens addresses was closed at once. Nothing was opened: try again")
         self.resolve()
-        openers[cmd] = got = (self.win.NativeWindowHandle, mark, folder / f"{name}.js")
+        openers[cmd] = got = (h, mark, folder / f"{name}.js")
         lost.pop()
         return got
 

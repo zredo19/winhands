@@ -198,3 +198,26 @@ def test_the_front_window_is_shown_but_never_becomes_the_target(desk, monkeypatc
     d.observe(USER)                                             # chosen by the agent
     d.key("ctrl+s")
     assert sent[-1]["hwnd"] == USER
+
+
+@pytest.mark.parametrize("take", ["show", "observe"])
+def test_a_shot_of_the_front_window_taken_because_the_target_was_closed_is_not_clicked(desk, monkeypatch, take):
+    from winhands import server, vision
+    d, clicked = desk
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})
+    monkeypatch.setattr(server, "_u32", SimpleNamespace(IsWindow=lambda h: h == USER))
+    monkeypatch.setattr(vision, "SHOTS", {})
+    monkeypatch.setattr(vision, "pending", [])
+
+    def make_shot(*a, hwnd=None, **k):
+        vision.SHOTS[1] = vision.Shot(1, (0, 0, 9, 9), 1.0, 0, (9, 9), hwnd=hwnd or 0)
+        return vision.SHOTS[1], b""
+    monkeypatch.setattr(vision, "make_shot", make_shot)
+    monkeypatch.setattr(inputs, "click_at", lambda *a, **k: clicked.append(a))
+    monkeypatch.setattr(inputs, "vclick_at", lambda *a, **k: clicked.append(a))
+    ns = server._namespace(d, None)
+    ns["show"]() if take == "show" else server._observe_body(None, "shot", None, False, False, 4, .25, 1280)
+    for real in (False, True):
+        with pytest.raises(inputs.TargetClosed, match="closed"):
+            ns["click_xy"](1, 2, real=real)
+    assert clicked == []

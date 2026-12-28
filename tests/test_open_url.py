@@ -340,3 +340,11 @@ def test_its_tab_that_cannot_be_read_for_a_moment(desk):
     d._opener_nodes = lambda h, n=[0]: n.append(1) or [x for x in nodes(h) if x["role"] != "tab item" or len(n) < 3]
     with pytest.raises(RuntimeError, match="Nothing was opened"):
         d.open_url("https://a.example/3")
+
+
+def test_the_window_that_opens_addresses_closed_at_once_is_not_the_users_window(desk):
+    d, s = desk
+    d.app = lambda cmd, title=None, timeout=0, background=False: "handed off to existing window"  # the target stays
+    with pytest.raises(RuntimeError, match="Nothing was opened"):
+        d.open_url(URL)
+    assert not d._openers and s.marked == [] and s.opened == [] and d.win.NativeWindowHandle == TARGET

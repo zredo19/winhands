@@ -182,3 +182,30 @@ def test_a_search_list_with_a_field_inside_is_written_in_that_field(monkeypatch)
     d._write_checked = lambda rec, h, value, write: wrote.append((rec["name"], value))
     d.set_value(10, "nuevo")
     assert wrote == [("interior", "nuevo")] and not box["open"]
+
+
+@pytest.mark.parametrize("now", ["-", "mW"])
+def test_options_that_differ_only_in_case_are_told_apart(monkeypatch, now):
+    d, box, _ = _list(monkeypatch, ["-", "mW", "MW"], now)
+    d.set_value(10, "MW")
+    assert box["v"] == "MW" and not box["open"]
+
+
+def test_an_option_that_could_be_two_is_not_guessed(monkeypatch):
+    d, box, _ = _list(monkeypatch, ["-", "mW", "MW"], "-")
+    with pytest.raises(LookupError, match="'mW', 'MW'.*nothing was changed"):
+        d.set_value(10, "mw")
+    assert box["v"] == "-" and not box["open"]
+
+
+def test_the_option_already_picked_with_another_case_is_left_alone(monkeypatch):
+    d, box, keys = _list(monkeypatch, ["Uno", "Dos"], "Dos")
+    d.set_value(10, "DOS")
+    assert box["v"] == "Dos" and not box["open"] and "enter" not in [k for k, _ in keys]
+
+
+def test_the_wrong_option_of_two_alike_is_told(monkeypatch):
+    d, box, _ = _list(monkeypatch, ["-", "mW", "MW"], "-")
+    monkeypatch.setattr(d, "_pick_with_keys", lambda *a: box.update(v="mW", open=False), raising=False)
+    with pytest.raises(RuntimeError, match="shows 'mW' after picking 'MW'"):
+        d.set_value(10, "MW")

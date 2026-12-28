@@ -650,8 +650,10 @@ def _namespace(d, c=None):
                 vision.pending.append((jpeg, f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} of tab viewport "
                                              f"{shot.box}{'; ' + caption if caption else ''}"))
                 return shot.id
+            lost = not what and getattr(d, "_target_lost", lambda: False)()
             h = None if what else d.resolve().NativeWindowHandle
             shot, jpeg = vision.make_shot(tuple(what) if what else None, max_edge, grid, hwnd=h)
+            shot.lost = lost
             vision.pending.append((jpeg, f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} of screen "
                                          f"{shot.box}{'; ' + caption if caption else ''}"))
             return shot.id
@@ -664,6 +666,9 @@ def _namespace(d, c=None):
         if not vision.SHOTS:
             raise LookupError("no shot yet: observe(mode='shot') or show() first")
         s = vision.SHOTS[shot or max(vision.SHOTS)]
+        if getattr(s, "lost", False):
+            raise inputs.TargetClosed(f"shot {s.id} is of the window in front, because the target window was closed: "
+                                      "nothing was clicked. observe(target=...) the window to work in and take a new shot")
         sx, sy = s.to_screen(x, y)
         if not s.contains_screen(sx, sy):
             raise ValueError(f"({x},{y}) maps to ({sx},{sy}) outside shot {s.id} {s.box}")
@@ -1371,6 +1376,7 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
             items = [(i, r["rect"]) for i, r in recs
                      if r["role"] in INTERACTIVE and r["rect"][2] > r["rect"][0]][:60]
         shot, jpeg = vision.make_shot(reg, scale, grid, items, hwnd=h)
+        shot.lost = bool(h and lost)
         cap = (f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} image of screen {shot.box} "
                f"(click_xy(x, y, shot={shot.id}){'; rulers show screen coords' if grid else ''})")
         if state.get("client") == "antigravity":
