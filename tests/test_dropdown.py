@@ -209,3 +209,26 @@ def test_the_wrong_option_of_two_alike_is_told(monkeypatch):
     monkeypatch.setattr(d, "_pick_with_keys", lambda *a: box.update(v="mW", open=False), raising=False)
     with pytest.raises(RuntimeError, match="shows 'mW' after picking 'MW'"):
         d.set_value(10, "MW")
+
+
+@pytest.mark.parametrize("closes", [True, False])
+def test_a_list_of_the_page_that_is_already_open_is_not_mixed_with_other_items(monkeypatch, closes):
+    """The side menu of the page has an item with the same name, before the list."""
+    d, box, _ = _list(monkeypatch, [], "Todo")
+    menu, opt = ({"role": "list item", "name": "Reports", "id": i} for i in (3, 7))
+    d.reg = SimpleNamespace(id_of=lambda n: n["id"])
+    d._snap = lambda w: (None, [menu, opt] if box["open"] else [menu])
+    clicked = []
+
+    def click(i):
+        clicked.append(i)
+        box.update(open=i == 10, v="Reports" if i == 7 else box["v"])
+    d.click, box["open"] = click, True
+    if closes:
+        d.set_value(10, "Reports")
+        assert clicked == [10, 7] and box["v"] == "Reports"
+    else:
+        monkeypatch.setattr(uia.inputs, "vkey", lambda *a, **k: None)     # the page ignores Escape
+        with pytest.raises(RuntimeError, match="nothing was changed"):
+            d.set_value(10, "Reports")
+        assert clicked == []

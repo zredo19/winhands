@@ -6197,7 +6197,7 @@ def test_browser_bubble_is_listed_with_its_window_not_as_one_more(monkeypatch):
     d.ghosts, d.hidden = {}, set()
     lines = d.windows().splitlines()
     assert [x.split()[0] for x in lines] == ["hwnd=1", "hwnd=77"]
-    assert lines[0].endswith('popup: "Restore pages?"') and "popup" not in lines[1]
+    assert lines[0].endswith('popup: hwnd=2 "Restore pages?"') and "popup" not in lines[1]
     d.hidden = {1}                                                       # its window is not listed: keep the bubble
     assert [x.split()[0] for x in d.windows().splitlines()] == ["hwnd=2", "hwnd=77"]
 
@@ -6249,3 +6249,29 @@ def test_paste_offer_tells_the_users_copy_from_its_own():
             assert foreign({"formula"}) is True             # a screenshot
         finally:
             uia._clip_restore(orig)
+
+
+def test_a_popup_of_a_window_marked_as_a_child_still_belongs_to_it():
+    """Real windows. While its owner is marked (inputs._as_child) Windows says the desktop owns the popup."""
+    import contextlib
+    import ctypes
+    from winhands import inputs, uia, watchdog
+    u = ctypes.WinDLL("user32")
+    u.CreateWindowExW.restype = ctypes.c_void_p
+    u.CreateWindowExW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32] + [ctypes.c_int] * 4 \
+        + [ctypes.c_void_p] * 4
+    u.DestroyWindow.argtypes = [ctypes.c_void_p]
+    new = lambda owner: u.CreateWindowExW(0, "STATIC", "winhands test", 0x80000000 if owner else 0x00CF0000,
+                                         0, 0, 9, 9, owner, None, None, None)
+    main = new(None)
+    popup = new(main)
+    nested = new(popup)
+    try:
+        for marked in (False, True):
+            with inputs._as_child(main) if marked else contextlib.nullcontext():
+                assert (uia._u32.GetAncestor(popup, 3) == main) is not marked  # what Windows says
+                assert [uia._root_owner(h) for h in (main, popup, nested)] == [main] * 3, marked
+                assert {popup, nested} <= set(uia._owned(main))  # and one of the input method
+                assert watchdog.root_owner(watchdog._user32(), popup) == main
+    finally:
+        u.DestroyWindow(main)

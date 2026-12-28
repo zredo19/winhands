@@ -18,7 +18,7 @@ def desk(monkeypatch, tmp_path):
     d = uia.Desk.__new__(uia.Desk)
     s = SimpleNamespace(tabs=[], launched=[], opened=[], style={OWN: 0}, marked=[], posted=[], front=0, windows={TARGET},
                         answers=True, private=False)
-    d.stop, d.ghosts, d.win = (lambda: None), {}, SimpleNamespace(NativeWindowHandle=TARGET)
+    d.stop, d.deny, d.ghosts, d.win = (lambda: None), (), {}, SimpleNamespace(NativeWindowHandle=TARGET)
     d.auto = SimpleNamespace(ControlFromHandle=lambda h: SimpleNamespace(NativeWindowHandle=h))
 
     def app(cmd, title=None, timeout=0, background=False):
@@ -348,3 +348,52 @@ def test_the_window_that_opens_addresses_closed_at_once_is_not_the_users_window(
     with pytest.raises(RuntimeError, match="Nothing was opened"):
         d.open_url(URL)
     assert not d._openers and s.marked == [] and s.opened == [] and d.win.NativeWindowHandle == TARGET
+
+
+def _with_denylist(d):
+    """resolve() as it is: it refuses a window whose title has a word of the denylist."""
+    d.deny = ("banco",)
+    d._win_name = lambda w, h=0: uia._title(w.NativeWindowHandle)
+
+    def resolve(target=None):
+        d._guard(d.win)
+        return d.win
+    d.resolve = resolve
+
+
+def test_a_page_on_the_denylist_does_not_break_the_next_addresses(desk):
+    d, s = desk
+    _with_denylist(d)
+    click = inputs.vclick_at
+
+    def news(x, y, hwnd=None):
+        click(x, y, hwnd=hwnd)
+        if y > 50 and len(s.opened) == 1:
+            s.tabs[-1] = "Banco Central - Brave"
+    inputs.vclick_at = news
+    with pytest.raises(PermissionError, match="denylist"):
+        d.open_url("https://a.example/1")
+    assert d.open_url("https://a.example/2") == "Page 2 - Brave"  # in a new window: the other one is not touched
+    assert len(s.launched) == 2 and len(d._openers) == 1
+
+
+def test_a_target_on_the_denylist_is_still_refused(desk):
+    d, s = desk
+    _with_denylist(d)
+    d.deny = ("target",)
+    with pytest.raises(PermissionError):
+        d.open_url(URL)
+    assert s.launched == [] and s.opened == []
+
+
+def test_its_window_is_a_normal_one_while_the_page_loads(desk):
+    """What the page opens meanwhile needs its owner: without it, nothing keeps it off the user's screen."""
+    d, s = desk
+    seen, wait = [], d._until_titled
+
+    def loading(h, timeout, mark):
+        seen.append(bool(s.style[OWN] & CHILD))
+        return wait(h, timeout, mark)
+    d._until_titled = loading
+    d.open_url(URL)
+    assert s.marked == [True] and seen == [False]

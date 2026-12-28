@@ -26,6 +26,19 @@ def unpack(v):
     return x - 0x10000 if x & 0x8000 else x, y - 0x10000 if y & 0x8000 else y
 
 
+def root_owner(u, h):
+    """GetAncestor(GA_ROOTOWNER), also while the owner is marked as a child window (inputs._as_child): Windows then
+    takes the desktop for the owner of all its popups, and of itself."""
+    root = u.GetAncestor(h, 3)
+    desktop = getattr(u, "GetDesktopWindow", lambda: 0)()
+    if not root or root != desktop or h == desktop:
+        return root
+    h = u.GetAncestor(h, 2) or h  # GA_ROOT
+    while (owner := u.GetWindow(h, 4)) and owner != desktop:  # GW_OWNER
+        h = owner
+    return h
+
+
 class _MonitorInfo(ctypes.Structure):
     _fields_ = [("cbSize", _W.DWORD), ("rcMonitor", _W.RECT), ("rcWork", _W.RECT), ("dwFlags", _W.DWORD)]
 
@@ -47,7 +60,7 @@ class PopupKeeper:
         cls = ctypes.create_unicode_buffer(32)
         if not u.GetClassNameW(h, cls, 32) or not cls.value.startswith("Chrome_WidgetWin_") or u.GetAncestor(h, 2) != h:
             return False
-        owner = u.GetAncestor(h, 3)  # GA_ROOTOWNER
+        owner = root_owner(u, h)
         r, o = _W.RECT(), _W.RECT()
         if not owner or owner == h or not u.GetWindowRect(owner, ctypes.byref(o)) or not self.parked(o):
             return False
@@ -84,6 +97,7 @@ def _user32():
     P = ctypes.c_void_p
     for fn, res, args in (
             ("GetClassNameW", ctypes.c_int, (P, _W.LPWSTR, ctypes.c_int)), ("GetAncestor", P, (P, _W.UINT)),
+            ("GetWindow", P, (P, _W.UINT)), ("GetDesktopWindow", P, ()),
             ("GetWindowRect", _W.BOOL, (P, P)), ("GetWindowThreadProcessId", _W.DWORD, (P, P)),
             ("MonitorFromRect", P, (P, _W.DWORD)), ("GetMonitorInfoW", _W.BOOL, (P, P)),
             ("SetPropW", _W.BOOL, (P, _W.LPCWSTR, P)),

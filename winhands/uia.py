@@ -11,7 +11,7 @@ try:
 except ImportError:
     winreg = None
 
-from . import inputs
+from . import inputs, watchdog
 
 logging.getLogger("comtypes").setLevel(logging.WARNING)
 
@@ -1574,12 +1574,17 @@ class DialogParker:
                     _mu.UnhookWinEvent(hook)
 
 
+def _root_owner(h):
+    """The window at the top of the chain of owners of `h` (itself when it has none)."""
+    return watchdog.root_owner(_u32, h) if hasattr(_u32, "GetAncestor") else 0
+
+
 def _popup_owner(h):
     """Main window of one of Chromium's own popups (bubble such as "Restore pages?", menu, tooltip), else 0."""
     try:
         if not _class_name(h).startswith("Chrome_WidgetWin_") or _u32.GetAncestor(h, 2) != h:
             return 0  # GA_ROOT: an embedded browser view is a child window, not a popup
-        root = _u32.GetAncestor(h, 3)
+        root = _root_owner(h)
         return root if root and root != h else 0
     except Exception:
         return 0
@@ -1591,7 +1596,7 @@ def _owned(owner):
 
     @_ENUM_PROC
     def cb(h, _):
-        if h != owner and _u32.GetAncestor(h, 3) == owner:
+        if h != owner and _root_owner(h) == owner:
             out.append(h)
         return True
     _u32.EnumWindows(cb, 0)
@@ -1611,7 +1616,6 @@ def _list_window(owner, box):
 
 def _moved_popups(owner):
     """{popup: (x, y)} of `owner`'s popups that a watchdog moved off-screen, and where they were. Forgets them."""
-    from . import watchdog
     out = {}
     try:
         for h in _owned(owner):
@@ -1946,7 +1950,7 @@ def _owned_offscreen(owner):
     @_ENUM_PROC
     def cb(h, _):
         r = ctypes.wintypes.RECT()
-        if h != owner and _u32.GetAncestor(h, 3) == owner and _u32.GetWindowRect(h, ctypes.byref(r)) and _is_parked_rect(r, h):
+        if h != owner and _root_owner(h) == owner and _u32.GetWindowRect(h, ctypes.byref(r)) and _is_parked_rect(r, h):
             out.append(h)
         return True
     _u32.EnumWindows(cb, 0)
@@ -2576,7 +2580,7 @@ class FocusGuard:
         self.target = self._target_hwnd()
         self.hwnds |= self._driven()
         fg = _u32.GetForegroundWindow() if fg is None else fg
-        root = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
+        root = (_root_owner(fg) or fg) if fg else 0
         self.until = float("inf")
         self.done_grace = False
         pt = _W.POINT()
@@ -2636,7 +2640,7 @@ class FocusGuard:
             pass
         if self.user:
             fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
-            if fg and (fg == self.user or _u32.GetAncestor(fg, 3) == self.user):
+            if fg and (fg == self.user or _root_owner(fg) == self.user):
                 # Synthetic NotifyWinEvent(EVENT_SYSTEM_FOREGROUND) (e.g. Chromium reacting to WM_ACTIVATE):
                 # real foreground never left the user's window.
                 return
@@ -2671,7 +2675,7 @@ class FocusGuard:
         _mu.RemovePropW(hwnd, _PICKED)
         prev = getattr(self, "prev", 0)
         if (d and hwnd in (getattr(d, "ghosts", None) or ()) and self.on_summon
-                and prev and hwnd in (prev, _u32.GetAncestor(prev, 3))  # it had the foreground, or a bubble of it
+                and prev and hwnd in (prev, _root_owner(prev))  # it had the foreground, or a bubble of it
                 and inputs.user_idle() < PICK_IDLE and self._picked(0)):
             # A parked window had the foreground off-screen, so its taskbar button minimized it: the user clicked it
             # to see it, they cannot be minimizing a window that is not on their screen.
@@ -2709,7 +2713,7 @@ class FocusGuard:
         self._notify_visibility(hwnd)
         d = self.desk() if callable(self.desk) else self.desk
         has_occ = bool(d and getattr(d, "_occluded_ghosts", None))
-        if self.on_reveal and (hwnd == self.user or (self.user and _u32.GetAncestor(hwnd, 3) == self.user) or has_occ):
+        if self.on_reveal and (hwnd == self.user or (self.user and _root_owner(hwnd) == self.user) or has_occ):
             self.trace.append((round(time.monotonic(), 3), hwnd, "user moved/resized window -> reveal"))
             try:
                 self.on_reveal(hwnd)
@@ -2748,7 +2752,7 @@ class FocusGuard:
         hs = list(getattr(d, "ghosts", {}) or {}) + list(getattr(d, "detached", {}) or {})
         w = getattr(d, "win", None)
         fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
-        fg_root = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
+        fg_root = (_root_owner(fg) or fg) if fg else 0
         try:  # include parked, minimized, or behind-the-user background targets (never the user's foreground window)
             if w is not None:
                 h = w.NativeWindowHandle
@@ -2820,7 +2824,7 @@ class FocusGuard:
         under = getattr(_u32, "WindowFromPoint", lambda *a: 0)(pt)
         if not under:
             return False
-        under_root = _u32.GetAncestor(under, 3) or under
+        under_root = _root_owner(under) or under
         if under_root != root:
             return False
         now = time.monotonic()
@@ -2839,7 +2843,7 @@ class FocusGuard:
         lets a session give the foreground back first when the window came up because of an agent."""
         if not h or not self.on_stray or inputs.consent or inputs.user_idle() >= PICK_IDLE:
             return
-        root = _u32.GetAncestor(h, 3) or h
+        root = _root_owner(h) or h
         if self._stray and self._stray[0] == root:
             return
         if (not _class_name(root).startswith("Chrome_WidgetWin_") or not (_u32.IsIconic(root) or _is_stray(root))
@@ -2851,7 +2855,7 @@ class FocusGuard:
     def _check_stray(self, now):
         root, due, end = self._stray
         fg = _u32.GetForegroundWindow()
-        if not fg or (_u32.GetAncestor(fg, 3) or fg) != root:
+        if not fg or (_root_owner(fg) or fg) != root:
             if fg or now > end:
                 self._stray = None
             return
@@ -2882,7 +2886,7 @@ class FocusGuard:
         that comes to the front unseen is no use to them."""
         if not h or h == prev or inputs.consent or inputs.user_idle() >= PICK_IDLE:
             return 0
-        root = _u32.GetAncestor(h, 3) or h
+        root = _root_owner(h) or h
         d = self.desk() if callable(self.desk) else self.desk
         if not d or not (root in (getattr(d, "ghosts", None) or ())
                          or (root in self._live_hwnds() and _parked_far(root))):
@@ -2911,7 +2915,7 @@ class FocusGuard:
         """Nobody has a window in view, and a bubble of a driven window took the front. It keeps it while it is open:
         Chromium closes a bubble that loses it. Once it closes, the front goes back to the window that had it, and only
         then: giving it back at any other time made two sessions fight over the front."""
-        root = _u32.GetAncestor(h, 3) or h
+        root = _root_owner(h) or h
         if root not in self._live_hwnds():
             self._outside, self._lent = h, 0
         elif self.user:
@@ -2943,7 +2947,7 @@ class FocusGuard:
         if now < self._lent_retry or (now < self._lent_end and now <= self.until):
             return
         h = _u32.GetForegroundWindow() or 0
-        root = (_u32.GetAncestor(h, 3) or h) if h else 0
+        root = (_root_owner(h) or h) if h else 0
         if root and root in self._live_hwnds():
             self._give_lent(h, root, "bubble open too long" if h != root else "bubble closed")
         else:
@@ -2953,8 +2957,8 @@ class FocusGuard:
         prev, self.prev = self.prev, h
         u = self.user
         if prev and h and h != prev:
-            left = _u32.GetAncestor(prev, 3) or prev
-            if (_told_picked(left) and (_u32.GetAncestor(h, 3) or h) != left and inputs.user_idle() < PICK_IDLE
+            left = _root_owner(prev) or prev
+            if (_told_picked(left) and (_root_owner(h) or h) != left and inputs.user_idle() < PICK_IDLE
                     and _user_window(h) and not _is_switcher(h)):
                 _forget_picked(left)  # the user went on to another window: if that one comes up now, nobody picked it
         root = self._picked_parked(h, prev)
@@ -2973,7 +2977,7 @@ class FocusGuard:
             self._notify_visibility(h)
         if h == u or inputs.consent:
             return
-        root = _u32.GetAncestor(h, 3) or h  # GA_ROOTOWNER: a dialog of the user's own window is theirs
+        root = _root_owner(h) or h  # GA_ROOTOWNER: a dialog of the user's own window is theirs
         if not u:
             # User just minimized a driven window they were watching: adopt whatever window Windows focused next.
             if root not in self._live_hwnds() and self._follow(h):
@@ -3058,7 +3062,7 @@ class FocusGuard:
         ghosts = getattr(d, "ghosts", None) or ()
         if not ghosts or inputs.consent:
             return
-        root = _u32.GetAncestor(h, 3) or h
+        root = _root_owner(h) or h
         if root in ghosts:
             u = self.user
             if u and u not in ghosts and _parked_far(root) and _u32.IsWindow(u) and not _u32.IsIconic(u):
@@ -3223,7 +3227,7 @@ class FocusGuard:
 
     def _unflash(self, h):
         """Stop the taskbar flash of a window winhands drives (a refused self-activation), while the guard works."""
-        if not h or time.monotonic() > self.until or (_u32.GetAncestor(h, 3) or h) not in self._live_hwnds():
+        if not h or time.monotonic() > self.until or (_root_owner(h) or h) not in self._live_hwnds():
             return
         fw = _FLASHWINFO(ctypes.sizeof(_FLASHWINFO), h, 0, 0, 0)  # FLASHW_STOP
         _mu.FlashWindowEx(ctypes.byref(fw))
@@ -3232,7 +3236,7 @@ class FocusGuard:
 
 def _in_front(h):
     fg = _u32.GetForegroundWindow()
-    return fg == h or _u32.GetAncestor(fg, 3) == h
+    return fg == h or _root_owner(fg) == h
 
 
 def _may_take_front():
@@ -3413,10 +3417,10 @@ class Desk:
         if h:
             try:
                 fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
-                fg_root = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
+                fg_root = (_root_owner(fg) or fg) if fg else 0
                 if fg_root and h != fg_root:
                     self.__dict__.setdefault("_driven_hwnds", set()).add(h)
-                owner = getattr(_u32, "GetAncestor", lambda *a: 0)(h, 3)
+                owner = _root_owner(h)
                 if owner and owner != h and getattr(_u32, "IsWindow", lambda _: 0)(owner):
                     self.__dict__.setdefault("_dialog_owners", {})[h] = owner
             except Exception:
@@ -3538,7 +3542,7 @@ class Desk:
                 return True
             iconic = bool(_u32.IsIconic(h))
             if not iconic and _parked_far(h) and (h in (self.__dict__.get("parked") or ())
-                                                  or getattr(_u32, "GetAncestor", lambda x, f: x)(h, 3) not in (0, h)):
+                                                  or _root_owner(h) not in (0, h)):
                 return False  # a dialog moved off-screen along with its owner (GA_ROOTOWNER): it goes back with it
             if not iconic and _parked_far(h):
                 # Another session parked it: share it, keeping its real position (that session may leave first)
@@ -3857,7 +3861,7 @@ class Desk:
     def _fade_new(self, h):
         """A window was just created: if a parked or background-driven window owns it (a dialog on its way: Guardar
         como, a message box), make it fully transparent until it is parked off-screen, so the user never sees a frame."""
-        owner = _u32.GetAncestor(h, 3)
+        owner = _root_owner(h)
         in_ghost = owner in self.ghosts
         in_bg = owner in self.__dict__.get("_awake_bg", ())
         if not owner or owner == h or not (in_ghost or in_bg):
@@ -3892,7 +3896,7 @@ class Desk:
             self._unfade(h)
 
     def _park(self, h):
-        owner = _u32.GetAncestor(h, 3)  # GA_ROOTOWNER: a confirm box owned by a file dialog counts too
+        owner = _root_owner(h)  # GA_ROOTOWNER: a confirm box owned by a file dialog counts too
         in_ghost = owner in self.ghosts
         in_bg = owner in self.__dict__.get("_awake_bg", ())
         if not owner or owner == h or not (in_ghost or in_bg):
@@ -3930,7 +3934,7 @@ class Desk:
             return
         if not in_ghost:
             fg = _u32.GetForegroundWindow()
-            if (fg and (_u32.GetAncestor(fg, 3) or fg) != owner and _user_window(fg)
+            if (fg and (_root_owner(fg) or fg) != owner and _user_window(fg)
                     and _u32.GetWindowRect(fg, ctypes.byref(o))
                     and r.left < o.right and r.right > o.left and r.top < o.bottom and r.bottom > o.top):
                 _slot_behind(h, fg, 0, 0, 0, 0, 0x4013)  # ASYNCWINDOWPOS|NOSIZE|NOMOVE|NOACTIVATE
@@ -3984,7 +3988,6 @@ class Desk:
 
     def _leave_popups(self, owner):
         """`owner` stays parked for another session: that one puts back the popups this one moved."""
-        from . import watchdog
         if not getattr(self, "parked", None):
             return
         with self._park_lock:
@@ -4302,7 +4305,7 @@ class Desk:
         """Top-level window that has the keyboard focus right now (where keys really land)."""
         fg = _u32.GetForegroundWindow()
         targeted = self._alive(self.win) and self.win.NativeWindowHandle == fg
-        h = fg if targeted else _u32.GetAncestor(fg, 3)  # GA_ROOTOWNER: an untargeted dialog counts as its owner
+        h = fg if targeted else _root_owner(fg)  # GA_ROOTOWNER: an untargeted dialog counts as its owner
         if not h:
             return None
         return {"title": _title(h), "hwnd": h, "exe": _exe(_pid(h))}
@@ -4372,7 +4375,7 @@ class Desk:
             peer = (f' [{"busy" if other["state"] == "busy" else "in use by"} pid={other["pid"]}]' if other else "")
             out.append(f'hwnd={h} "{_clip(nm)}" exe={_exe(_pid(h))} '
                        f'[{rl},{rt},{rr},{rb}] {st}{" foreground" if h == fg else ""}{peer}'
-                       + "".join(f' popup: "{_clip(p)}"' for _, p in popups.get(h, ())))
+                       + "".join(f' popup: hwnd={p} "{_clip(t)}"' for p, t in popups.get(h, ())))
         return "\n".join(out)
 
     def mark(self):
@@ -4386,7 +4389,7 @@ class Desk:
         h, pid, out = w.NativeWindowHandle, _pid(w.NativeWindowHandle), []
         for ph in _top_hwnds():
             if ph != h and ph not in self.hidden and not _modal(ph):
-                if _u32.GetAncestor(ph, 3) == h or (_pid(ph) == pid and _class_name(ph) == "#32768"):
+                if _root_owner(ph) == h or (_pid(ph) == pid and _class_name(ph) == "#32768"):
                     p = self.auto.ControlFromHandle(ph)
                     if p:
                         out.append(p)
@@ -4820,7 +4823,7 @@ class Desk:
         if self._claimed(nh):
             return True
         own = getattr(_u32, "GetWindow", lambda *a: 0)(nh, 4) or 0
-        root = _u32.GetAncestor(nh, 3) or 0
+        root = _root_owner(nh) or 0
         if own or (root and root != nh):
             return cur_h not in (own, root)
         return _class_name(cur_h).startswith("Chrome_WidgetWin_") and _pid(nh) == _pid(cur_h)
@@ -4879,7 +4882,7 @@ class Desk:
                 fg_same_pid = bool(fg_cur and fg_cur != cur_h and cur_pid and _pid(fg_cur) == cur_pid)
                 related = []
                 for nh in new_hwnds:
-                    anc = _u32.GetAncestor(nh, 3) or 0
+                    anc = _root_owner(nh) or 0
                     own = getattr(_u32, "GetWindow", lambda *a: 0)(nh, 4) or 0
                     owner = own or (anc if anc != nh else 0)
                     if owner == cur_h:
@@ -4902,7 +4905,7 @@ class Desk:
                 new_hwnds = [h for h in new_hwnds if not told and _exe(_pid(h)).lower() not in BROWSERS]
             new = [w for h in new_hwnds if (w := self.auto.ControlFromHandle(h))]
             if new and alive:
-                owned = [w for w in new if _u32.GetAncestor(w.NativeWindowHandle, 3) == self.win.NativeWindowHandle
+                owned = [w for w in new if _root_owner(w.NativeWindowHandle) == self.win.NativeWindowHandle
                          and not _modal(w.NativeWindowHandle)]  # menus get diffed; a dialog becomes the target
                 if len(owned) < len(new):
                     fg = _u32.GetForegroundWindow()
@@ -5375,7 +5378,7 @@ class Desk:
         """True when the user has another window of h's browser in front: all of them share one keyboard focus."""
         try:
             fg = _u32.GetForegroundWindow()
-            fg = (_u32.GetAncestor(fg, 3) or fg) if fg else 0  # a bubble or dialog counts as its window
+            fg = (_root_owner(fg) or fg) if fg else 0  # a bubble or dialog counts as its window
             return bool(fg and fg != h and _user_window(fg) and inputs._beside_front(h, fg)
                         and _exe(_pid(h)).lower() in BROWSERS)
         except Exception:
@@ -6074,10 +6077,21 @@ class Desk:
             self.stop()
             time.sleep(0.05)
 
-    def _check_typed(self, rec, text, before, enter):
+    def _type_into_empty(self, rec, text, h):
+        """Letters into an empty field, the last one apart -> True when the field showed the others. A page may submit a
+        code with its last character and empty the field: afterwards that looks the same as a text that never arrived."""
+        inputs.vtext(text[:-1], hwnd=h)
+        want = "".join(c for c in text[:-1] if c.isalnum()).casefold()
+        shows = lambda: want in "".join(c for c in self._read_value(rec) or "" if c.isalnum()).casefold()
+        seen = bool(want) and self._until(shows, 0.3)
+        inputs.vtext(text[-1], hwnd=h)
+        return seen
+
+    def _check_typed(self, rec, text, before, enter, seen=False):
         """type() adds text to a field: raise when the value did not change, or stays empty, or holds only the start of the text. No
         second try (it could write twice). A page may write it its own way (3/5/2026 -> 03/05/2026) or take it out of
-        the field (tags). The tiny field where a terminal or code editor catches the keys never shows a value."""
+        the field (tags). The tiny field where a terminal or code editor catches the keys never shows a value.
+        seen: the field held the text before its last character."""
         x0, y0, x1, y1 = rec["rect"]
         tiny = x1 - x0 < 40 or y1 - y0 < 12
         if rec.get("role") == "document":
@@ -6088,6 +6102,8 @@ class Desk:
             got = self._read_value(rec)
             if got is None or (tiny and not got and not before):
                 return
+            if seen and not got:
+                return  # the page took it and emptied the field
             now = plain(got)
             if (want in now and (got != before or now == want)) or len(got) >= UIA_VALUE_CAP or "\u2026" in got:
                 return  # (a long value is cut: the text may be in the part that is not shown)
@@ -6111,7 +6127,8 @@ class Desk:
                         return
                 raise RuntimeError(f"{_clip(text)!r} was not written in {rec.get('role')} {_clip(rec.get('name') or '')!r}: "
                                    f"it shows {_clip(got)!r}." + (" Enter was not pressed." if enter else "")
-                                   + " Use set_value(id, text) to replace the whole text")
+                                   + (" Use set_value(id, text) to replace the whole text" if got else
+                                      " The page may have taken it and emptied the field: look before you write it again"))
             self.stop()
             time.sleep(0.05)
 
@@ -6248,8 +6265,19 @@ class Desk:
         if self._state_now(rec, "CurrentIsEnabled", "enabled") is False:
             raise ValueError(f"{label} is disabled: it cannot be changed now")
         old = set()  # list items of the page that were there before the list opened
-        if not self._expanded(rec):
-            old = {self.reg.id_of(n) for n in self._snap(self._top_of(rec))[1] if n["role"] == "list item"}
+        items = lambda: {self.reg.id_of(n) for n in self._snap(self._top_of(rec))[1] if n["role"] == "list item"}
+        if self._expanded(rec) and not self._own_options(self._ctl(rec)):
+            # drawn by the page: which items are its options is only known by looking before and after it opens
+            self._close_list(rec)
+            if not self._until(lambda: not self._expanded(rec), 1):
+                raise RuntimeError(f"{label} is open and does not close, so its options cannot be told from the rest of the "
+                                   "page: nothing was changed. Click the option itself")
+            old, end = None, time.monotonic() + 1  # a list that fades out is still there for a moment
+            while old != (old := items()) and time.monotonic() < end:
+                time.sleep(0.15)
+            self.click(i)
+        elif not self._expanded(rec):
+            old = items()
             self.click(i)
         names, end = [], time.monotonic() + 3
         while True:
@@ -6584,7 +6612,8 @@ class Desk:
                             except Exception:
                                 pass
                     return
-                before = self._read_value(rec) if is_chrome and not self._is_secret(rec) else None
+                before, seen = self._read_value(rec) if is_chrome and not self._is_secret(rec) else None, False
+                tiny = live["rect"][2] - live["rect"][0] < 40 or live["rect"][3] - live["rect"][1] < 12
                 if is_chrome:
                     self._require_focus(rec, live, h)
                     if self._needs_paste(text):
@@ -6592,6 +6621,8 @@ class Desk:
                             self.paste(text, hwnd=h, _retry_rec=(rec, live))
                         except TypeError:
                             self.paste(text, hwnd=h)
+                    elif before == "" and len(text) > 1 and not tiny and rec.get("role") != "document":
+                        seen = self._type_into_empty(rec, text, h)
                     else:
                         inputs.vtext(text, hwnd=h)
                 else:
@@ -6599,7 +6630,7 @@ class Desk:
                     time.sleep(0.04)
                     inputs.vtext(text, hwnd=h)
                 if before is not None:
-                    self._check_typed(rec, text, before, enter)
+                    self._check_typed(rec, text, before, enter, seen)
                 if enter:
                     time.sleep(0.04)
                     inputs.vkey("enter", hwnd=h)
@@ -6873,7 +6904,7 @@ class Desk:
                 if not dh:
                     for cand in _top_hwnds():
                         if cand not in pre_dlgs and _class_name(cand) == "#32770" and (
-                            _u32.GetAncestor(cand, 3) == parent_h or _pid(cand) == pid
+                            _root_owner(cand) == parent_h or _pid(cand) == pid
                         ):
                             dh = cand
                             break
@@ -6886,7 +6917,7 @@ class Desk:
             h = w.NativeWindowHandle
             if _class_name(h) == "#32770":
                 dh = h
-                parent_h = _u32.GetAncestor(dh, 3) or self.__dict__.get("_dialog_owners", {}).get(dh, 0)
+                parent_h = _root_owner(dh) or self.__dict__.get("_dialog_owners", {}).get(dh, 0)
             else:
                 parent_h = h
                 end = time.monotonic() + min(timeout, 2.0)
@@ -7108,11 +7139,14 @@ class Desk:
         if not re.match(r"https?://[^\s/]", url, re.I):
             raise ValueError(f"open_url() needs a whole http(s) address, not {_clip(url)!r}")
         self._target_there()
-        cmd = _browser_command(self.resolve().NativeWindowHandle)
+        # the target can be its own window, with a page of the denylist in view: no reason to refuse other addresses
+        target = self.__dict__.get("_win_hwnd") or (self.win.NativeWindowHandle if self._alive(self.win) else 0)
+        own = next((c for c, got in self.__dict__.get("_openers", {}).items() if got[0] == target), None)
+        cmd = own or _browser_command(self.resolve().NativeWindowHandle)
         if not cmd:
             raise RuntimeError("open_url() opens the address in the browser and profile of the target window, and the "
                                "target is not a window of a known browser: observe(target='Brave') first")
-        if _private_window(self.auto.ControlFromHandle(self.resolve().NativeWindowHandle)) is not False:
+        if not own and _private_window(self.auto.ControlFromHandle(self.resolve().NativeWindowHandle)) is not False:
             raise RuntimeError("open_url() opens the address in the normal profile, with its history and accounts, and the "
                                "target is a private window, or it could not be told. Nothing was opened: use the address "
                                "bar of that window")
@@ -7130,8 +7164,9 @@ class Desk:
         if came_from != h:
             self._before_opener = came_from
         shows = lambda: _title(h).startswith(mark)
-        # Its own window, and nothing that opens here needs an owner: marked as a child window until the page has
-        # loaded, it cannot take the keyboard from the user's window of the same browser
+        # Marked as a child window until the tab is open, its own window cannot take the keyboard from the user's window of
+        # the same browser. Not while the page loads: a bubble or dialog made meanwhile would never have an owner, and
+        # nothing would keep it off the user's screen (measured)
         with inputs._as_child(h):
             if not shows():
                 tab = []  # a busy browser can give its window without its tabs for a moment
@@ -7141,17 +7176,17 @@ class Desk:
             btn = self._opener_button(h, shows)
             if not btn:
                 raise RuntimeError("the page of winhands that opens addresses does not answer. Nothing was opened: try again")
-            js.write_text("self.next = " + json.dumps(url), encoding="utf-8")
             try:
+                js.write_text("self.next = " + json.dumps(url), encoding="utf-8")
                 self._click_center(btn, h)
                 if not self._until(lambda: not shows(), 6):
                     raise RuntimeError("the browser did not open the address in 6 s. It is busy and may still open it: "
                                        "look at windows() before you try again")
                 self._nothing_open = False
-                loaded = self._until_titled(h, timeout, mark)
             finally:
                 js.unlink(missing_ok=True)
                 self.__dict__.get("flat", {}).pop(h, None)  # find() must not answer with the page before
+        loaded = self._until_titled(h, timeout, mark)
         title = _title(h)
         if title.startswith(mark):
             self._nothing_open = True
@@ -7159,6 +7194,7 @@ class Desk:
         if not loaded and _no_page_yet(title):  # a title that keeps changing has loaded
             raise TimeoutError(f"the page has not loaded after {timeout:g} s: its window shows {title!r}. It may be slow, or "
                                "a download. wait_for() what you need there")
+        self._guard(self.win)  # the page itself can be on the denylist: said now, not at the next step
         return title
 
     def _until(self, ok, timeout):
@@ -7215,8 +7251,12 @@ class Desk:
         got = openers.get(cmd)
         if got and _u32.IsWindow(got[0]):
             self.win = self.auto.ControlFromHandle(got[0])
-            self.resolve()
-            if _title(got[0]).startswith(got[1]) or self._opener_tab(got[0], got[1]):
+            try:
+                self.resolve()
+            except PermissionError:  # it shows a page of the denylist: that window is not touched again
+                del openers[cmd]
+                got = None
+            if got and (_title(got[0]).startswith(got[1]) or self._opener_tab(got[0], got[1])):
                 return got
         folder = _GHOST_DIR / "open"
         folder.mkdir(parents=True, exist_ok=True)
@@ -7241,7 +7281,7 @@ class Desk:
             lost.append((cmd, mark, folder / f"{name}.js"))
             self.app(f'{cmd} --new-window "{page.as_uri()}"', title=mark, timeout=30, background=True)
         fg = _u32.GetForegroundWindow()
-        front = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
+        front = (_root_owner(fg) or fg) if fg else 0
         if front and _user_window(front) and "\\" + _exe(_pid(front)).lower() in cmd.lower():
             inputs.in_user_pause("open its window for addresses", launch)
         else:

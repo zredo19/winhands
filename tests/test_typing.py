@@ -129,14 +129,14 @@ def test_type_tells_when_an_empty_field_stays_empty_and_waits_for_a_slow_page(mo
             box["v"] = "Juan Perez"
     monkeypatch.setattr(uia.time, "sleep", sleep)
     d.type("Juan Perez", id=10, enter=True)
-    assert events == ["vtext", "enter"]
+    assert events == ["vtext", "vtext", "enter"]                         # the last letter apart: see _type_into_empty
 
 
 def test_a_field_of_the_page_called_address_is_not_the_address_bar(monkeypatch):
     d, box, events = _typing(monkeypatch, "Email address", "", frame=False)
     d._beside_user = lambda h: True                         # the user is in another window of the browser
     d.type("ana@x.com", id=10)
-    assert box["v"] == "ana@x.com" and events == ["vtext"]
+    assert box["v"] == "ana@x.com" and events == ["vtext", "vtext"]
     d, box, events = _typing(monkeypatch, "Email address", "", frame=True)
     d._beside_user = lambda h: True
     with pytest.raises(uia.inputs.UserInFront):
@@ -224,4 +224,25 @@ def test_type_accepts_boxes_that_share_a_code_and_tags(monkeypatch):
     assert events[-1] == "enter"
     d, box, events = _typing(monkeypatch, "Etiqueta", "", vtext=lambda b, t: None)
     d.type("foo,", id=10)
-    assert events == ["vtext"]
+    assert events == ["vtext", "vtext"]
+
+
+def _page_that_takes_it(n):
+    """A field that submits by itself with its character number n, and empties."""
+    def vtext(b, t):
+        b["n"] = b.get("n", 0) + len(t)
+        b["v"] = "" if b["n"] >= n else b["v"] + t
+    return vtext
+
+
+def test_type_accepts_a_field_that_submits_by_itself_and_empties(monkeypatch):
+    d, box, events = _typing(monkeypatch, "Codigo", "", vtext=_page_that_takes_it(6))
+    d.type("123456", id=10)
+    assert box["n"] == 6 and box["v"] == ""                              # written once
+
+
+def test_an_empty_field_that_shows_nothing_is_not_told_to_be_written_again(monkeypatch):
+    d, box, events = _typing(monkeypatch, "Codigo", "", vtext=lambda b, t: None)
+    with pytest.raises(RuntimeError, match="was not written.*may have taken it") as e:
+        d.type("123456", id=10)
+    assert "set_value" not in str(e.value)
