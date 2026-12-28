@@ -178,10 +178,14 @@ class RealInput:
         return self
 
     def __exit__(self, *exc):
-        self.closed = True  # a thread that has not started yet sees it; one that has gets the message
-        if self.tid:
-            _hooks.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT
+        self.stop()
         return False
+
+    def stop(self):
+        self.closed = True  # a thread that has not started yet sees it; one that has gets the message
+        tid, self.tid = self.tid, 0
+        if tid:
+            _hooks.PostThreadMessageW(tid, 0x0012, 0, 0)  # WM_QUIT
 
     def idle(self):
         s = user_idle()
@@ -263,6 +267,7 @@ def in_user_pause(what, act, again=None):
         def look():
             if real.idle() < PAUSE:
                 raise _NotNow
+            real.stop()  # act() goes on, and it can be long: the user's keys no longer pass through here
         end, waited = time.monotonic() + PAUSE_LIMIT, False
         while True:
             while real.idle() < PAUSE:

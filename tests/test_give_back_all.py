@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from winhands import inputs, server, uia
+from winhands import inputs, server, uia, watchdog
 
 USER, DRIVEN = 77, 5
 
@@ -156,3 +156,27 @@ def test_bubbles_go_back_after_their_window(monkeypatch):
     monkeypatch.setattr(uia, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     d.unghost(9, minimize=False)
     assert log == ["window", "bubbles"]
+
+
+def test_bubbles_stay_with_a_window_that_another_session_uses(monkeypatch):
+    d, props, moved = uia.Desk.__new__(uia.Desk), {}, []
+    d.ghosts, d._ghost_lock, d._park_lock = {9: uia._WP(showCmd=2)}, uia.threading.RLock(), uia.threading.Lock()
+    d.parked, d._other_session = {40: (9, 100, 50)}, lambda h: 222
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, SetWindowPos=lambda *a: moved.append(a)))
+    monkeypatch.setattr(uia, "_mu", SimpleNamespace(GetPropW=lambda h, n: 0, SetPropW=lambda h, n, v: props.update({h: v})))
+    d.unghost(9)
+    assert moved == [] and d.parked == {} and watchdog.unpack(props[40]) == (100, 50)  # the last one puts it back
+
+
+def test_a_maximized_window_parked_by_another_session_comes_back_whole(monkeypatch):
+    d, slots = uia.Desk.__new__(uia.Desk), []
+    d.ghosts, d._ghost_lock = {9: uia._WP(showCmd=3)}, uia.threading.RLock()
+    d._unpark, d._other_session = (lambda h: None), (lambda h: None)
+    monkeypatch.setattr(uia, "_screen_area", lambda r: (0, 0, 1920, 1040))
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [77, 9])
+    monkeypatch.setattr(uia, "_slot_behind", lambda *a: slots.append(a))
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
+                        GetSystemMetrics=lambda i: 4, SetWindowPlacement=lambda h, p: 1))
+    monkeypatch.setattr(uia, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    d.unghost(9)
+    assert slots[-1][2:6] == (-8, -8, 1936, 1056)

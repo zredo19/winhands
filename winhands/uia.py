@@ -1694,6 +1694,14 @@ def _adjust_to_fit(rect, area):
     return x, y, x + w, y + h
 
 
+def _zoomed_rect(rc):
+    """Rect of a maximized window whose normal rect is `rc`: the work area of its monitor and the frame around it."""
+    l, t, r, b = _screen_area((rc.left, rc.top, rc.right, rc.bottom))
+    size = getattr(_u32, "GetSystemMetrics", lambda i: 0)
+    f = size(32) + size(92)  # SM_CXSIZEFRAME + SM_CXPADDEDBORDER
+    return l - f, t - f, r + f, b + f
+
+
 def _work_area(hm):
     """rcWork (l, t, r, b) of monitor handle hm, else None."""
     mon_info = getattr(_u32, "GetMonitorInfoW", None)
@@ -2147,7 +2155,10 @@ def recover_ghosts():
                 if (wp.flags & 2) or v[1] == 3:
                     style = getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -16)
                     getattr(_u32, "SetWindowLongW", lambda *a: 0)(h, -16, style | 0x01000000)
-                _slot_behind(h, after, 0, 0, 0, 0, 0x0013 | (0x0020 if ((wp.flags & 2) or v[1] == 3) else 0))
+                    x0, y0, x1, y1 = _zoomed_rect(wp.rcNorm)
+                    _slot_behind(h, after, x0, y0, x1 - x0, y1 - y0, 0x0010 | 0x0020)
+                else:
+                    _slot_behind(h, after, 0, 0, 0, 0, 0x0013)
             try:
                 _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(0)), 4)   # animations back on
                 _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(0)), 4)  # uncloak if cloaked
@@ -3685,7 +3696,9 @@ class Desk:
           placement behind the foreground window when minimize=True or activate=False (zero focus steal,
           never unexpectedly minimized); activated on screen when minimize=False and activate is not False."""
         with self._glock():
-            self._put_back(h, minimize, activate)
+            if self._put_back(h, minimize, activate) == "shared":
+                self._leave_popups(h)
+                return
             self._unpark(h)  # after its window: while that one is off-screen the watchdog sends its bubbles away again
 
     def _put_back(self, h, minimize, activate):
@@ -3712,12 +3725,14 @@ class Desk:
             if not isinstance(wp0, _WP):
                 return
             if minimize and self._other_session(h):
-                return  # another live winhands session is actively using this window: do not restore/minimize under it
+                return "shared"  # another live winhands session is actively using this window: do not restore/minimize under it
             if minimize and getattr(_u32, "GetForegroundWindow", lambda: 0)() == h and self._seen(h):
                 return  # the user brought it back (through another session's guard) and is looking at it
             wp = _WP(ctypes.sizeof(_WP), wp0.flags, wp0.showCmd, wp0.ptMin, wp0.ptMax, wp0.rcNorm)
             if was_occ:
                 was_zoomed = bool((wp0.flags & 2) or wp0.showCmd == 3)
+                if was_zoomed and not orig_rect:  # another session parked it: only that one saw its rect
+                    orig_rect = _zoomed_rect(wp0.rcNorm)
                 fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
                 # minimize=True (done()/release_ghosts()) MUST ALWAYS slot behind the user's window, even if h
                 # momentarily stole focus; only reveal_unoccluded(minimize=False, activate=False) respects fg==h.
@@ -3966,6 +3981,19 @@ class Desk:
     def _is_ghost(self, h):
         """Parked window, or a popup of one (it is off-screen with it)."""
         return h in self.ghosts or _popup_owner(h) in self.ghosts
+
+    def _leave_popups(self, owner):
+        """`owner` stays parked for another session: that one puts back the popups this one moved."""
+        from . import watchdog
+        if not getattr(self, "parked", None):
+            return
+        with self._park_lock:
+            mine = [(d, x, y) for d, (o, x, y) in self.parked.items() if o == owner]
+            for d, x, y in mine:
+                self.parked.pop(d, None)
+        for d, x, y in mine:
+            if _u32.IsWindow(d) and not _mu.GetPropW(d, watchdog.FROM):
+                _mu.SetPropW(d, watchdog.FROM, watchdog.pack(x, y))
 
     def _unpark(self, owner):
         """Put the dialogs of `owner` back where Windows had placed them (the owner leaves the parking)."""
@@ -5503,6 +5531,8 @@ class Desk:
                     raise StaleTarget(f"id {i} {_clip(rec['name'])!r} is further up or down in the open list: "
                                       "set_value(id of the list, option) finds it and picks it")
                 option = bool(pop)
+                if not pop and self._list_elsewhere(rec, box):
+                    return
             self._spare_user(i, rec, live, lambda: inputs.vclick_at(
                 cx, cy, button, 2 if double else 1, hwnd=pop if pop and _u32.IsWindow(pop) else rec["hwnd"],
                 **({"activate": False} if option else {})), button)
@@ -6159,6 +6189,25 @@ class Desk:
         hear it is active first: that closes the list, and the key would then change the value."""
         if self._expanded(rec):
             inputs.vkey("escape", hwnd=rec["hwnd"], activate=False)
+
+    def _list_elsewhere(self, rec, box):
+        """The open list of `box` is not under it (its window is off-screen, or too near an edge of the monitor), and a
+        click on the page would only close it: pick the option with the keys. False when no list has a window open."""
+        r, wide = ctypes.wintypes.RECT(), box["rect"][2] - box["rect"][0] - 12
+        # the window of a list has no title and never takes the focus (WS_EX_NOACTIVATE); a bubble of the browser over a
+        # list that the page draws has a title and takes it (measured)
+        if not any(_u32.IsWindowVisible(p) and _popup_owner(p) and _u32.GetWindowLongW(p, -20) & 0x08000000
+                   and not _title(p) and _u32.GetWindowRect(p, ctypes.byref(r))
+                   and r.right - r.left >= wide for p in _owned(rec["hwnd"])):
+            return False
+        box = {**box, "hwnd": rec["hwnd"]}  # a node of the tree does not say its window
+        own = self._own_options(self._ctl(box))
+        hits = [c for c in own if c.Name == rec.get("el_name", rec["name"]) and c.IsEnabled]
+        if len(hits) != 1:
+            raise StaleTarget(f"{_clip(rec['name'])!r} could not be told in the open list, and nothing was picked: "
+                              "set_value(id of the list, option)")
+        self._pick_with_keys(box, own, hits[0])
+        return True
 
     def _pick_with_keys(self, rec, own, hit):
         """Arrows and Enter inside an open <select>. A click only reaches the options in sight (those of a scrolled
@@ -7048,6 +7097,15 @@ class Desk:
                                "target is a private window, or it could not be told. Nothing was opened: use the address "
                                "bar of that window")
         came_from = self.win.NativeWindowHandle if self._alive(self.win) else 0
+        try:
+            return self._open_in_opener(cmd, url, timeout, came_from)
+        finally:
+            # nothing was opened: the target is still the window from before, not the page of winhands
+            if self.__dict__.pop("_nothing_open", False) and came_from and _u32.IsWindow(came_from):
+                self.win = self.auto.ControlFromHandle(came_from)
+
+    def _open_in_opener(self, cmd, url, timeout, came_from):
+        self._nothing_open = True
         h, mark, js = self._opener(cmd)
         if came_from != h:
             self._before_opener = came_from
@@ -7056,8 +7114,10 @@ class Desk:
         # loaded, it cannot take the keyboard from the user's window of the same browser
         with inputs._as_child(h):
             if not shows():
-                self._click_center(self._opener_tab(h, mark), h)
-                self._until(shows, 3)
+                tab = []  # a busy browser can give its window without its tabs for a moment
+                if self._until(lambda: tab.append(self._opener_tab(h, mark)) or tab[-1], 3):
+                    self._click_center(tab[-1], h)
+                    self._until(shows, 3)
             btn = self._opener_button(h, shows)
             if not btn:
                 raise RuntimeError("the page of winhands that opens addresses does not answer. Nothing was opened: try again")
@@ -7066,12 +7126,14 @@ class Desk:
                 self._click_center(btn, h)
                 if not self._until(lambda: not shows(), 6):
                     raise RuntimeError("the browser did not open the address: try again")
+                self._nothing_open = False
                 loaded = self._until_titled(h, timeout, mark)
             finally:
                 js.unlink(missing_ok=True)
                 self.__dict__.get("flat", {}).pop(h, None)  # find() must not answer with the page before
         title = _title(h)
         if title.startswith(mark):
+            self._nothing_open = True
             raise TimeoutError("no page was left open: the address was probably a download, and the browser closed its tab")
         if not loaded and _no_page_yet(title):  # a title that keeps changing has loaded
             raise TimeoutError(f"the page has not loaded after {timeout:g} s: its window shows {title!r}. It may be slow, or "

@@ -151,6 +151,12 @@ def _init():
     state["desk"] = d
     def _teardown():
         try:
+            if d.__dict__.get("_openers") or d.__dict__.get("_lost_openers"):  # the session ended without done()
+                with auto.UIAutomationInitializerInThread():
+                    d.close_openers()
+        except Exception:
+            pass  # the windows below matter more
+        try:
             d.release_ghosts()
         finally:
             try:

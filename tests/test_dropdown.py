@@ -133,7 +133,8 @@ def test_a_click_on_an_option_goes_to_the_window_of_the_list(monkeypatch):
     def rect(h, p):
         p._obj.left, p._obj.top, p._obj.right, p._obj.bottom = shown[h]
         return 1
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, IsWindowVisible=lambda h: 1, GetWindowRect=rect))
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, IsWindowVisible=lambda h: 1, GetWindowRect=rect,
+                                                       GetWindowLongW=lambda h, i: 0x00200080))  # a bubble, measured
     d.click(2)
     assert sent == [(45, 50, {"hwnd": 33, "activate": False})]
     shown[33] = (0, 20, 95, 45)                                          # scrolled: the option is not in sight

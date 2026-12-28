@@ -259,3 +259,40 @@ def test_a_window_left_marked_by_a_dead_session_is_a_normal_one_again(monkeypatc
     finally:
         for h in hs:
             u.DestroyWindow(h)
+
+
+def test_the_hooks_are_gone_before_the_action_goes_on(monkeypatch):
+    posted = []
+    monkeypatch.setattr(inputs, "_hooks", SimpleNamespace(PostThreadMessageW=lambda *a: posted.append(a)))
+    monkeypatch.setattr(inputs.RealInput, "idle", lambda self: setattr(self, "tid", 7) or 9)
+
+    def act():
+        inputs._look()
+        assert posted == [(7, 0x0012, 0, 0)]  # the rest of it can take many seconds
+    inputs.in_user_pause("x", act)
+    assert len(posted) == 1
+
+
+@pytest.mark.parametrize("window, name, picked", [("list", "Dos", ["Dos"]), ("list", "Uno", None), ("bubble", "Dos", []),
+                                                  ("titled", "Dos", []), ("", "Dos", [])])
+def test_an_option_whose_list_is_not_under_its_box_is_picked_with_the_keys(monkeypatch, window, name, picked):
+    """A parked window: the list opens at the edge of a monitor, far from its box. A click would only close it."""
+    d, sent, rec = _desk(monkeypatch, name, "list item")
+    keys, option = [], lambda n: SimpleNamespace(Name=n, IsEnabled=True)
+    monkeypatch.setattr(d, "_drop_list", lambda r: {"rect": (300, 180, 400, 200)})
+    monkeypatch.setattr(d, "_own_options", lambda c: [option(n) for n in ("Uno", "Dos", "Uno")], raising=False)
+    monkeypatch.setattr(d, "_pick_with_keys", lambda box, own, hit: box["hwnd"] and keys.append(hit.Name), raising=False)
+    monkeypatch.setattr(uia, "_owned", lambda h: [55] if window else [])
+    monkeypatch.setattr(uia, "_popup_owner", lambda h: B)
+    monkeypatch.setattr(uia, "_title", lambda h: "This file wants to" if window == "titled" else "")
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        IsWindowVisible=lambda h: 1, IsWindow=lambda h: 1,
+        GetWindowLongW=lambda h, i: 0x00200080 if window == "bubble" else 0x08200080,
+        GetWindowRect=lambda h, p: setattr(p._obj, "right", 120) or setattr(p._obj, "bottom", 90) or 1))
+    if picked is None:  # two options with that name
+        with pytest.raises(uia.StaleTarget, match="set_value"):
+            d.click(1)
+        assert keys == sent == []
+    else:
+        d.click(1)
+        assert keys == picked and sent == ([] if picked else [(35, 210)])  # no window: a list drawn by the page

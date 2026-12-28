@@ -314,3 +314,29 @@ def test_a_page_with_a_title_has_loaded(desk, monkeypatch, title):
     d, s = desk
     monkeypatch.setattr(uia, "_title", lambda h: title if s.opened else s.tabs[-1])
     assert d.open_url(URL, timeout=3) == title
+
+
+def test_when_nothing_opens_the_target_is_the_window_from_before(desk):
+    d, s = desk
+    s.answers = False
+    with pytest.raises(RuntimeError, match="did not open the address"):
+        d.open_url(URL)
+    assert d.win.NativeWindowHandle == TARGET
+    s.answers = True
+    assert d.open_url(URL) == "Page 1 - Brave" and d.win.NativeWindowHandle == OWN
+
+
+def test_its_tab_that_cannot_be_read_for_a_moment(desk):
+    d, s = desk
+    d.open_url("https://a.example/1")
+    nodes, n = d._opener_nodes, [0]
+
+    def blind(h):
+        n[0] += 1
+        return [x for x in nodes(h) if x["role"] != "tab item" or not 1 < n[0] < 5]  # _opener() saw it, then it is gone
+    d._opener_nodes = blind
+    d.open_url("https://a.example/2")
+    assert s.opened[-1] == "https://a.example/2"
+    d._opener_nodes = lambda h, n=[0]: n.append(1) or [x for x in nodes(h) if x["role"] != "tab item" or len(n) < 3]
+    with pytest.raises(RuntimeError, match="Nothing was opened"):
+        d.open_url("https://a.example/3")
