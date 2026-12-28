@@ -8,8 +8,15 @@ import ctypes, io, math, os, re, threading, time
 from ctypes import wintypes as W
 from dataclasses import dataclass
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+def _np():
+    import numpy as np
+    return np
+
+
+def _pil():
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    return Image, ImageDraw, ImageFont, ImageOps
 
 # private DLL instances with explicit 64-bit-safe signatures (other libs redefine windll's)
 _u32, _gdi = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
@@ -79,6 +86,7 @@ def montage_layout(n, fw, fh, width=1344):
 
 
 def _font(px, bold=True):
+    _, _, ImageFont, _ = _pil()
     try:
         return ImageFont.truetype(FONTS + ("segoeuib.ttf" if bold else "segoeui.ttf"), px)
     except OSError:
@@ -86,6 +94,7 @@ def _font(px, bold=True):
 
 
 def montage(frames, labels):
+    Image, ImageDraw, _, _ = _pil()
     cols, (tw, th) = montage_layout(len(frames), *frames[0].size)
     rows = math.ceil(len(frames) / cols)
     out = Image.new("RGB", (cols * tw, rows * th), (255, 255, 255))
@@ -101,12 +110,15 @@ def montage(frames, labels):
 
 
 def _sig(arr, k=8):
+    np = _np()
+    Image, _, _, _ = _pil()
     return np.asarray(Image.fromarray(arr).convert("L").reduce(k), np.int16)
 
 
 def changed(a, b, thr=12, k=8):
     """Changed k x k cells between two RGB frames -> (cells, bbox or None). Counting cells
     (not mean diff) ignores caret blinks (~3 cells) but catches hovers (~76) and dialogs."""
+    np = _np()
     d = np.abs(_sig(a, k) - _sig(b, k))
     ys, xs = np.nonzero(d > thr)
     if xs.size == 0:
@@ -116,6 +128,7 @@ def changed(a, b, thr=12, k=8):
 
 def color_blobs(arr, rgb, tol=30, min_px=20):
     """Blobs of pixels within tol of rgb -> [(cx, cy, n_px)] largest first (array coords)."""
+    np = _np()
     mask = (np.abs(arr.astype(np.int16) - np.array(rgb, np.int16)) <= tol).all(axis=2)
     if not mask.any():
         return []
@@ -145,6 +158,7 @@ def format_ocr(lines, origin=(0, 0)):
 def grid(img, step, origin=(0, 0), scale=1.0, margin=22, px=12):
     """Rulers in a margin (labels never cover content) + faint lines. Labels are SCREEN coords;
     scale = image px per screen px."""
+    Image, ImageDraw, _, _ = _pil()
     W, H = img.size
     out = Image.new("RGB", (W + margin, H + margin), (255, 255, 255))
     out.paste(img, (margin, margin))
@@ -168,6 +182,7 @@ PALETTE = [(230, 25, 75), (60, 180, 75), (0, 130, 200), (245, 130, 48), (145, 30
 
 def marks(img, items, px=14, stroke=2):
     """Set-of-Marks: draw labelled boxes AFTER downscaling. items = [(label, box img coords)]."""
+    _, ImageDraw, _, _ = _pil()
     img = img.copy()
     d, fnt = ImageDraw.Draw(img), _font(px)
     W, H = img.size
@@ -221,6 +236,7 @@ def _box(region):
 
 
 def _screen(region=None):
+    Image, _, _, _ = _pil()
     raw = _sct().grab(_box(region))
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
@@ -238,13 +254,14 @@ def grab_img(region=None):
 
 def grab(region=None):
     """numpy RGB array (H, W, 3) of a screen region."""
-    return np.asarray(grab_img(region))
+    return _np().asarray(grab_img(region))
 
 
 def grab_window(hwnd):
     """(PIL image, window rect) via PrintWindow(PW_RENDERFULLCONTENT): works while the window is
     covered or ghost-minimized and never changes focus. Black result (exclusive fullscreen, some
     GL/DX games) -> falls back to the on-screen pixels of the rect."""
+    Image, _, _, _ = _pil()
     u, g = _u32, _gdi
     if ensure_window:
         try:
@@ -260,7 +277,7 @@ def grab_window(hwnd):
     wdc = u.GetWindowDC(hwnd)
     mdc = g.CreateCompatibleDC(wdc)
     bmp = g.CreateCompatibleBitmap(wdc, w, h)
-    g.SelectObject(mdc, bmp)
+    old = g.SelectObject(mdc, bmp)
     try:
         u.PrintWindow(hwnd, mdc, 2)  # PW_RENDERFULLCONTENT
         bi = (ctypes.c_uint32 * 10)(40, w, (-h) & 0xFFFFFFFF, 1 | (32 << 16), 0, 0, 0, 0, 0, 0)
@@ -268,6 +285,8 @@ def grab_window(hwnd):
         g.GetDIBits(mdc, bmp, 0, h, buf, bi, 0)
         img = Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).copy()
     finally:
+        if old:
+            g.SelectObject(mdc, old)
         g.DeleteObject(bmp)
         g.DeleteDC(mdc)
         u.ReleaseDC(hwnd, wdc)
@@ -302,6 +321,7 @@ def _jpeg(img, quality=60):
 
 def make_shot_from_img(img, box, max_edge=1280, with_grid=False, mark_items=None, quality=60, space="screen", hwnd=0):
     """Build a tracked Shot + JPEG from an existing PIL image and its coordinate box (x0, y0, x1, y1)."""
+    Image, _, _, _ = _pil()
     w2, h2, s = fit(img.width, img.height, max_edge)
     if s > 1:
         img = img.resize((w2, h2), Image.Resampling.BILINEAR)
@@ -339,6 +359,7 @@ def burst(region=None, frames=4, interval=0.25, crop_motion=True, hwnd=None):
             time.sleep(interval)
     note = f"burst {frames} frames every {interval}s of screen box {box}"
     if crop_motion and len(imgs) > 1:
+        np = _np()
         arrs = [np.asarray(im) for im in imgs]
         bbs = [b for a, c in zip(arrs, arrs[1:]) if (b := changed(a, c)[1])]
         if bbs:
@@ -374,11 +395,13 @@ def _engine(lang=None):
 def prep_ocr(img, scale, pixel=False):
     """Grey + upscale for the engine. pixel=True (game HUD fonts): NEAREST keeps glyphs crisp, then
     binarize to dark text on white (the engine misreads thin pixel strokes on busy backgrounds)."""
+    Image, _, _, _ = _pil()
     g = img.convert("L")
     if scale != 1:
         g = g.resize((round(g.width * scale), round(g.height * scale)),
                      Image.Resampling.NEAREST if pixel else Image.Resampling.LANCZOS)
     if pixel:
+        np = _np()
         a = np.asarray(g)
         lo, hi = np.percentile(a, (5, 95))
         light = a > (lo + hi) / 2
@@ -397,6 +420,7 @@ def ocr_image(img, scale=2.0, lang=None, pixel=False):
     .get() raises on STA threads (our UIA worker). One recognition at a time per engine."""
     from winrt.windows.foundation import AsyncStatus
     from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
+    _, _, _, ImageOps = _pil()
     g = prep_ocr(img, scale, pixel)
     pad = 24 if min(g.size) < 48 else 0  # engine returns nothing for inputs < 40 px on a side
     if pad:
@@ -427,22 +451,30 @@ def ocr(region=None, scale=None, lang=None, hwnd=None, pixel=False):
     return format_ocr(lines, origin)
 
 
-def find_text(text, region=None, scale=None, hwnd=None, pixel=False):
-    """Screen centre of the best match for text (exact word first, then substring), or None."""
-    lines, (ox, oy) = _ocr_raw(region, scale, None, hwnd, pixel)
+def match_ocr_text(lines, text, origin=(0, 0)):
+    """Centre (x, y) of the best match for text in OCR `lines` (exact word first, then substring), or None."""
     t = text.lower()
     words = [(w, b) for _, ws in lines for w, b in ws]
     hit = next((b for w, b in words if w.lower() == t), None)
     if hit is None:
+        parts = t.split()
+        first = parts[0] if parts else t
         for line, ws in lines:
             if t in line.lower():
-                first = t.split()[0]
                 span = [b for w, b in ws if first in w.lower()] or [b for _, b in ws]
-                hit = span[0]
-                break
+                if span:
+                    hit = span[0]
+                    break
     if hit is None:
         return None
+    ox, oy = origin
     return round((hit[0] + hit[2]) / 2 + ox), round((hit[1] + hit[3]) / 2 + oy)
+
+
+def find_text(text, region=None, scale=None, hwnd=None, pixel=False):
+    """Screen centre of the best match for text (exact word first, then substring), or None."""
+    lines, origin = _ocr_raw(region, scale, None, hwnd, pixel)
+    return match_ocr_text(lines, text, origin)
 
 
 # ---------- template / color ----------
@@ -463,6 +495,8 @@ def locate(tpl, region=None, threshold=0.85):
     """Find a template (name in ~/.winhands/templates, path, PIL image or array) on screen ->
     (x, y, score) screen centre or None. Exact scale only (re-save templates if UI scale changes)."""
     import cv2
+    np = _np()
+    Image, _, _, _ = _pil()
     if isinstance(tpl, str):
         t = np.asarray(Image.open(_tpl_path(tpl)).convert("L"))
     else:

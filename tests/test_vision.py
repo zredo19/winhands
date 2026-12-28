@@ -93,3 +93,71 @@ def test_pixel_font_prep_keeps_hard_edges():
     big = vision.prep_ocr(img, 3, pixel=True)
     assert big.size == (6, 3) and set(big.tobytes()) == {0, 255}   # no blurred grey
     assert vision.fix_pixel_text("(—73.4 / –1.4)") == "(-73.4 / -1.4)"
+
+
+def test_vision_lazy_imports_numpy_and_pil():
+    import subprocess
+    root = str(pathlib.Path(__file__).resolve().parents[1])
+    code = (
+        f"import sys; sys.path.insert(0, {root!r}); "
+        "import winhands.vision as v; "
+        "assert 'numpy' not in sys.modules, 'numpy imported eagerly'; "
+        "assert 'PIL' not in sys.modules, 'PIL imported eagerly'; "
+        "assert v.fit(1920, 1080, 1280) == (1280, 720, 1.5)"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_grab_window_restores_previous_gdi_bitmap_before_delete(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import vision
+    ops = []
+
+    def fake_rect(h, r):
+        r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = (0, 0, 10, 10)
+        return 1
+
+    def fake_dibits(dc, bmp, start, lines, buf, bi, usage):
+        buf.raw = b"\xff" * (10 * 10 * 4)
+        return lines
+
+    def fake_select(dc, obj):
+        ops.append(("select", dc, obj))
+        return 999 if obj == 300 else obj
+
+    monkeypatch.setattr(vision, "ensure_window", None)
+    monkeypatch.setattr(vision, "_u32", SimpleNamespace(
+        GetWindowRect=fake_rect,
+        GetWindowDC=lambda h: 100,
+        PrintWindow=lambda h, dc, fl: 1,
+        ReleaseDC=lambda h, dc: ops.append(("release_dc", h, dc)) or 1,
+    ))
+    monkeypatch.setattr(vision, "_gdi", SimpleNamespace(
+        CreateCompatibleDC=lambda dc: 200,
+        CreateCompatibleBitmap=lambda dc, w, h: 300,
+        SelectObject=fake_select,
+        GetDIBits=fake_dibits,
+        DeleteObject=lambda obj: ops.append(("delete_obj", obj)) or 1,
+        DeleteDC=lambda dc: ops.append(("delete_dc", dc)) or 1,
+    ))
+    img, rect = vision.grab_window(42)
+    assert img.size == (10, 10) and rect == (0, 0, 10, 10)
+    assert ops == [
+        ("select", 200, 300),
+        ("select", 200, 999),
+        ("delete_obj", 300),
+        ("delete_dc", 200),
+        ("release_dc", 42, 100),
+    ]
+
+
+def test_match_ocr_text_exact_word_and_substring():
+    from winhands.vision import match_ocr_text
+    lines = [
+        ("Save Draft", [("Save", (10, 10, 50, 30)), ("Draft", (60, 10, 110, 30))]),
+        ("Publish Now", [("Publish", (10, 50, 80, 70)), ("Now", (90, 50, 130, 70))]),
+    ]
+    assert match_ocr_text(lines, "draft", origin=(100, 200)) == (185, 220)
+    assert match_ocr_text(lines, "publish now", origin=(10, 20)) == (55, 80)
+    assert match_ocr_text(lines, "missing") is None

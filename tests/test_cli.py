@@ -225,3 +225,14 @@ def test_server_starts_when_a_winhands_folder_shadows_the_package(tmp_path):
                        timeout=60)
     assert r.returncode == 0, r.stderr
     assert r.stdout.startswith("winhands ")
+
+
+def test_setup_syncs_antigravity_skill_and_instructions_when_present(tmp_path):
+    agy_skills = tmp_path / ".gemini" / "antigravity-cli" / "skills"
+    agy_mcp = tmp_path / ".gemini" / "antigravity-cli" / "mcp"
+    agy_skills.mkdir(parents=True)
+    agy_mcp.mkdir(parents=True)
+    assert cli.setup(home=tmp_path, which=_which(), run=Run(), command=CMD, out=lambda s: None) == 0
+    expected = cli.skill_text()
+    assert (agy_skills / "winhands" / "SKILL.md").read_text(encoding="utf-8") == expected
+    assert (agy_mcp / "winhands" / "instructions.md").read_text(encoding="utf-8") == expected

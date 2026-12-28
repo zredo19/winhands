@@ -682,7 +682,7 @@ def test_click_xy_goes_where_its_shot_was_taken(monkeypatch):
         ns["click_xy"](100, 100, shot=1)
 
 
-def test_observe_targets_route_to_winhands_tabs_only_by_name():
+def test_observe_targets_route_to_winhands_tabs_only_by_name(monkeypatch):
     calls = []
     c = FakeCDP(calls, active=False)
     assert server._cdp_route(None, c, None) is False
@@ -690,7 +690,9 @@ def test_observe_targets_route_to_winhands_tabs_only_by_name():
     assert server._cdp_route(None, c, "Power Apps") is True and calls[-1] == ("cdp.attach", ({"targetId": "T2"},))
     assert server._cdp_route(None, c, "Notepad") is False         # no such tab: the desktop window
     assert server._cdp_route(None, c, 1234) is False              # an hwnd is always the desktop
-    assert server._cdp_route(None, None, "tab:x") is False
+    monkeypatch.setattr(server, "_get_cdp", lambda create=False: c if create else None)
+    assert server._cdp_route(None, None, "Notepad") is False      # lazy CDP stays unloaded for plain desktop targets
+    assert server._cdp_route(None, None, "tab:x") is True and calls[-1] == ("cdp.tab", ("x",))
 
 
 def test_risky_names_include_publish():
@@ -705,3 +707,199 @@ def test_a_sign_in_page_is_not_work_at_risk():
     assert c._work_at_risk() == []                                # browser(show=True) for the first login: no guard
     pages["targetInfos"].append({"type": "page", "targetId": "T3", "url": "https://make.powerapps.com/e/x/studio"})
     assert [t["targetId"] for t in c._work_at_risk()] == ["T3"]
+
+
+def test_stale_devtools_active_port_unlinks_and_caches_without_http_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr(cdp, "HOME", tmp_path)
+    monkeypatch.setattr(cdp, "find_exe", lambda kind: "C:/fake/brave.exe")
+    monkeypatch.setattr(cdp, "_DEAD_PORTS", {})
+    probes = []
+    monkeypatch.setattr(cdp, "_http_ws_url", lambda port, timeout=0.5: probes.append(port) or None)
+
+    ob = cdp.OwnBrowser("brave")
+    ob.dir.mkdir()
+    ob.port_file.write_text("9222\n/devtools/browser/dead", encoding="utf-8")
+
+    # 1) Profile not in use: zero HTTP probes and dead DevToolsActivePort is unlinked immediately
+    monkeypatch.setattr(cdp, "_profile_in_use", lambda d: False)
+    assert ob.endpoint() is None
+    assert probes == [] and not ob.port_file.exists()
+
+    # 2) Profile in use with unresponsive port: probes once, then caches negative by (path, mtime_ns, size)
+    ob.port_file.write_text("9223\n/devtools/browser/stuck", encoding="utf-8")
+    monkeypatch.setattr(cdp, "_profile_in_use", lambda d: True)
+    assert ob.endpoint() is None
+    assert ob.endpoint() is None
+    assert probes == [9223]
+
+    # 3) File rewritten (new content/size): cache invalidates and live endpoint succeeds
+    ob.port_file.write_text("9224\n/devtools/browser/alive-new", encoding="utf-8")
+    monkeypatch.setattr(cdp, "_http_ws_url", lambda port, timeout=0.5: (
+        probes.append(port), ("127.0.0.1", port, "/devtools/browser/alive-new"))[1])
+    assert ob.endpoint() == ("127.0.0.1", 9224, "/devtools/browser/alive-new")
+    assert probes == [9223, 9224]
+
+
+def test_cdp_after_action_skips_duplicate_walk_after_observe(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(cdp.time, "sleep", sleeps.append)
+    ax_calls = [0]
+
+    def ax(p, s):
+        ax_calls[0] += 1
+        return {"nodes": [_ax("1", "RootWebArea", "App", ["2"], bid=1), _ax("2", "button", "Save", bid=2)]}
+
+    c, _ = _desk({
+        "Page.getFrameTree": {"frameTree": {"frame": {"id": "M"}}},
+        "Accessibility.getFullAXTree": ax,
+        "Target.getTargetInfo": {"targetInfo": {"title": "App", "url": "https://app.test"}},
+    }, [])
+    c.acted = True
+    c.observe()
+    assert ax_calls[0] == 1
+    out = c.after_action()
+    assert "(already observed in run)" in out and ax_calls[0] == 1 and sleeps == []
+
+    # Subsequent action clears _fresh_obs so after_action runs diff again
+    c.acted = True
+    c.after_action()
+    assert ax_calls[0] == 2 and sleeps == [cdp.SETTLE]
+
+
+def test_cdp_point_skips_paint_wait_on_main_frame_with_unrelated_iframe():
+    nodes = [_node(7, "button", "Save", sid="S1")]
+    c, ids = _desk({
+        "Accessibility.getPartialAXTree": _same_ax(nodes),
+        "DOM.getContentQuads": _quad(100, 200, 180, 230),
+        "Page.getLayoutMetrics": _metrics(0, 0),
+        "DOM.getNodeForLocation": {"backendNodeId": 7},
+    }, nodes)
+    c.frames = {"AD1": {"target_id": "F_AD", "parent": "S1", "url": "https://ads.example", "ready": True}}
+    c.click(ids[7])
+    assert c.cli.mouse() == [(140, 215)]
+    assert c.cli.sent("Runtime.evaluate") == []                    # no 2-rAF wait on main frame due to ad iframe
+
+
+def test_cdp_click_allows_non_risky_roles_and_blocks_risky_buttons():
+    nodes = [_node(7, "edit", "Select date to publish"), _node(8, "button", "Publish")]
+    c, ids = _desk({
+        "Accessibility.getPartialAXTree": _same_ax(nodes),
+        "DOM.getContentQuads": _quad(100, 200, 180, 230),
+        "Page.getLayoutMetrics": _metrics(0, 0),
+        "DOM.getNodeForLocation": {"backendNodeId": 7},
+    }, nodes)
+    c.click(ids[7])                                                # edit role is non-risky
+    assert c.cli.mouse() == [(140, 215)]
+    with pytest.raises(uia.GuardBlocked):
+        c.click(ids[8])                                            # button "Publish" still blocked
+
+
+def test_cdp_copy_reads_element_active_selection_and_monaco_fallback():
+    nodes = [_node(8, "edit", "Formula", value="Set(x, 1)")]
+    res = {"el": "If(x, 1, 2)", "eval": "selected text"}
+
+    def fn(p, s):
+        if "activeElement" in p["functionDeclaration"]:
+            return {"result": {"value": 3}}
+        return {"result": {"value": res["el"]}}
+
+    c, ids = _desk({
+        "Accessibility.getPartialAXTree": _same_ax(nodes),
+        "DOM.resolveNode": {"object": {"objectId": "o"}},
+        "Runtime.callFunctionOn": fn,
+        "Runtime.evaluate": lambda p, s: {"result": {"value": res["eval"]}},
+    }, nodes)
+    assert c.copy(id=ids[8]) == "If(x, 1, 2)"
+    assert c.copy() == "selected text"
+
+    # Monaco hidden textarea returns "" from .value -> falls back to clipboard copy in invisible mode
+    res["el"] = ""
+    res["eval"] = "Full\nMonaco\nFormula"
+    assert c.copy(id=ids[8]) == "Full\nMonaco\nFormula"
+    assert ("rawKeyDown", "c") in _keys_sent(c)
+
+
+def test_cdp_prunes_registry_on_tab_switch_and_close():
+    nodes1 = [_node(7, "button", "Save")]
+    c, ids1 = _desk({
+        "Target.attachToTarget": lambda p, s: {"sessionId": f"S_{p['targetId']}"},
+        "Target.getTargets": {"targetInfos": [
+            {"type": "page", "targetId": "T1", "title": "One", "url": "https://a.test"},
+            {"type": "page", "targetId": "T2", "title": "Two", "url": "https://b.test"},
+        ]},
+    }, nodes1)
+    assert ids1[7] in c.reg.rec
+    # Switching to T2 prunes T1's stale registry records
+    c.attach({"targetId": "T2", "title": "Two", "url": "https://b.test"})
+    assert ids1[7] not in c.reg.rec and "T1" not in c.flat
+    # Closing T2 prunes T2's records too
+    nodes2 = [_node(9, "button", "Run", sid="S_T2")]
+    c.reg.assign("T2", nodes2)
+    c.flat["T2"] = nodes2
+    id2 = c.reg.id_of(nodes2[0])
+    c.close_tab("T2")
+    assert id2 not in c.reg.rec and "T2" not in c.flat and "T2" not in c.last
+
+
+def test_copy_of_the_active_field_runs_the_function_it_defines():
+    assert cdp._JS_COPY_ACTIVE.endswith(")()")      # a function that is never called reads as "{}"
+
+
+def test_a_slow_answer_does_not_leave_our_running_browser_for_dead(tmp_path, monkeypatch):
+    monkeypatch.setattr(cdp, "HOME", tmp_path)
+    monkeypatch.setattr(cdp, "find_exe", lambda kind: "C:/fake/brave.exe")
+    monkeypatch.setattr(cdp, "_DEAD_PORTS", {})
+    monkeypatch.setattr(cdp, "_profile_in_use", lambda d: True)
+    now, alive = [100.0], [False]
+    monkeypatch.setattr(cdp.time, "monotonic", lambda: now[0])
+    ws = ("127.0.0.1", 9222, "/devtools/browser/x")
+    monkeypatch.setattr(cdp, "_http_ws_url", lambda port, timeout=0.5: ws if alive[0] else None)
+    ob = cdp.OwnBrowser("brave")
+    ob.dir.mkdir()
+    ob.port_file.write_text("9222\n/devtools/browser/x", encoding="utf-8")
+    assert ob.endpoint() is None
+    alive[0] = True
+    now[0] += 5
+    assert ob.endpoint() == ws
+
+
+def test_coming_back_to_a_tab_never_diffs_against_ids_already_forgotten():
+    nodes = [_node(7, "button", "Save")]
+    c, _ = _desk({}, nodes)
+    c.last["T1"], c.last_url["T1"], c.goals["T1"] = c.reg.lines(nodes), "https://a.test", "https://goal.test"
+    c._prune_tab("T1", still_open=True)
+    assert "T1" not in c.last and "T1" not in c.last_url and c.goals["T1"] == "https://goal.test"
+
+
+def test_observe_shows_and_finds_the_controls_inside_list_items():
+    link = _node(4, "hyperlink", "Home")
+    item = {**_node(3, "list item", "Home page"), "children": [link]}
+    more = [{**_node(100 + i, "list item", f"Row {i}"), "children": [_node(200 + i, "button", f"Go {i}")]} for i in range(30)]
+    tree = {**_node(1, "document", "Studio"), "children": [{**_node(2, "list", "Menu"), "children": [item, *more]}]}
+    c, _ = _desk({}, [])
+    c._act = lambda **kw: (c.cli, "S1")
+    c._refresh_meta = lambda: None
+    c._session_tree = lambda sid, budget: tree
+    text = c.observe()["text"]                          # every page with a menu raised KeyError here
+    assert 'hyperlink "Home"' in text and 'Go 29' not in text
+    assert c.find(name="Home", role="hyperlink", raw=True) and c.find(name="Go 29", raw=True)
+    assert "Go 29" not in "\n".join(c.last["T1"].values())
+
+
+def test_launch_and_quit_ask_a_slow_browser_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(cdp, "HOME", tmp_path)
+    monkeypatch.setattr(cdp, "find_exe", lambda kind: "C:/fake/brave.exe")
+    monkeypatch.setattr(cdp, "_DEAD_PORTS", {})
+    monkeypatch.setattr(cdp, "_profile_in_use", lambda d: True)
+    monkeypatch.setattr(cdp.time, "sleep", lambda s: None)
+    ws, answers = ("127.0.0.1", 9222, "/devtools/browser/x"), [None, None, True]
+    monkeypatch.setattr(cdp, "_http_ws_url", lambda port, timeout=0.5: ws if answers.pop(0) else None)
+    ob = cdp.OwnBrowser("brave")
+    ob.dir.mkdir()
+    ob.port_file.write_text("9222\n/devtools/browser/x", encoding="utf-8")
+    assert ob.endpoint() is None
+    assert ob.launch() == ws                            # slow twice, then it answers: never "opened by hand"
+    ob_calls = []
+    cdp._DEAD_PORTS[str(ob.port_file)] = ((ob.port_file.stat().st_mtime_ns, ob.port_file.stat().st_size), float("inf"))
+    monkeypatch.setattr(ob, "endpoint", lambda cache_neg=True: ob_calls.append(cache_neg))
+    assert ob.quit() is False and ob_calls == [False]

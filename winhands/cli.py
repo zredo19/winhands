@@ -19,6 +19,13 @@ def _version():
 
 
 SKILL_PARTS = (".claude", "skills", "winhands")
+EXTRA_SKILL_TARGETS = (
+    (".gemini", "antigravity-cli", "skills", "winhands", "SKILL.md"),
+    (".gemini", "skills", "winhands", "SKILL.md"),
+    (".agents", "skills", "winhands", "SKILL.md"),
+    (".codex", "skills", "winhands", "SKILL.md"),
+    (".gemini", "antigravity-cli", "mcp", "winhands", "instructions.md"),
+)
 
 
 def command_for(executable=None):
@@ -71,8 +78,16 @@ def setup(remove=False, dry_run=False, home=None, which=shutil.which, run=subpro
 
     out(f"{tag}install the skill into {skill}")
     if not dry_run:
+        text = skill_text()
         skill.mkdir(parents=True, exist_ok=True)
-        (skill / "SKILL.md").write_text(skill_text(), encoding="utf-8")
+        (skill / "SKILL.md").write_text(text, encoding="utf-8")
+        base_home = pathlib.Path(home or pathlib.Path.home())
+        for parts in EXTRA_SKILL_TARGETS:
+            dest = base_home.joinpath(*parts)
+            # Sync any additional client skill/instructions directories that already exist on this machine
+            if dest.parent.parent.exists():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text, encoding="utf-8")
     if claude:
         claude_mcp("remove", "winhands", "--scope", "user")  # re-running setup refreshes the entry; failure = it was not there
         r = claude_mcp("add", "winhands", "--scope", "user", "--", *command)

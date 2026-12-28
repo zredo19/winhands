@@ -15,8 +15,8 @@ file uploads. Same snapshot ids, diff and guards (denylist, risky clicks, Enter 
 import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess, time, urllib.parse, urllib.request
 
 from . import vision
-from .uia import (GuardBlocked, INTERACTIVE, Registry, StaleTarget, _clip, collapse_lists, diff, flatten, is_chat,
-                  node_line, render, risky)
+from .uia import (GuardBlocked, INTERACTIVE, NON_RISKY_CLICK_ROLES, Registry, StaleTarget, _clip, collapse_lists,
+                  all_nodes, diff, flatten, is_chat, node_line, render, risky)
 
 KINDS = ("brave", "chrome", "edge")
 BROWSER_EXES = {
@@ -37,7 +37,7 @@ MAX_NODES = 5000      # nodes kept per document (find() searches all of them)
 MAX_TOTAL = 20000     # nodes kept per snapshot, all frames together
 SHOW_LINES = 150      # lines observe() prints
 DIFF_LINES = 40       # lines of the after-run diff
-SETTLE = float(os.environ.get("WINHANDS_BROWSER_SETTLE", "0.3"))  # s a page gets to react before the diff
+SETTLE = float(os.environ.get("WINHANDS_BROWSER_SETTLE", "0.1"))  # s a page gets to react before the diff
 SIGNIN = re.compile(r"^https://(login\.microsoftonline\.com|login\.live\.com|login\.microsoft\.com|"
                     r"login\.windows\.net|account\.live\.com|accounts\.google\.com|github\.com/(login|session)|"
                     r"appleid\.apple\.com|[^/]*\.okta\.com|[^/]*\.auth0\.com|login\.salesforce\.com)", re.I)
@@ -137,6 +137,17 @@ _JS_SELECT = ("function(v){const s=this.tagName==='OPTION'?this.parentElement.cl
               "s.dispatchEvent(new Event('change',{bubbles:true}));return 'ok'}")
 _JS_CLICK = ("function(){const t=this.nodeType===3?this.parentElement:this;"
              "t.scrollIntoView({block:'center',inline:'center'});t.click()}")
+_JS_COPY_EL = ("function(){const e=this.nodeType===9?(this.body||this.documentElement):"
+               "(this.nodeType===1?this:this.parentElement);if(!e)return '';"
+               "if(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.tagName==='SELECT')return String(e.value??'');"
+               "return String(e.innerText??e.textContent??'')}")
+_JS_COPY_ACTIVE = ("(()=>{let d=document,a=d.activeElement;for(let i=0;a&&i<20;i++){"
+                   "if(a.shadowRoot&&a.shadowRoot.activeElement){a=a.shadowRoot.activeElement;continue}"
+                   "if(a.tagName==='IFRAME'||a.tagName==='FRAME'){let cd=null;try{cd=a.contentDocument}catch(e){}"
+                   "if(cd&&cd.activeElement){d=cd;a=cd.activeElement;continue}break}break}"
+                   "const sel=(d.defaultView||window).getSelection?.()?.toString()||'';if(sel)return sel;"
+                   "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'))return String(a.value??'');"
+                   "if(a&&a.isContentEditable)return String(a.innerText??a.textContent??'');return ''})()")
 
 
 class CDPError(RuntimeError):
@@ -747,6 +758,10 @@ def _spawn_detached(cmd, show=None):
     Desk._spawn(cmd, show=show)
 
 
+_DEAD_PORTS = {}  # str(port_file) -> ((mtime_ns, size) of a DevToolsActivePort that did not answer, until when)
+_SLOW_PORT_S = 3.0  # a browser that is running but did not answer (a heavy page) is asked again after this
+
+
 class OwnBrowser:
     """One installed browser kind run on winhands' own profile (~/.winhands/browser/<kind>)."""
 
@@ -765,16 +780,37 @@ class OwnBrowser:
     def state_file(self):
         return self.dir / "winhands.json"
 
-    def endpoint(self):
+    def endpoint(self, cache_neg=True):
         """(host, port, path) when this profile's browser is running and answers CDP, else None."""
+        pf = self.port_file
         try:
-            parsed = parse_active_port(self.port_file.read_text(encoding="utf-8", errors="ignore"))
+            st = pf.stat()
+        except OSError:
+            return None
+        key, sig = str(pf), (st.st_mtime_ns, st.st_size)
+        dead = _DEAD_PORTS.get(key)
+        if cache_neg and dead and dead[0] == sig and time.monotonic() < dead[1]:
+            return None
+        if cache_neg and not _profile_in_use(self.dir):
+            _DEAD_PORTS[key] = (sig, float("inf"))
+            try:
+                pf.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        try:
+            parsed = parse_active_port(pf.read_text(encoding="utf-8", errors="ignore"))
         except OSError:
             return None
         if not parsed:
             return None
         ws = _http_ws_url(parsed[0])
-        return ws if ws and ws[2] == parsed[1] else None
+        if ws and ws[2] == parsed[1]:
+            _DEAD_PORTS.pop(key, None)
+            return ws
+        if cache_neg:
+            _DEAD_PORTS[key] = (sig, time.monotonic() + _SLOW_PORT_S)
+        return None
 
     def state(self):
         try:
@@ -788,16 +824,20 @@ class OwnBrowser:
         urls = [u for u in urls if u][:1]
         self.dir.mkdir(parents=True, exist_ok=True)
         with _Lock(self.dir / "winhands.lock"):
-            ep = self.endpoint()
+            ep = self.endpoint(cache_neg=False)
             if ep:
                 return ep
             end = time.monotonic() + 8
-            while _profile_in_use(self.dir) and time.monotonic() < end:  # a closing instance still holds it
-                time.sleep(0.2)
+            while _profile_in_use(self.dir) and time.monotonic() < end:  # a closing instance still holds it, or
+                time.sleep(0.2)                                          # it runs and is slow to answer
+                ep = self.endpoint(cache_neg=False)
+                if ep:
+                    return ep
             if _profile_in_use(self.dir):
                 raise RuntimeError(f"{self.dir} is in use by a {self.kind} without a debugging port (opened by hand?):"
                                    f" close that window first")
             self.port_file.unlink(missing_ok=True)
+            _DEAD_PORTS.pop(str(self.port_file), None)
             _forget_session(self.dir)
             args = launch_args(self.exe, self.kind, self.dir, headless, urls, chromium_major(self.exe))
             self.state_file.write_text(json.dumps({"mode": "invisible" if headless else "visible",
@@ -805,7 +845,7 @@ class OwnBrowser:
             (spawn or _spawn_detached)(subprocess.list2cmdline(args), show=None if headless else 1)
             end = time.monotonic() + timeout
             while time.monotonic() < end:
-                ep = self.endpoint()
+                ep = self.endpoint(cache_neg=False)
                 if ep:
                     return ep
                 time.sleep(0.1)
@@ -813,7 +853,7 @@ class OwnBrowser:
 
     def quit(self, cli=None, timeout=12.0):
         """Close it: Browser.close (graceful, saves cookies), then kill what is left. True if it was running."""
-        ep = self.endpoint()
+        ep = self.endpoint(cache_neg=False)
         if not ep:
             return False
         try:
@@ -828,6 +868,7 @@ class OwnBrowser:
             _kill_profile(self.dir)
             time.sleep(0.5)
         self.port_file.unlink(missing_ok=True)
+        _DEAD_PORTS.pop(str(self.port_file), None)
         return True
 
 
@@ -866,12 +907,33 @@ class CDPDesk:
         self.notes = []          # things to report once (new tabs, a closed tab, accepted alerts)
         self.reg = Registry()
         self.flat, self.last, self.last_url = {}, {}, {}
-        self.confirmed = self.acted = False
+        self.confirmed = False
+        self._acted = False
+        self._fresh_obs = None
         self.stop = lambda: None
         self.goals = {}          # tab -> URL the agent opened in it (what a sign-in page there leads back to)
         self._groups = set()
         self._dpr = None
         self._closing = None
+
+    @property
+    def acted(self):
+        return bool(self.__dict__.get("_acted", False))
+
+    @acted.setter
+    def acted(self, val):
+        self.__dict__["_acted"] = bool(val)
+        self.__dict__["_fresh_obs"] = None
+
+    def _prune_tab(self, tid, still_open=False):
+        if not tid:
+            return
+        self.reg.drop(tid)
+        self.flat.pop(tid, None)
+        self.last.pop(tid, None)  # its lines carry the ids just dropped: a diff would show the whole page as changed
+        self.last_url.pop(tid, None)
+        if not still_open:
+            self.goals.pop(tid, None)
 
     # --- connection & browser lifecycle ---
 
@@ -915,6 +977,7 @@ class CDPDesk:
         if self.cli:
             self.cli.close()
         self.cli, self.active, self.frames, self.dlg, self.chooser, self._dpr = None, None, {}, None, None, None
+        self._fresh_obs = None
 
     def close(self):
         """Server exit: drop the connection; the browser keeps running (logins, open work) for the next session."""
@@ -948,7 +1011,8 @@ class CDPDesk:
             if a and child == a["session_id"]:
                 if child != self._closing:
                     self.notes.append(f'tab "{_clip(a["title"])}" was closed or crashed')
-                self.active, self.frames, self.dlg = None, {}, None
+                self._prune_tab(a["target_id"])
+                self.active, self.frames, self.dlg, self._fresh_obs = None, {}, None, None
             else:
                 gone = {child}
                 while True:
@@ -1107,13 +1171,15 @@ class CDPDesk:
         self._guard_tab(title, url)
         if self.active and self.active["target_id"] == info["targetId"]:
             return self._tab_line()
+        prev_tid = self.active["target_id"] if self.active else None
         self.detach_active()
+        if prev_tid and prev_tid != info["targetId"]:
+            self._prune_tab(prev_tid, still_open=True)
         sid = cli.call("Target.attachToTarget", {"targetId": info["targetId"], "flatten": True})["sessionId"]
         tid = info["targetId"]
         self.active = {"target_id": tid, "session_id": sid, "title": title, "url": url}
         self.frames, self.dlg, self.chooser, self._dpr = {}, None, None, None
-        self.reg.current.pop(tid, None)  # ids of an older session's snapshot are no longer actionable
-        self.flat.pop(tid, None)
+        self._prune_tab(tid, still_open=True)  # ids of an older session's snapshot are no longer actionable
         for step in (lambda: cli.call("Page.enable", session_id=sid, timeout=5),
                      lambda: cli.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid,
                                       timeout=5),
@@ -1134,7 +1200,7 @@ class CDPDesk:
     def detach_active(self):
         """Stop routing helpers to the browser tab (it stays open)."""
         a = self.active
-        self.active, self.frames, self.dlg, self.chooser = None, {}, None, None
+        self.active, self.frames, self.dlg, self.chooser, self._fresh_obs = None, {}, None, None, None
         if a and self.cli and not self.cli.closed:
             try:
                 self.cli.call("Target.detachFromTarget", {"sessionId": a["session_id"]}, timeout=2)
@@ -1185,8 +1251,8 @@ class CDPDesk:
     def _work_at_risk(self):
         """Tabs holding real pages: restarting or closing the browser reloads them (unsaved edits are lost)."""
         try:
-            return [t for t in self._pages(launch=False)  # a sign-in page holds no work: showing it is the point
-                    if not trivial_url(t.get("url", "")) and not SIGNIN.match(t.get("url", ""))]
+            return [t for t in self._pages(launch=False)  # trivial_url already excludes blank and sign-in pages
+                    if not trivial_url(t.get("url", ""))]
         except (ConnectionError, TimeoutError, CDPError):
             return []
 
@@ -1373,6 +1439,7 @@ class CDPDesk:
                 raise LookupError(f"no tab matching {target!r}")
             if not (self.active and self.active["target_id"] == hit["targetId"]):
                 self.cli.call("Target.closeTarget", {"targetId": hit["targetId"]})
+                self._prune_tab(hit["targetId"])
                 return f"closed tab {hit['targetId'][:8]}"
         cli, sid = self._act()
         tid = self.active["target_id"]
@@ -1395,6 +1462,7 @@ class CDPDesk:
                 cli.call("Target.closeTarget", {"targetId": tid})
             except CDPError:
                 pass
+        self._prune_tab(tid)
         return f"closed tab {tid[:8]}"
 
     def navigate(self, url, timeout=30.0):
@@ -1556,7 +1624,7 @@ class CDPDesk:
         if tree is None:
             tree = _doc_node(("cdp", sid, "root", "doc"), a["title"], [], sid, "")
         tree = collapse_lists(tree)
-        flat = flatten(tree)
+        flat = all_nodes(tree)
         self.reg.assign(a["target_id"], flat)
         self.flat[a["target_id"]] = flat
         return tree, flat
@@ -1588,7 +1656,7 @@ class CDPDesk:
                     "target_id": self.active["target_id"]}
         a = self.active
         tid = a["target_id"]
-        lines = self.reg.lines(flat)
+        lines = self.reg.lines([n for n in flat if not n.get("offlist")])
         head = self._tab_line()
         if mode == "diff" and tid in self.last and self.last_url.get(tid) == a["url"]:
             body = diff(self.last[tid], lines, cap=cap)
@@ -1606,6 +1674,7 @@ class CDPDesk:
         self.last[tid], self.last_url[tid] = lines, a["url"]
         text = "\n".join(p for p in (head + self._signin_hint(), body, self._pop_notes()) if p)
         useful = [n for n in flat if n["role"] in INTERACTIVE or (n["role"] == "text" and n["name"])]
+        self._fresh_obs = (tid, head)
         return {"text": text, "canvas": len(useful) < 3, "target_id": tid}
 
     def after_action(self):
@@ -1615,7 +1684,12 @@ class CDPDesk:
             return "\n".join(p for p in (notes, "(no browser tab attached)") if p)
         if not self.acted:
             return "\n".join(p for p in (f"{self._tab_line()} (no browser action)", notes) if p)
-        time.sleep(SETTLE)
+        fresh = self.__dict__.get("_fresh_obs")
+        if fresh and fresh[0] == self.active["target_id"] and not self.dlg:
+            self._release()
+            return "\n".join(p for p in (f"{fresh[1]} (already observed in run)", notes) if p)
+        if SETTLE > 0:
+            time.sleep(SETTLE)
         try:
             text = self.observe(mode="diff", cap=DIFF_LINES)["text"]
         except Exception as e:
@@ -1902,7 +1976,7 @@ class CDPDesk:
         if bid is None:
             raise StaleTarget(f"{self._desc(rec)} has no DOM node; observe again")
         self._reveal(sid, bid)
-        settle = bool(self.frames)
+        settle = sid in self.frames
         for _ in range(4):
             if settle:
                 self._await_paint(sid)
@@ -2075,7 +2149,7 @@ class CDPDesk:
             if not e.sent:
                 raise
             return self._answered()
-        time.sleep(0.1)
+        time.sleep(0.04)
 
     @_acting
     def scroll(self, id=None, dir="down", n=3, name=None, role=None):
@@ -2096,7 +2170,7 @@ class CDPDesk:
             if not e.sent:
                 raise
             return self._answered()
-        time.sleep(0.15)
+        time.sleep(0.04)
 
     @_acting
     def click(self, id=None, name=None, role=None, button="left", double=False, force=False):
@@ -2106,7 +2180,7 @@ class CDPDesk:
         self.acted = True
         self._act()
         rec = self._rec(id, name, role)
-        if risky(rec["name"]) and not self.confirmed:
+        if risky(rec["name"]) and rec.get("role") not in NON_RISKY_CLICK_ROLES and not self.confirmed:
             raise GuardBlocked(f"clicking {rec['name']!r} is risky: ask the user, then run(..., confirm=True)")
         self._verify(rec)
         sid, bid = self._sid(rec), rec["backend_id"]
@@ -2322,6 +2396,38 @@ class CDPDesk:
             return self._answered()
 
     @_acting
+    def copy(self, id=None, name=None, role=None):
+        """Read text from an element (by id/name/role) or the current selection / active text field."""
+        self.stop()
+        cli, sid = self._act()
+        if id is not None or name is not None or role is not None:
+            rec = self._rec(id, name, role)
+            self._verify(rec)
+            esid, bid = self._sid(rec), rec["backend_id"]
+            txt = self._on(esid, bid, _JS_COPY_EL)
+            txt = "" if txt is None else str(txt)
+            if not txt and rec.get("role") == "edit" and rec.get("value") and not self.visible():
+                try:
+                    self._focus(rec)
+                    self._keys("ctrl+a")
+                    self._keys("ctrl+c")
+                    r = cli.call("Runtime.evaluate", {
+                        "expression": "navigator.clipboard.readText()",
+                        "awaitPromise": True, "returnByValue": True, "userGesture": True},
+                        session_id=esid, timeout=5)
+                    val = r.get("result", {}).get("value")
+                    if "exceptionDetails" not in r and isinstance(val, str) and val:
+                        return val
+                except (CDPError, TimeoutError, RuntimeError, ValueError):
+                    pass
+                return str(rec.get("value") or "")
+            return txt
+        r = cli.call("Runtime.evaluate", {"expression": _JS_COPY_ACTIVE, "returnByValue": True},
+                     session_id=sid, timeout=5)
+        val = r.get("result", {}).get("value")
+        return "" if val is None else str(val)
+
+    @_acting
     def paste(self, text, id=None, name=None, role=None):
         """Paste text with Ctrl+V from the invisible browser's OWN clipboard (never the user's) into the focused
         element or the given one: big formulas, YAML of Power Apps controls onto the canvas."""
@@ -2531,19 +2637,7 @@ class CDPDesk:
 
     def find_text(self, text, region=None, pixel=False):
         lines, box = self._ocr_lines(region, pixel)
-        t = text.lower()
-        words = [(w, b) for _, ws in lines for w, b in ws]
-        hit = next((b for w, b in words if w.lower() == t), None)
-        if hit is None:
-            for line, ws in lines:
-                if t in line.lower():
-                    first = t.split()[0]
-                    span = [b for w, b in ws if first in w.lower()] or [b for _, b in ws]
-                    hit = span[0]
-                    break
-        if hit is None:
-            return None
-        return round((hit[0] + hit[2]) / 2 + box[0]), round((hit[1] + hit[3]) / 2 + box[1])
+        return vision.match_ocr_text(lines, text, box[:2])
 
     def site(self):
         """Host of the attached tab (memory notes key)."""

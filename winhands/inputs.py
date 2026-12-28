@@ -4,7 +4,7 @@ Scan codes make DirectInput/raw-input games (Minecraft, SDL/GLFW) see real keys;
 moves reach raw-input games 1:1 (camera look) but are DPI/speed-scaled for the cursor, so
 position the cursor with move() (absolute) and use move_rel() only for game cameras.
 """
-import ctypes, os, time
+import contextlib, ctypes, os, time
 from ctypes import wintypes as W
 
 _u32 = ctypes.WinDLL("user32", use_last_error=True)  # private instance: argtypes never clash
@@ -32,11 +32,20 @@ for _f, _a, _r in (
     (_u32.GetForegroundWindow, (), W.HWND),
     (_u32.GetGUIThreadInfo, (W.DWORD, ctypes.c_void_p), W.BOOL),
     (_u32.IsChild, (W.HWND, W.HWND), W.BOOL),
+    (_u32.IsWindowVisible, (W.HWND,), W.BOOL),
     (_u32.GetWindowTextW, (W.HWND, W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_u32.GetAsyncKeyState, (ctypes.c_int,), ctypes.c_short),
     (_k32.GetTickCount, (), W.DWORD),
     (_k32.GetCurrentThreadId, (), W.DWORD),
+    (_k32.CreateMutexW, (ctypes.c_void_p, W.BOOL, W.LPCWSTR), ctypes.c_void_p),
+    (_k32.WaitForSingleObject, (ctypes.c_void_p, W.DWORD), W.DWORD),
+    (_k32.ReleaseMutex, (ctypes.c_void_p,), W.BOOL),
+    (_k32.CloseHandle, (ctypes.c_void_p,), W.BOOL),
 ):
     _f.argtypes, _f.restype = _a, _r
+
+_ENUM_CHILD_PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+_MOD_RESTORE_VKS = (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -97,6 +106,8 @@ last = [0.0]        # monotonic time of our latest real input or focus steal
 last_at = [None]    # screen point of our latest mouse input; None after keys (they land in the foreground window)
 vpos = [None]       # agent's own virtual cursor position (x, y) on screen
 last_v = [0.0]      # monotonic time of our latest virtual input
+_pointer_queue = {}  # window -> pointer messages posted to it since its last key (see _flush_posted)
+last_v_hwnd = [0]   # top-level HWND of our latest virtual pointer action
 virtual = False     # set True by server (WINHANDS_VIRTUAL=1): own virtual cursor + background messages
 target_hwnd = None  # set by server: () -> int hwnd of the current target window
 on_action = None    # set by server: marks that a UI action occurred in the current run
@@ -322,24 +333,114 @@ def _resolve_hwnd_at(x=None, y=None, hwnd=None):
     return th or _foreground()
 
 
-fake_active = set()  # Chromium windows told they are active by _page_focus (undone by release_page_focus)
+fake_active = set()      # Chromium windows told they are active by _page_focus (undone by release_page_focus)
+_fake_active_state = {}  # hwnd -> (fg_hwnd, last_input_tick) when WA_ACTIVE was last sent
 
 
-def _page_focus(h):
+def _last_input_tick():
+    fn = getattr(_u32, "GetLastInputInfo", None)
+    if fn is None:
+        return None
+    try:
+        li = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+        return li.dwTime if fn(ctypes.byref(li)) else None
+    except Exception:
+        return None
+
+
+@contextlib.contextmanager
+def _ui_turn(h, timeout=6.0):
+    """One winhands session at a time sends input to a UI thread. All the windows of a browser share one thread, with
+    one keyboard focus and one Ctrl/Shift state: two sessions working on two windows of the same browser took the
+    focus from each other between two letters (lost characters) or released the other's Ctrl (Ctrl+A lost, so the new
+    text was added to the old). Re-entrant. After `timeout` the input goes anyway."""
+    hm = None
+    got = False
+    try:
+        tid = _u32.GetWindowThreadProcessId(h, None)
+        if tid:
+            hm = _k32.CreateMutexW(None, False, f"Local\\winhands-ui-{tid}")
+    except Exception:
+        hm = None  # best effort: the input still goes
+    try:
+        end = time.monotonic() + timeout
+        while hm and not got:
+            got = _k32.WaitForSingleObject(hm, 50) in (0, 0x80)  # WAIT_OBJECT_0 | WAIT_ABANDONED
+            if not got:
+                if time.monotonic() >= end:
+                    break
+                if check:
+                    check()
+        yield
+    finally:
+        if hm:
+            if got:
+                _k32.ReleaseMutex(hm)
+            _k32.CloseHandle(hm)
+
+
+def _lost_focus(root):
+    """True when the keyboard focus of root's UI thread is known to be in another window: its page would drop keys."""
+    try:
+        g = GUITHREADINFO(ctypes.sizeof(GUITHREADINFO))
+        if not _u32.GetGUIThreadInfo(_u32.GetWindowThreadProcessId(root, None), ctypes.byref(g)):
+            return False
+        return bool(g.hwndFocus) and (_u32.GetAncestor(g.hwndFocus, 2) or g.hwndFocus) != root
+    except Exception:
+        return False
+
+
+def _page_focus(h, force=False):
     """Chromium (Chrome, Edge, Brave, Electron apps) hands keys to the page only while it believes its window is
     active, and a click on an inactive window makes it try to jump to the front. WM_ACTIVATE(WA_ACTIVE) sent to the
     window itself (the real foreground is untouched) gives the page its keyboard focus back and the click no
-    reason to jump up. Measured on a parked Brave: typed text landed 3/3 with it, 0/1 without."""
+    reason to jump up. Re-arms whenever another window on the same UI thread (e.g. user's Chrome) is in front,
+    or the foreground window / user input tick changed since the last activation."""
     try:
         root = _u32.GetAncestor(h, 2) or h  # GA_ROOT
-        if not _class_name(root).startswith("Chrome_WidgetWin_") or _u32.GetForegroundWindow() == root:
+        fg = _u32.GetForegroundWindow()
+        if not _class_name(root).startswith("Chrome_WidgetWin_") or fg == root:
             return
-        if root in fake_active:
+        tick = _last_input_tick()
+        same_tid = False
+        if fg and fg != root:
+            get_tid = getattr(_u32, "GetWindowThreadProcessId", None)
+            if get_tid is not None:
+                try:
+                    t_r = get_tid(root, None)
+                    same_tid = bool(t_r and get_tid(fg, None) == t_r)
+                except Exception:
+                    same_tid = False
+        if (not force and root in fake_active and not same_tid and _fake_active_state.get(root) == (fg, tick)
+                and not _lost_focus(root)):
             return
         _u32.SendMessageTimeoutW(root, 0x0006, 1, 0, 0x0002, 300, None)  # WM_ACTIVATE WA_ACTIVE, SMTO_ABORTIFHUNG
         fake_active.add(root)
+        _fake_active_state[root] = (fg, tick)
     except Exception:
         pass  # best effort: the input still goes
+
+
+def _keep_page_focus(h):
+    """Between two letters: another window took the focus meanwhile, and the page would drop the rest of the text.
+    With the user's own window of that browser in front, the focus is only taken back when it is gone, and once they
+    stop typing: both windows share one keyboard focus."""
+    try:
+        root = _u32.GetAncestor(h, 2) or h
+        fg = _u32.GetForegroundWindow()
+        shared = bool(fg) and fg != root and (_u32.GetWindowThreadProcessId(fg, None)
+                                              == _u32.GetWindowThreadProcessId(root, None))
+    except Exception:
+        shared = False
+    if shared:
+        if not _lost_focus(root):
+            return
+        end = time.monotonic() + 2.0
+        while user_idle() < 0.4 and time.monotonic() < end:
+            if check:
+                check()
+            time.sleep(0.03)
+    _page_focus(h)
 
 
 def release_page_focus(skip=(), sync=False):
@@ -355,6 +456,7 @@ def release_page_focus(skip=(), sync=False):
             else:
                 _u32.PostMessageW(h, 0x0006, 0, 0)  # WM_ACTIVATE WA_INACTIVE
     fake_active.clear()
+    _fake_active_state.clear()
 
 
 def _child_target(hwnd, x=None, y=None):
@@ -367,7 +469,7 @@ def _child_target(hwnd, x=None, y=None):
         return hwnd
     found = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+    @_ENUM_CHILD_PROC
     def _cb(ch, _):
         if _class_name(ch).startswith("Chrome_WidgetWin_1") and _u32.IsWindowVisible(ch):
             found.append(ch)
@@ -408,7 +510,7 @@ def _keyboard_child(hwnd):
             return f
     edits = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, W.HWND, W.LPARAM)
+    @_ENUM_CHILD_PROC
     def _cb(ch, _):
         if _class_name(ch) in EDIT_CLASSES and _u32.IsWindowVisible(ch):
             edits.append(ch)
@@ -428,8 +530,9 @@ def vmove(x, y, hwnd=None, mk=0):
     if check:
         check()
     _mark_action()
-    notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
+    last_v_hwnd[0] = h or 0
+    notify_move(x, y)
     if h:
         _page_focus(h)
         ch = _child_target(h, x, y)
@@ -442,10 +545,16 @@ def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
     if check:
         check()
     _mark_action()
-    notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
+    last_v_hwnd[0] = h or 0
+    notify_move(x, y)
     if not h:
         return
+    with _ui_turn(h):
+        _click_at(h, x, y, btn, count, hold)
+
+
+def _click_at(h, x, y, btn, count, hold):
     _page_focus(h)
     ch = _child_target(h, x, y)
     lp = _client_lp(ch, x, y)
@@ -459,6 +568,7 @@ def vclick_at(x, y, btn="left", count=1, hold=0.02, hwnd=None):
         _u32.PostMessageW(ch, up_m, 0, lp)
         if i < count - 1:
             sleep(0.03)
+    _posted(ch, 1 + 2 * count)
 
 
 def vwheel(clicks, x=None, y=None, hwnd=None):
@@ -476,8 +586,9 @@ def vwheel(clicks, x=None, y=None, hwnd=None):
                 x, y = (r.left + r.right) // 2, (r.top + r.bottom) // 2
             else:
                 x, y = _cursor() or (0, 0)
-    notify_move(x, y)
     h = _resolve_hwnd_at(x, y, hwnd)
+    last_v_hwnd[0] = h or 0
+    notify_move(x, y)
     if h:
         _page_focus(h)
         ch = _child_target(h, x, y)
@@ -496,6 +607,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     pts = interpolate(path, max_step)
     x0, y0 = pts[0]
     h = _resolve_hwnd_at(x0, y0, hwnd)
+    last_v_hwnd[0] = h or 0
     if h:
         _page_focus(h)
     ch = _child_target(h, x0, y0) if h else None
@@ -509,6 +621,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
         for px, py in pts[1:]:
             if check:
                 check()
+            last_v_hwnd[0] = h or 0
             notify_move(px, py)
             if ch:
                 _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
@@ -518,6 +631,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
         ex, ey = pts[-1]
         if ch:
             _u32.PostMessageW(ch, up_m, 0, _client_lp(ch, ex, ey))
+            _posted(ch, len(pts) + 1)
 
 
 def _vk_of(k):
@@ -546,6 +660,48 @@ def _dialog_default(h):
     _u32.PostMessageW(h, 0x0111, cid, _u32.GetDlgItem(h, cid) or 0)  # WM_COMMAND(id, BN_CLICKED), button hwnd
 
 
+class InputNotDelivered(RuntimeError):
+    """The target window was too busy to process a key: nothing else of that action was sent."""
+
+
+SYNC_WAIT_MS = 8000  # how long a busy Chromium window may take to process one synchronous key message
+
+
+def _deliver(ch, msg, wp, lp, what):
+    """Synchronous key message to a Chromium window that must be processed before anything else is sent.
+    Giving up early is what mixed old and new text: the window handled the key after Ctrl was already released
+    (Ctrl+A lost) or after later keys. Raises InputNotDelivered when the window does not answer in time."""
+    r = _u32.SendMessageTimeoutW(ch, msg, wp, lp, 0x0002, SYNC_WAIT_MS, None)  # SMTO_ABORTIFHUNG
+    if r is not None and r == 0 and _u32.IsWindow(ch):  # a window closed by the key itself (ctrl+w) also returns 0
+        raise InputNotDelivered(f"the window is too busy: {what} was not processed in {SYNC_WAIT_MS / 1000:g} s and "
+                                "may still arrive late; observe() and check the field before going on")
+
+
+def _posted(ch, n):
+    """Remember `n` pointer messages just posted to window `ch` (see _flush_posted)."""
+    if _class_name(ch).startswith("Chrome_WidgetWin_"):
+        _pointer_queue[ch] = min(60, _pointer_queue.get(ch, 0) + n)
+
+
+def _flush_posted(ch, what):
+    """Let a Chromium window handle the clicks posted to it before keys are sent: Windows hands over sent messages
+    ahead of posted ones, so text typed right after a click went to the field that had the focus before it.
+    A sent message is only answered when the thread comes back for the next posted one: one per posted message."""
+    n = _pointer_queue.pop(ch, 0)
+    for _ in range(n + 1 if n else 0):
+        _deliver(ch, 0, 0, 0, what)  # WM_NULL
+        time.sleep(0.001)
+
+
+def _char_of(main_k, vk):
+    """Character code a plain key types (what TranslateMessage would add to a posted key), 0 when it types none."""
+    if vk in (0x0D, 0x08, 0x09, 0x20, 0x1B):
+        return vk
+    if isinstance(main_k, str) and len(main_k) == 1:
+        return ord(main_k.lower())
+    return 0
+
+
 def vkey(spec, times=1, hwnd=None):
     """Send key or shortcut ('enter', 'ctrl+t', 'ctrl+w', 'pgdn', etc.) directly to the target window
     in the background via PostMessageW (+ AttachThreadInput/SetKeyboardState for modifiers)."""
@@ -555,6 +711,11 @@ def vkey(spec, times=1, hwnd=None):
     h = _resolve_hwnd_at(hwnd=hwnd)
     if not h:
         return
+    with _ui_turn(h):
+        _vkey_at(h, spec, times)
+
+
+def _vkey_at(h, spec, times):
     _page_focus(h)
     parts = [p.strip() for p in spec.split("+")] if isinstance(spec, str) else [spec]
     mods, main_k = parts[:-1], parts[-1]
@@ -583,55 +744,128 @@ def vkey(spec, times=1, hwnd=None):
     if sys_key:
         lp_down |= (1 << 29)
         lp_up |= (1 << 29)
+    get_fg = getattr(_u32, "GetForegroundWindow", None)
+    get_async = getattr(_u32, "GetAsyncKeyState", None)
+    get_anc = getattr(_u32, "GetAncestor", None)
+    is_chr = _class_name(ch).startswith("Chrome_WidgetWin_")
+    char = 0 if mod_vks else _char_of(main_k, vk)
+    if is_chr:
+        _flush_posted(ch, repr(spec))
+
+    def _sync(msg, lp, wp=vk):
+        if is_chr:
+            _deliver(ch, msg, wp, lp, repr(spec))
+        else:  # a Win32/Qt app may run a modal dialog inside the key handler: never wait long nor treat it as an error
+            _u32.SendMessageTimeoutW(ch, msg, wp, lp, 0x0002, 500, None)
+
     for _ in range(times):
         attached = False
+        kb_saved = False
         kb_orig = (ctypes.c_ubyte * 256)()
+        pre_async = None
+        # (other apps get plain keys posted: sent ones skip their message loop, where Tab and accelerators are handled)
+        any_mod_down = bool(is_chr and not mod_vks and get_async
+                            and any(get_async(mvk) & 0x8000 for mvk in _MOD_RESTORE_VKS))
+        need_kb = bool(mod_vks or any_mod_down)
         try:
-            if mod_vks:
+            if need_kb:
                 tid_self = _k32.GetCurrentThreadId()
                 tid_target = _u32.GetWindowThreadProcessId(ch, None)
+                # Avoid corrupting a shared Chromium UI thread's keyboard state while the user actively
+                # types in another foreground window of the same thread (e.g. a second Brave window).
+                fg = get_fg() if get_fg else 0
+                if fg and fg != h and fg != ch:
+                    fg_root = (get_anc(fg, 2) or fg) if get_anc else fg
+                    h_root = (get_anc(h, 2) or h) if get_anc else h
+                    if fg_root != h_root and _u32.GetWindowThreadProcessId(fg, None) == tid_target:
+                        end_wait = time.monotonic() + 0.35
+                        while user_idle() < 0.25 and time.monotonic() < end_wait:
+                            if check:
+                                check()
+                            time.sleep(0.02)
                 if tid_self != tid_target:
                     attached = bool(_u32.AttachThreadInput(tid_self, tid_target, True))
                 kb_mod = (ctypes.c_ubyte * 256)()
                 _u32.GetKeyboardState(kb_orig)
+                kb_saved = True
+                if get_async:
+                    pre_async = {mvk: bool(get_async(mvk) & 0x8000) for mvk in _MOD_RESTORE_VKS}
                 ctypes.memmove(kb_mod, kb_orig, 256)
+                # Clear unrequested modifiers so user-held Shift/Ctrl/Alt in another app (e.g. Velox)
+                # never turns enter into Shift+Enter (new Chrome window) or ctrl+a into Ctrl+Shift+A!
+                for mvk in _MOD_RESTORE_VKS:
+                    kb_mod[mvk] &= 0x7F
                 for mvk in mod_vks:
                     kb_mod[mvk] = 0x80
                 _u32.SetKeyboardState(kb_mod)
-                # Synchronous delivery keeps the modifier state active while WindowProc handles the chord
+                # Synchronous delivery keeps the modifier state exact while WindowProc handles the key
                 # (prevents async PostMessage races where Ctrl+A/V/S leaks as plain 'a'/'v'/'s' in busy apps).
-                _u32.SendMessageTimeoutW(ch, down_msg, vk, lp_down, 0x0002, 500, None)
-                _u32.SendMessageTimeoutW(ch, up_msg, vk, lp_up, 0x0002, 500, None)
+                _sync(down_msg, lp_down)
+                if char:
+                    _sync(0x0102, lp_down, char)
+                _sync(up_msg, lp_up)
+            elif is_chr:
+                # Every key is sent, like vtext's characters: those overtake posted keys, so an Enter arrived before
+                # the arrow pressed just before it. Nothing translates a sent key, so its WM_CHAR goes along.
+                _sync(down_msg, lp_down)
+                if char:
+                    _sync(0x0102, lp_down, char)
+                _sync(up_msg, lp_up)
             else:
+                # The app's own message loop turns a posted key into its WM_CHAR: posting one too typed Enter,
+                # Tab, Space and Backspace twice (a form was submitted twice).
                 _u32.PostMessageW(ch, down_msg, vk, lp_down)
-                if vk in (0x0D, 0x08, 0x09, 0x20):
-                    _u32.PostMessageW(ch, 0x0102, vk, lp_down)  # WM_CHAR for Enter/Backspace/Tab/Space
                 _u32.PostMessageW(ch, up_msg, vk, lp_up)
         finally:
-            if mod_vks:
+            if kb_saved:
+                if get_async and pre_async is not None:
+                    for mvk in _MOD_RESTORE_VKS:
+                        now_down = bool(get_async(mvk) & 0x8000)
+                        if now_down != pre_async[mvk] or bool(kb_orig[mvk] & 0x80) != now_down:
+                            kb_orig[mvk] = (kb_orig[mvk] & 0x7F) | (0x80 if now_down else 0)
                 _u32.SetKeyboardState(kb_orig)
-                if attached:
-                    _u32.AttachThreadInput(tid_self, tid_target, False)
+            if attached:
+                _u32.AttachThreadInput(tid_self, tid_target, False)
 
 
 def vtext(s, hwnd=None):
-    """Type unicode text directly into the target window via WM_CHAR without stealing focus."""
+    """Type unicode text directly into the target window via WM_CHAR without stealing focus.
+    On Chromium uses synchronous SendMessageTimeoutW so rapid bursts never drop trailing characters."""
     _mark_action()
     h = _resolve_hwnd_at(hwnd=hwnd)
     if not h:
         return
+    with _ui_turn(h):
+        _vtext_at(h, s)
+
+
+def _vtext_at(h, s):
     _page_focus(h)
     ch_hwnd = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
-    for ch in s:
+    is_chr = _class_name(h).startswith("Chrome_") or _class_name(ch_hwnd).startswith("Chrome_")
+    cls = _class_name(ch_hwnd).lower()
+    plain_edit = "edit" in cls and "rich" not in cls  # Edit and its WinForms/VCL subclasses
+    sync = is_chr and getattr(_u32, "SendMessageTimeoutW", None) is not None
+    if sync:
+        _flush_posted(ch_hwnd, "the click before the text")
+    for n, ch in enumerate(s):
         if check:
             check()
         if ch == "\n":
-            vkey("enter", hwnd=ch_hwnd)
+            if plain_edit:  # its WM_CHAR would be queued after the posted characters that follow
+                _u32.PostMessageW(ch_hwnd, 0x0102, 0x0D, 1)
+            else:
+                vkey("enter", hwnd=ch_hwnd)
             continue
+        if sync and n:
+            _keep_page_focus(h)
         b = ch.encode("utf-16-le")
         for i in range(0, len(b), 2):
             u = int.from_bytes(b[i:i + 2], "little")
-            _u32.PostMessageW(ch_hwnd, 0x0102, u, 1)  # WM_CHAR
+            if sync:  # synchronous WM_CHAR: characters never get lost or reordered
+                _deliver(ch_hwnd, 0x0102, u, 1, f"character {n + 1} of {len(s)}")
+            else:
+                _u32.PostMessageW(ch_hwnd, 0x0102, u, 1)  # WM_CHAR
 
 
 # ---------- keyboard ----------
@@ -767,11 +1001,11 @@ def mouse_up(btn="left"):
     held.discard(("btn", btn))
 
 
-def click_at(x, y, btn="left", count=1, hold=0.03, real=False):
+def click_at(x, y, btn="left", count=1, hold=0.03, real=False, hwnd=None):
     """Click at screen px (count=2 double click). Uses the agent's own virtual cursor by default
     (real=True forces physical hardware SendInput)."""
     if virtual and not real:
-        return vclick_at(x, y, btn, count, min(hold, 0.02))
+        return vclick_at(x, y, btn, count, min(hold, 0.02), hwnd=hwnd)
     move(x, y, real=True)
     for i in range(count):
         mouse_down(btn)

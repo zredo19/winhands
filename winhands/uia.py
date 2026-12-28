@@ -17,9 +17,12 @@ logging.getLogger("comtypes").setLevel(logging.WARNING)
 
 MAX_NAME = 60
 SHOW_LINES = int(os.environ.get("WINHANDS_SHOW_LINES", "180"))
+FIND_LINES = 100  # lines find() prints
 INTERACTIVE = {"button", "check box", "combo box", "edit", "hyperlink", "list item", "menu item",
                "radio button", "slider", "spinner", "tab item", "tree item", "data item",
                "split button", "document", "header item"}
+ROW_CONTROLS = {"button", "check box", "combo box", "edit", "hyperlink", "menu item", "radio button", "slider",
+                "spinner", "split button"}  # what can be used inside a list or table row
 DROP = {"scroll bar", "thumb", "separator", "tool tip"}
 CANVAS_ROLES = {"pane", "custom", "image", "document", "group"}
 CONTAINERS = {"pane", "tool bar", "tab", "group", "custom", "menu bar", "status bar", "title bar",
@@ -33,7 +36,7 @@ NON_RISKY_CLICK_ROLES = frozenset({"edit", "document", "text", "spinner", "slide
 _PATTERN_IDS = {
     "GetInvokePattern": 10000, "GetSelectionPattern": 10001, "GetValuePattern": 10002,
     "GetScrollPattern": 10004, "GetExpandCollapsePattern": 10005, "GetSelectionItemPattern": 10010,
-    "GetTogglePattern": 10015, "GetScrollItemPattern": 10017, "GetLegacyIAccessiblePattern": 10018,
+    "GetTextPattern": 10014, "GetTogglePattern": 10015, "GetScrollItemPattern": 10017, "GetLegacyIAccessiblePattern": 10018,
 }
 
 
@@ -65,7 +68,66 @@ class WindowBusy(RuntimeError):
     """Another live winhands session holds the exclusive lock on this window or clipboard."""
 
 
+class DialogIgnored(RuntimeError):
+    """A file dialog did not react to its accept button."""
+
+
+class FocusFailed(RuntimeError):
+    """The keyboard cursor could not be put in the target field: no key was sent."""
+
+
 # ---------- pure logic (unit tested) ----------
+
+UIA_VALUE_CAP = 450  # Chromium cuts ValuePattern.Value at 500 characters: longer texts can only be checked in part
+
+
+def _squash(t):
+    """Text without spaces, line ends or invisible marks: editors expose those differently from what was typed."""
+    return re.sub(r"[\s\u200b\ufeff\ufffc]+", "", t)
+
+
+def field_holds(got, want):
+    """Does a field showing `got` hold the text we wrote? True / False / None (cannot tell).
+    A page may add separators of its own (1234567 -> 1.234.567) but never lose or keep other characters.
+    Long or multi-line texts are only partly exposed by code editors."""
+    g, w = _squash(got), _squash(want)
+    if g == w:
+        return True
+    if "\n" in want or len(want) >= UIA_VALUE_CAP:
+        return g in w if g else None
+    if not w or not g:
+        return False
+    rest, extra = iter(g), []
+    for ch in w:
+        for x in rest:
+            if x == ch:
+                break
+            extra.append(x)
+        else:
+            return False
+    if not any(x.isalnum() for x in [*extra, *rest]):
+        return True
+    if re.fullmatch(r"-?\d+", w):  # a money or decimal field: 1000 -> $1,000.00
+        return re.sub(r"[^\d-]", "", re.sub(r"[.,]0{1,2}(?=\D*$)", "", g)) == w
+    return False
+
+
+def completed(got, want, before):
+    """Did the page complete what was typed (face -> facebook.com)? Not when the rest is what the field held before:
+    that is old text that was never deleted."""
+    g, w, old = _squash(got).casefold(), _squash(want).casefold(), _squash(before or "").casefold()
+    rest = g[len(w):]
+    return bool(before is not None and rest and g.startswith(w) and any(c.isalpha() for c in w) and rest not in old)
+
+
+def reformatted(got, want, before):
+    """Did the page keep what was written in its own way: another letter case (abc -> ABC), or the mask or default of an
+    emptied field ($0.00, __/__/____)? Not when the field still shows what it held before."""
+    g, w = _squash(got), _squash(want)
+    if not w:
+        return not any(c.isalnum() and c != "0" for c in g)
+    return g.casefold() == w.casefold() and before is not None and g != _squash(before)
+
 
 def role_name(control_type_name):
     """'MenuItemControl' -> 'menu item'."""
@@ -88,12 +150,12 @@ def route_line(target, fg):
     return f"input: target {f(target)} | foreground {f(fg)}{warn}"
 
 
-def cap_lines(text, n=60):
+def cap_lines(text, n=60, more="observe() for all"):
     """Keep dumps short: first n lines + a count of the rest."""
     lines = text.splitlines()
     if len(lines) <= n:
         return text
-    return "\n".join(lines[:n] + [f"... +{len(lines) - n} lines (observe() for all)"])
+    return "\n".join(lines[:n] + [f"... +{len(lines) - n} lines ({more})"])
 
 
 def _clip(s, n=MAX_NAME):
@@ -110,6 +172,7 @@ def _prune_list(children, win_area):
     for c in children:
         for k in prune(c, win_area):
             if out and _is_text_leaf(k) and _is_text_leaf(out[-1]) and len(out[-1]["name"]) < 180:
+                out[-1].setdefault("el_name", out[-1]["name"])  # what its element is really called
                 out[-1]["name"] += " · " + k["name"]      # merge adjacent text-only siblings
             else:
                 out.append(k)
@@ -140,22 +203,29 @@ def prune(node, win_area):
 
 
 def collapse_lists(node, max_items=25):
-    """Fold list/grid item cells into the item line; cap long lists with a summary."""
+    """Fold list/grid item cells into the item line; cap long lists with a summary. The controls of a row stay in
+    its "inner" and the items past the cap in the list's "overflow", so find() and clicks still reach them."""
     kids = [collapse_lists(c, max_items) for c in node["children"]]
     items = [c for c in kids if c["role"] in ("list item", "data item")]
     for it in items:
-        extra = []
+        extra, inner = [], []
         for d in flatten(it)[1:]:
             t = d["value"] or d["name"]
             if t and t != it["name"] and t not in extra:
                 extra.append(t)
+            if d["role"] in ROW_CONTROLS and (d["role"] != "edit" or d.get("settable")):
+                inner.append(d)
+            inner.extend(d.get("inner", ()))
         it["extra"], it["children"] = extra, []
+        if inner:
+            it["inner"] = [{**d, "children": []} for d in inner]
     capped = items or [c for c in kids if c["role"] == "tree item"]
     node = {**node, "children": kids}
     if len(capped) > max_items:
         drop = {id(c) for c in capped[max_items:]}
         node["children"] = [c for c in kids if id(c) not in drop]
         node["more"] = (max_items, len(capped))
+        node["overflow"] = capped[max_items:]
     return node
 
 
@@ -190,11 +260,27 @@ def _active_doc(tree):
     return max(enumerate(docs), key=score)[1]
 
 
+def _subdoc_blank(doc):
+    """True when a nested OOPIF document has no populated AX tree (empty or a single childless canvas pane)."""
+    kids = doc["children"]
+    if not kids:
+        return True
+    return len(kids) == 1 and bool(kids[0].get("canvas"))
+
+
 def _needs_wake(tree):
-    """True when a covered Chromium window's active tab hasn't populated its AX document tree yet."""
+    """True when a covered Chromium window's active tab — or a large nested OOPIF document inside it (e.g.
+    Power Apps Studio's authoring iframe) — hasn't populated its AX document tree yet."""
     active = _active_doc(tree)
     if active is not None:
-        return not active["children"]
+        if not active["children"]:
+            return True
+        for n in flatten(active)[1:]:
+            if n["role"] == "document":
+                x0, y0, x1, y1 = n["rect"]
+                if (x1 - x0) >= 200 and (y1 - y0) >= 150 and _subdoc_blank(n):
+                    return True
+        return False
     nodes = flatten(tree)
     if any(n.get("canvas") for n in nodes):
         return True
@@ -240,6 +326,21 @@ def flatten(node):
     out = [node]
     for c in node["children"]:
         out += flatten(c)
+    return out
+
+
+def all_nodes(node, off=False):
+    """flatten() plus what the printed tree leaves out: the controls of each row and the items past the list cap
+    (marked "offlist": reachable, but not part of what observe() shows or compares)."""
+    if off:
+        node["offlist"] = True
+    out = [node]
+    for c in node.get("inner", ()):
+        out += all_nodes(c, off)
+    for c in node["children"]:
+        out += all_nodes(c, off)
+    for c in node.get("overflow", ()):
+        out += all_nodes(c, True)
     return out
 
 
@@ -305,6 +406,31 @@ class Registry:
             cur.add(i)
             snap[i] = sig
         self.current[hwnd], self.snap[hwnd] = cur, snap
+        for old_i in prev:
+            if old_i not in cur:
+                old_rec = self.rec.get(old_i)
+                if old_rec is not None:
+                    old_rec.pop("el", None)
+                    old_rec["children"] = ()
+
+    def drop(self, hwnd):
+        """Evict all cached records, keys, and COM references belonging to a closed window/tab."""
+        self.current.pop(hwnd, None)
+        self.snap.pop(hwnd, None)
+        dead_ids = [i for i, r in self.rec.items() if r.get("hwnd") == hwnd]
+        if not dead_ids:
+            return
+        dead_set = set(dead_ids)
+        for i in dead_ids:
+            r = self.rec.pop(i, None)
+            if r is not None:
+                r.pop("el", None)
+                r["children"] = ()
+            k = self.key_of.pop(i, None)
+            if k is not None and self.ids.get(k) == i:
+                self.ids.pop(k, None)
+        for k in [k for k, i in self.ids.items() if i in dead_set]:
+            self.ids.pop(k, None)
 
     def _new(self):
         self._next += 1
@@ -315,7 +441,15 @@ class Registry:
 
 
 def render(node, reg, depth=0):
-    lines = ["  " * depth + node_line(reg.id_of(node), node)]
+    inner = node.get("inner", ())
+    if inner:
+        names = {c["value"] or c["name"] for c in inner}
+        line = node_line(reg.id_of(node), {**node, "extra": [e for e in node.get("extra", ()) if e not in names]})
+        line += " {" + "; ".join(node_line(reg.id_of(c), c) for c in inner[:6])
+        line += (f"; +{len(inner) - 6} more, use find()" if len(inner) > 6 else "") + "}"
+    else:
+        line = node_line(reg.id_of(node), node)
+    lines = ["  " * depth + line]
     for c in node["children"]:
         lines.append(render(c, reg, depth + 1))
     if node.get("more"):
@@ -349,13 +483,14 @@ def canvas_like(flat, win_rect):
                for n in flat)
 
 
-def stale_reason(rec, live, need_rect=False):
+def stale_reason(rec, live, need_rect=False, check_name=True):
     if live is None:
         return "element gone"
     if live["role"] != rec["role"]:
         return f"role changed ({rec['role']} -> {live['role']})"
-    if live["name"] != rec["name"]:
-        return f"name changed ({rec['name']!r} -> {live['name']!r})"
+    was = rec.get("el_name", rec["name"])  # a merged text line keeps the name of its first element
+    if check_name and live["name"] != was:
+        return f"name changed ({was!r} -> {live['name']!r})"
     if need_rect:
         ro, lo = rec.get("win_origin"), live.get("win_origin")
         if ro and lo:
@@ -370,24 +505,136 @@ def stale_reason(rec, live, need_rect=False):
 
 # ---------- live desktop ----------
 
-P_RID, P_RECT, P_PID, P_TYPE, P_NAME, P_FOCUS, P_ENABLED, P_CLASS = 30000, 30001, 30002, 30003, 30005, 30008, 30010, 30012
+P_RID, P_RECT, P_TYPE, P_NAME, P_FOCUS, P_ENABLED = 30000, 30001, 30003, 30005, 30008, 30010
 P_INVOKE, P_EXPAND_OK, P_SCROLL_OK, P_SEL_OK, P_TOGGLE_OK, P_VALUE_OK, P_LEGACY_OK = 30031, 30028, 30034, 30036, 30041, 30043, 30090
 P_VALUE, P_READONLY, P_EXPAND, P_SELECTED, P_TOGGLE = 30045, 30046, 30070, 30079, 30086
-_u32 = ctypes.windll.user32
-_dwm = ctypes.windll.dwmapi
-_EXE_CACHE = {}
+_W = ctypes.wintypes
+_ENUM_PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, _W.HWND, _W.LPARAM)
+
+
+class _WP(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("showCmd", ctypes.c_uint),
+                ("ptMin", _W.POINT), ("ptMax", _W.POINT), ("rcNorm", _W.RECT)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", _W.DWORD), ("rcMonitor", _W.RECT), ("rcWork", _W.RECT), ("dwFlags", _W.DWORD)]
+
+
+# Private WinDLL instances with explicit 64-bit-safe signatures (never clash with ctypes.windll / uiautomation,
+# and work cleanly in standalone processes like watchdog.py without importing uiautomation).
+_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_mu = ctypes.WinDLL("user32", use_last_error=True)
+_mk = ctypes.WinDLL("kernel32", use_last_error=True)
+_dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+for _f, _a, _r in (
+    (_u32.EnumWindows, (_ENUM_PROC, _W.LPARAM), _W.BOOL),
+    (_u32.EnumChildWindows, (_W.HWND, _ENUM_PROC, _W.LPARAM), _W.BOOL),
+    (_u32.FindWindowExW, (_W.HWND, _W.HWND, _W.LPCWSTR, _W.LPCWSTR), _W.HWND),
+    (_u32.GetDlgCtrlID, (_W.HWND,), ctypes.c_int),
+    (_u32.IsWindow, (_W.HWND,), _W.BOOL),
+    (_u32.IsWindowVisible, (_W.HWND,), _W.BOOL),
+    (_u32.IsWindowEnabled, (_W.HWND,), _W.BOOL),
+    (_u32.IsIconic, (_W.HWND,), _W.BOOL),
+    (_u32.IsZoomed, (_W.HWND,), _W.BOOL),
+    (_u32.GetWindowTextW, (_W.HWND, _W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_u32.GetClassNameW, (_W.HWND, _W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_u32.GetWindowThreadProcessId, (_W.HWND, ctypes.POINTER(_W.DWORD)), _W.DWORD),
+    (_u32.GetWindow, (_W.HWND, _W.UINT), _W.HWND),
+    (_u32.GetAncestor, (_W.HWND, _W.UINT), _W.HWND),
+    (_u32.GetDesktopWindow, (), _W.HWND),
+    (_u32.GetForegroundWindow, (), _W.HWND),
+    (_u32.SetForegroundWindow, (_W.HWND,), _W.BOOL),
+    (_u32.GetWindowRect, (_W.HWND, ctypes.POINTER(_W.RECT)), _W.BOOL),
+    (_u32.GetWindowPlacement, (_W.HWND, ctypes.POINTER(_WP)), _W.BOOL),
+    (_u32.SetWindowPlacement, (_W.HWND, ctypes.POINTER(_WP)), _W.BOOL),
+    (_u32.SetWindowPos, (_W.HWND, _W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, _W.UINT), _W.BOOL),
+    (_u32.ShowWindow, (_W.HWND, ctypes.c_int), _W.BOOL),
+    (_u32.GetWindowLongW, (_W.HWND, ctypes.c_int), _W.LONG),
+    (_u32.SetWindowLongW, (_W.HWND, ctypes.c_int, _W.LONG), _W.LONG),
+    (_u32.SetLayeredWindowAttributes, (_W.HWND, _W.COLORREF, ctypes.c_ubyte, _W.DWORD), _W.BOOL),
+    (_u32.GetLayeredWindowAttributes,
+     (_W.HWND, ctypes.POINTER(_W.COLORREF), ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(_W.DWORD)), _W.BOOL),
+    (_u32.RedrawWindow, (_W.HWND, ctypes.POINTER(_W.RECT), _W.HRGN, _W.UINT), _W.BOOL),
+    (_u32.GetWindowRgnBox, (_W.HWND, ctypes.POINTER(_W.RECT)), ctypes.c_int),
+    (_u32.MonitorFromWindow, (_W.HWND, _W.DWORD), _W.HMONITOR),
+    (_u32.MonitorFromRect, (ctypes.POINTER(_W.RECT), _W.DWORD), _W.HMONITOR),
+    (_u32.GetMonitorInfoW, (_W.HMONITOR, ctypes.POINTER(_MONITORINFO)), _W.BOOL),
+    (_u32.GetSystemMetrics, (ctypes.c_int,), ctypes.c_int),
+    (_u32.GetCursorPos, (ctypes.POINTER(_W.POINT),), _W.BOOL),
+    (_u32.WindowFromPoint, (_W.POINT,), _W.HWND),
+    (_u32.ScreenToClient, (_W.HWND, ctypes.POINTER(_W.POINT)), _W.BOOL),
+    (_u32.GetAsyncKeyState, (ctypes.c_int,), ctypes.c_short),
+    (_u32.PostMessageW, (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM), _W.BOOL),
+    (_u32.SendMessageTimeoutW,
+     (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM, _W.UINT, _W.UINT, ctypes.POINTER(ctypes.c_size_t)), _W.LPARAM),
+    (_u32.GetDlgItem, (_W.HWND, ctypes.c_int), _W.HWND),
+    (_u32.AttachThreadInput, (_W.DWORD, _W.DWORD, _W.BOOL), _W.BOOL),
+    (_u32.RegisterHotKey, (_W.HWND, ctypes.c_int, _W.UINT, _W.UINT), _W.BOOL),
+    (_u32.UnregisterHotKey, (_W.HWND, ctypes.c_int), _W.BOOL),
+    (_u32.PeekMessageW, (ctypes.POINTER(_W.MSG), _W.HWND, _W.UINT, _W.UINT, _W.UINT), _W.BOOL),
+    (_u32.GetMessageW, (ctypes.POINTER(_W.MSG), _W.HWND, _W.UINT, _W.UINT), ctypes.c_int),
+    (_u32.TranslateMessage, (ctypes.POINTER(_W.MSG),), _W.BOOL),
+    (_u32.DispatchMessageW, (ctypes.POINTER(_W.MSG),), _W.LPARAM),
+    (_u32.MsgWaitForMultipleObjects, (_W.DWORD, ctypes.c_void_p, _W.BOOL, _W.DWORD, _W.DWORD), _W.DWORD),
+    (_mu.GetMenu, (_W.HWND,), _W.HMENU), (_mu.GetSubMenu, (_W.HMENU, ctypes.c_int), _W.HMENU),
+    (_mu.GetMenuItemCount, (_W.HMENU,), ctypes.c_int),
+    (_mu.GetMenuItemID, (_W.HMENU, ctypes.c_int), _W.UINT),
+    (_mu.GetMenuStringW, (_W.HMENU, _W.UINT, _W.LPWSTR, ctypes.c_int, _W.UINT), ctypes.c_int),
+    (_mu.PostMessageW, (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM), _W.BOOL),
+    (_mu.SetWindowPos, (_W.HWND, _W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, _W.UINT), _W.BOOL),
+    (_mu.OpenClipboard, (_W.HWND,), _W.BOOL), (_mu.CloseClipboard, (), _W.BOOL),
+    (_mu.EmptyClipboard, (), _W.BOOL), (_mu.IsClipboardFormatAvailable, (_W.UINT,), _W.BOOL),
+    (_mu.GetClipboardData, (_W.UINT,), ctypes.c_void_p),
+    (_mu.SetClipboardData, (_W.UINT, ctypes.c_void_p), ctypes.c_void_p),
+    (_mu.EnumClipboardFormats, (_W.UINT,), _W.UINT),
+    (_mu.GetClipboardFormatNameW, (_W.UINT, _W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_mu.GetClipboardOwner, (), _W.HWND),
+    (_mu.GetOpenClipboardWindow, (), _W.HWND),
+    (_mu.RegisterClipboardFormatW, (_W.LPCWSTR,), _W.UINT),
+    (_mu.DefWindowProcW, (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM), ctypes.c_ssize_t),
+    (_mu.UnregisterClassW, (_W.LPCWSTR, _W.HINSTANCE), _W.BOOL),
+    (_mu.GetClassNameW, (_W.HWND, _W.LPWSTR, ctypes.c_int), ctypes.c_int),
+    (_mu.NotifyWinEvent, (_W.DWORD, _W.HWND, ctypes.c_long, ctypes.c_long), None),
+    (_mu.SetTimer, (_W.HWND, ctypes.c_size_t, _W.UINT, ctypes.c_void_p), ctypes.c_size_t),
+    (_mu.KillTimer, (_W.HWND, ctypes.c_size_t), _W.BOOL),
+    (_mu.GetMessageW, (ctypes.POINTER(_W.MSG), _W.HWND, _W.UINT, _W.UINT), ctypes.c_int),
+    (_mu.TranslateMessage, (ctypes.POINTER(_W.MSG),), _W.BOOL),
+    (_mu.DispatchMessageW, (ctypes.POINTER(_W.MSG),), _W.LPARAM),
+    (_mu.PostQuitMessage, (ctypes.c_int,), None),
+    (_mk.GetModuleHandleW, (_W.LPCWSTR,), _W.HMODULE),
+    (_mk.OpenProcess, (_W.DWORD, _W.BOOL, _W.DWORD), ctypes.c_void_p),
+    (_mk.QueryFullProcessImageNameW, (ctypes.c_void_p, _W.DWORD, _W.LPWSTR, ctypes.POINTER(_W.DWORD)), _W.BOOL),
+    (_mk.GetExitCodeProcess, (ctypes.c_void_p, ctypes.POINTER(_W.DWORD)), _W.BOOL),
+    (_mk.GetCurrentThreadId, (), _W.DWORD),
+    (_mk.GlobalAlloc, (_W.UINT, ctypes.c_size_t), ctypes.c_void_p),
+    (_mk.GlobalSize, (ctypes.c_void_p,), ctypes.c_size_t),
+    (_mk.GlobalLock, (ctypes.c_void_p,), ctypes.c_void_p),
+    (_mk.GlobalUnlock, (ctypes.c_void_p,), _W.BOOL),
+    (_mk.GlobalFree, (ctypes.c_void_p,), ctypes.c_void_p),
+    (_mk.CreateMutexW, (ctypes.c_void_p, _W.BOOL, _W.LPCWSTR), ctypes.c_void_p),
+    (_mk.WaitForSingleObject, (ctypes.c_void_p, _W.DWORD), _W.DWORD),
+    (_mk.ReleaseMutex, (ctypes.c_void_p,), _W.BOOL),
+    (_mk.CloseHandle, (ctypes.c_void_p,), _W.BOOL),
+    (_dwm.DwmGetWindowAttribute, (_W.HWND, _W.DWORD, ctypes.c_void_p, _W.DWORD), ctypes.c_long),
+    (_dwm.DwmSetWindowAttribute, (_W.HWND, _W.DWORD, ctypes.c_void_p, _W.DWORD), ctypes.c_long),
+):
+    _f.argtypes, _f.restype = _a, _r
+
+_EXE_CACHE = {}       # pid -> (exe_name, monotonic_expiry)
+_EXE_CACHE_TTL = 60.0
 
 
 def _top_hwnds():
     """Visible top-level hwnds (Win32 EnumWindows, front to back)."""
     out = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    @_ENUM_PROC
     def cb(h, _):
         if _u32.IsWindowVisible(h):
             out.append(h)
         return True
-    _u32.EnumWindows(cb, None)
+    _u32.EnumWindows(cb, 0)
     return out
 
 
@@ -404,7 +651,7 @@ def _class_name(h):
 
 
 def _pid(h):
-    pid = ctypes.c_ulong()
+    pid = _W.DWORD()
     _u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
     return pid.value
 
@@ -423,6 +670,53 @@ def _modal(h):
     return _class_name(h) == "#32770" or not _u32.IsWindowEnabled(owner)
 
 
+def _is_file_dialog(h):
+    """Windows' own Open / Save dialog."""
+    return _class_name(h) == "#32770" and bool(_u32.FindWindowExW(h, None, "DUIViewWndClassName", None))
+
+
+def _dialog_state(h):
+    """What a press may change in a dialog: open, blocked by a message of its own, and the texts it shows."""
+    if not _u32.IsWindow(h) or not _u32.IsWindowVisible(h):
+        return "closed"
+    texts = []
+
+    @_ENUM_PROC
+    def each(c, _):
+        buf = ctypes.create_unicode_buffer(300)
+        inputs._u32.SendMessageTimeoutW(c, 0x000D, 300, ctypes.addressof(buf), 0x0002, 100, None)  # WM_GETTEXT
+        texts.append((c, buf.value))
+        return True
+    _u32.EnumChildWindows(h, each, 0)
+    return bool(_u32.IsWindowEnabled(h)), tuple(texts)
+
+
+def _press_dialog_button(h, button, press, name, stop=lambda: None, wait=1.2):
+    """Press a button of a file dialog. In a background dialog the accept button's click is sometimes lost: when
+    nothing at all changed and the dialog is idle, send it once more the way Enter does; then raise."""
+    if not button or _u32.GetDlgCtrlID(button) != 1:  # IDOK: Guardar / Abrir
+        return press()
+    was = _dialog_state(h)
+
+    def reacted():
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            stop()
+            if _dialog_state(h) != was:
+                return True
+            time.sleep(0.05)
+        # still working on the click (a slow folder): not idle, so do not press again
+        return not inputs._u32.SendMessageTimeoutW(h, 0, 0, 0, 0x0002, 3000, None) or _dialog_state(h) != was
+
+    press()
+    if reacted():
+        return None
+    inputs._u32.PostMessageW(h, 0x0111, 1, button)  # WM_COMMAND(IDOK)
+    if not reacted():
+        raise DialogIgnored(f"the file dialog is still open and unchanged after pressing {name!r} twice: check the file "
+                            "name and folder with observe()")
+
+
 def _dialog_of(h):
     """Frontmost dialog owned by h, if any."""
     return next((x for x in _top_hwnds() if x != h and _u32.GetWindow(x, 4) == h and _modal(x)), None)
@@ -431,59 +725,26 @@ def _dialog_of(h):
 def _exe(pid):
     if not pid:
         return "?"
+    now = time.monotonic()
     cached = _EXE_CACHE.get(pid)
-    if cached:
-        return cached
-    k = ctypes.windll.kernel32
-    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if cached and now < cached[1]:
+        return cached[0]
+    h = _mk.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
+        _EXE_CACHE.pop(pid, None)
         return "?"
     try:
-        buf, n = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
-        ok = k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+        buf, n = ctypes.create_unicode_buffer(1024), _W.DWORD(1024)
+        ok = _mk.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
         name = os.path.basename(buf.value) if ok else "?"
         if name != "?":
-            _EXE_CACHE[pid] = name
+            if len(_EXE_CACHE) > 256:
+                for k in [k for k, (_, exp) in _EXE_CACHE.items() if now >= exp]:
+                    _EXE_CACHE.pop(k, None)
+            _EXE_CACHE[pid] = (name, now + _EXE_CACHE_TTL)
         return name
     finally:
-        k.CloseHandle(h)
-
-
-class _WP(ctypes.Structure):
-    _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("showCmd", ctypes.c_uint),
-                ("ptMin", ctypes.wintypes.POINT), ("ptMax", ctypes.wintypes.POINT), ("rcNorm", ctypes.wintypes.RECT)]
-
-
-# classic Win32 menus (menu()): a private user32 so these argtypes never clash with windll.user32 users
-_mu = ctypes.WinDLL("user32", use_last_error=True)
-_mk = ctypes.WinDLL("kernel32", use_last_error=True)
-_W = ctypes.wintypes
-for _f, _a, _r in ((_mu.GetMenu, (_W.HWND,), _W.HMENU), (_mu.GetSubMenu, (_W.HMENU, ctypes.c_int), _W.HMENU),
-                   (_mu.GetMenuItemCount, (_W.HMENU,), ctypes.c_int),
-                   (_mu.GetMenuItemID, (_W.HMENU, ctypes.c_int), _W.UINT),
-                   (_mu.GetMenuStringW, (_W.HMENU, _W.UINT, _W.LPWSTR, ctypes.c_int, _W.UINT), ctypes.c_int),
-                   (_mu.PostMessageW, (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM), _W.BOOL),
-                   (_mu.SetWindowPos, (_W.HWND, _W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, _W.UINT), _W.BOOL),
-                   (_mu.OpenClipboard, (_W.HWND,), _W.BOOL), (_mu.CloseClipboard, (), _W.BOOL),
-                   (_mu.EmptyClipboard, (), _W.BOOL), (_mu.IsClipboardFormatAvailable, (_W.UINT,), _W.BOOL),
-                   (_mu.GetClipboardData, (_W.UINT,), ctypes.c_void_p),
-                   (_mu.SetClipboardData, (_W.UINT, ctypes.c_void_p), ctypes.c_void_p),
-                   (_mu.EnumClipboardFormats, (_W.UINT,), _W.UINT),
-                   (_mu.GetClipboardFormatNameW, (_W.UINT, _W.LPWSTR, ctypes.c_int), ctypes.c_int),
-                   (_mu.RegisterClipboardFormatW, (_W.LPCWSTR,), _W.UINT),
-                   (_mk.GlobalAlloc, (_W.UINT, ctypes.c_size_t), ctypes.c_void_p),
-                   (_mk.GlobalSize, (ctypes.c_void_p,), ctypes.c_size_t),
-                   (_mk.GlobalLock, (ctypes.c_void_p,), ctypes.c_void_p),
-                   (_mk.GlobalUnlock, (ctypes.c_void_p,), _W.BOOL),
-                   (_mk.GlobalFree, (ctypes.c_void_p,), ctypes.c_void_p),
-                   (_mk.CreateMutexW, (ctypes.c_void_p, _W.BOOL, _W.LPCWSTR), ctypes.c_void_p),
-                   (_mk.WaitForSingleObject, (ctypes.c_void_p, _W.DWORD), _W.DWORD),
-                   (_mk.ReleaseMutex, (ctypes.c_void_p,), _W.BOOL),
-                   (_mk.CloseHandle, (ctypes.c_void_p,), _W.BOOL)):
-    _f.argtypes, _f.restype = _a, _r
-
-
-_U32_ORIG = _u32
+        _mk.CloseHandle(h)
 
 
 def _slot_behind(h, after, x=0, y=0, w=0, hp=0, flags=0x0013):
@@ -497,10 +758,7 @@ def _slot_behind(h, after, x=0, y=0, w=0, hp=0, flags=0x0013):
              and bool(getattr(_u32, "GetWindowLongW", lambda *a: 0)(after, -20) & 0x0008))
     if a_top and not h_top:
         after = -2  # HWND_NOTOPMOST: stays behind topmost `after` without inheriting WS_EX_TOPMOST
-    if _u32 is _U32_ORIG:
-        _mu.SetWindowPos(h, after, x, y, w, hp, flags)
-    else:
-        getattr(_u32, "SetWindowPos", lambda *a: 0)(h, after, x, y, w, hp, flags)
+    getattr(_u32, "SetWindowPos", lambda *a: 0)(h, after, x, y, w, hp, flags)
 
 
 _CLIP_STANDARD_HGLOBAL = frozenset({1, 7, 8, 13, 15, 16, 17})  # TEXT, OEMTEXT, DIB, UNICODETEXT, HDROP, LOCALE, DIBV5
@@ -509,6 +767,7 @@ _CLIP_SKIP_NAMES = frozenset({"DataObject", "Ole Private Data", "Embed Source", 
 _CLIP_MAX_FORMAT_BYTES = 32 * 1024 * 1024
 _CLIP_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 _CLIP_MUTEX_NAME = "Local\\winhands-clipboard"
+PASTE_READ_TIMEOUT = 3.0  # s paste() waits for the app to read the clipboard before restoring the user's
 _CLIP_HISTORY_FORMATS = None
 
 
@@ -550,7 +809,7 @@ def _clip_format_name(fmt):
 
 
 @contextlib.contextmanager
-def _clip_lock(timeout=5.0, stop=None, name=None):
+def _clip_lock(timeout=20.0, stop=None, name=None):
     """Cross-process Windows named mutex around clipboard read/write/restore so concurrent winhands
     sessions never cross-contaminate copy()/paste() data. Auto-recovers on WAIT_ABANDONED."""
     hm = _mk.CreateMutexW(None, False, name or _CLIP_MUTEX_NAME)
@@ -689,6 +948,138 @@ def _clip_restore(snap):
         _mu.CloseClipboard()
 
 
+_WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, _W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM)
+
+
+class _WNDCLASS(ctypes.Structure):
+    _fields_ = [("style", _W.UINT), ("lpfnWndProc", _WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", _W.HINSTANCE), ("hIcon", _W.HICON),
+                ("hCursor", _W.HANDLE), ("hbrBackground", _W.HBRUSH), ("lpszMenuName", _W.LPCWSTR),
+                ("lpszClassName", _W.LPCWSTR)]
+
+
+_mu.RegisterClassW.argtypes, _mu.RegisterClassW.restype = (ctypes.POINTER(_WNDCLASS),), _W.ATOM
+_mu.PeekMessageW.argtypes = (ctypes.POINTER(_W.MSG), _W.HWND, _W.UINT, _W.UINT, _W.UINT)
+_mu.PeekMessageW.restype = _W.BOOL
+
+
+class _OfferEvent(threading.Event):
+    foreign_read = False
+
+
+class _PasteOffer:
+    """Clipboard owner (a message-only window on its own thread) that offers paste() text by delayed rendering:
+    the clipboard holds only a promise of CF_UNICODETEXT, and the moment the target app really reads it Windows
+    sends WM_RENDERFORMAT here. paste() restores the user's clipboard only after that read. A fixed sleep raced
+    busy background pages: Power Apps Studio read the clipboard after the restore and pasted the user's previous
+    clipboard instead of the formula."""
+
+    def __init__(self):
+        self.hwnd, self.data = 0, None
+        self.target_pid = 0
+        self.foreign_read = False
+        self.read = _OfferEvent()
+        self._proc = _WNDPROC(self._wndproc)  # kept alive for the window's whole life
+        self._ready = threading.Event()
+        threading.Thread(target=self._loop, daemon=True, name="winhands-clipboard").start()
+        self._ready.wait(2)
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        if msg == 0x0305:                    # WM_RENDERFORMAT: the reader holds the clipboard open; just set it
+            if wp == 13 and self.data is not None:
+                _clip_put_bytes(13, self.data)
+                tpid = getattr(self, "target_pid", 0)
+                if tpid:
+                    try:
+                        reader = _mu.GetOpenClipboardWindow()
+                        rpid = _pid(reader) if reader else 0
+                        if rpid and rpid != tpid:
+                            self.foreign_read = True
+                            self.read.foreign_read = True
+                    except Exception:
+                        pass
+                self.read.set()
+            return 0
+        if msg == 0x0306:                    # WM_RENDERALLFORMATS: our window is going away while still the owner
+            if self.data is not None and _mu.OpenClipboard(hwnd):
+                try:
+                    if _mu.GetClipboardOwner() == hwnd:
+                        _clip_put_bytes(13, self.data)
+                finally:
+                    _mu.CloseClipboard()
+            return 0
+        if msg == 0x0307:                    # WM_DESTROYCLIPBOARD: someone else took the clipboard
+            self.data = None
+            return 0
+        return _mu.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _loop(self):
+        try:
+            _mu.DefWindowProcW.argtypes = (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM)
+            _mu.DefWindowProcW.restype = ctypes.c_ssize_t
+            _mu.RegisterClassW.argtypes, _mu.RegisterClassW.restype = (ctypes.POINTER(_WNDCLASS),), _W.ATOM
+            _mk.GetModuleHandleW.argtypes, _mk.GetModuleHandleW.restype = (_W.LPCWSTR,), _W.HMODULE
+            inst = _mk.GetModuleHandleW(None)
+            name = f"winhands-paste-{os.getpid()}"
+            wc = _WNDCLASS(lpfnWndProc=self._proc, hInstance=inst, lpszClassName=name)
+            if _mu.RegisterClassW(ctypes.byref(wc)) or ctypes.get_last_error() == 1410:
+                self.hwnd = _mu.CreateWindowExW(0, name, None, 0, 0, 0, 0, 0, _W.HWND(-3), None, inst, None) or 0
+        finally:
+            self._ready.set()                # HWND_MESSAGE parent above: never visible, never in Alt+Tab
+        if not self.hwnd:
+            return
+        msg = ctypes.wintypes.MSG()
+        while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            _u32.TranslateMessage(ctypes.byref(msg))
+            _u32.DispatchMessageW(ctypes.byref(msg))
+
+    def offer(self, text, target_pid=0):
+        """Promise text on the clipboard (kept out of Win+V history and Cloud Clipboard). Returns the Event that is
+        set when an app reads it, or None when the clipboard could not be taken (caller falls back)."""
+        if not self.hwnd:
+            return None
+        data = (str(text) + "\x00").encode("utf-16-le")
+        self.target_pid = int(target_pid or 0)
+        self.foreign_read = False
+        self.read.foreign_read = False
+        self.read.clear()
+        for _ in range(6):
+            if _mu.OpenClipboard(self.hwnd):
+                break
+            time.sleep(0.01)
+        else:
+            return None
+        try:
+            _mu.EmptyClipboard()             # makes our window the owner that receives WM_DESTROYCLIPBOARD
+            self.foreign_read = False        # clear after EmptyClipboard: no late reader from a prior offer can race
+            self.read.foreign_read = False
+            self.read.clear()
+            self.data = data                 # after EmptyClipboard: our own WM_DESTROYCLIPBOARD clears data
+            _mu.SetClipboardData(13, None)   # delayed rendering of CF_UNICODETEXT
+            for fmt, raw in _clip_history_formats():
+                _clip_put_bytes(fmt, raw)
+            ok = bool(_mu.IsClipboardFormatAvailable(13))
+        finally:
+            _mu.CloseClipboard()
+        return self.read if ok else None
+
+
+_PASTE_OFFER = None
+
+
+def _clip_offer(text, target_pid=0):
+    """Delayed-render text for paste() -> Event set once the target app reads it, or None (use a timed paste)."""
+    global _PASTE_OFFER
+    if _clip_set is not _CLIP_SET_ORIG:
+        return None
+    try:
+        if _PASTE_OFFER is None:
+            _PASTE_OFFER = _PasteOffer()
+        return _PASTE_OFFER.offer(text, target_pid=target_pid)
+    except Exception:
+        return None
+
+
 def _menu_text(t):
     """Menu item text as people say it: no '&' mnemonic, no shortcut after the tab, no trailing '...', any case."""
     return t.split("\t")[0].replace("&", "").strip().rstrip(".…").lower()
@@ -715,6 +1106,335 @@ class _FLASHWINFO(ctypes.Structure):
 
 
 _mu.FlashWindowEx.argtypes = (ctypes.POINTER(_FLASHWINFO),)
+
+_OCC_WM_POKE = 0x0401
+_OCC_WM_HIDE = 0x0402
+_OCC_WM_STOP = 0x0403
+_OCC_WM_CYCLE = 0x0404
+_OCC_CLS_LOCK = threading.Lock()
+_OCC_CLS_REGISTERED = False
+_OCC_DEF_PROC = _WNDPROC(lambda h, m, w, l: _mu.DefWindowProcW(h, m, w, l))
+_OCC_THUMB_CLASSES = frozenset({"TaskListThumbnailWnd", "MultitaskingViewFrame"})
+
+
+def _mu_class_name(h):
+    buf = ctypes.create_unicode_buffer(64)
+    return buf.value if _mu.GetClassNameW(h, buf, 64) else ""
+
+
+class OcclusionKeeper:
+    """Keep occluded and off-screen Chromium/Electron windows rendering at full framerate without browser flags,
+    restarts, topmost hacks, or visible screen pixels.
+
+    Chromium's NativeWindowOcclusionTrackerWin listens for EVENT_OBJECT_SHOW/HIDE on TaskListThumbnailWnd
+    (and MultitaskingViewFrame) to keep non-iconic windows VISIBLE during taskbar/Alt+Tab thumbnail previews.
+    We keep a 0x0 WS_CHILD window of class 'TaskListThumbnailWnd' inside an invisible HWND_MESSAGE host
+    (invisible to FindWindowW, EnumWindows, DWM, Explorer, games, and screenshots) and emit NotifyWinEvent
+    only while winhands is actively driving a background or minimized browser. When winhands finishes or goes
+    idle, release() emits EVENT_OBJECT_HIDE so Chromium immediately resumes normal power-saving occlusion."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active = False
+        self._host = 0
+        self._sentinel = 0
+        self._tid = 0
+        self._gen = 0
+        self._cycle_follow = 0
+        self._thread = None
+        self._ready = threading.Event()
+        self._wp = _WNDPROC(self._wndproc)
+        self._hp = _WINEVENTPROC(self._on_hide)
+
+    @property
+    def active(self):
+        return bool(self._active and self._sentinel)
+
+    def _ensure_started(self):
+        with self._lock:
+            t = self._thread
+            if t and t.is_alive():
+                ready = self._ready
+            else:
+                self._gen += 1
+                gen = self._gen
+                ready = threading.Event()
+                self._ready = ready
+                t = threading.Thread(target=self._loop, args=(gen, ready), daemon=True, name="winhands-occ")
+                self._thread = t
+                t.start()
+        ready.wait(2.0)
+        with self._lock:
+            return bool(self._sentinel and self._host)
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        if msg == _OCC_WM_POKE:
+            if hwnd == self._host and self._active and self._sentinel:
+                _mu.KillTimer(hwnd, 2)
+                self._cycle_follow = 0
+                _mu.NotifyWinEvent(0x8002, self._sentinel, 0, 0)  # EVENT_OBJECT_SHOW, OBJID_WINDOW
+                if wp:
+                    _mu.SetTimer(hwnd, 1, int(wp), None)
+            return 0
+        if msg == _OCC_WM_CYCLE:
+            # Force a genuine OCCLUDED -> VISIBLE transition in Chromium even when showing_thumbnails_ is already true:
+            # emit HIDE first, wait gap_ms (wp), then timer 1 emits SHOW and schedules follow-up timer 2 (lp).
+            _mu.KillTimer(hwnd, 1)
+            _mu.KillTimer(hwnd, 2)
+            if hwnd == self._host and self._active and self._sentinel:
+                self._cycle_follow = int(lp) if lp else 0
+                _mu.NotifyWinEvent(0x8003, self._sentinel, 0, 0)
+                _mu.SetTimer(hwnd, 1, max(16, int(wp) if wp else 45), None)
+            return 0
+        if msg == _OCC_WM_HIDE:
+            _mu.KillTimer(hwnd, 1)
+            _mu.KillTimer(hwnd, 2)
+            if hwnd == self._host:
+                self._cycle_follow = 0
+            s = lp or (self._sentinel if hwnd == self._host else 0)
+            if s and not self._active:
+                _mu.NotifyWinEvent(0x8003, s, 0, 0)  # EVENT_OBJECT_HIDE, OBJID_WINDOW
+            return 0
+        if msg == _OCC_WM_STOP:
+            _mu.KillTimer(hwnd, 1)
+            _mu.KillTimer(hwnd, 2)
+            if hwnd == self._host:
+                self._cycle_follow = 0
+            s = lp or (self._sentinel if hwnd == self._host else 0)
+            if wp and s and not self._active:
+                _mu.NotifyWinEvent(0x8003, s, 0, 0)
+            _mu.PostQuitMessage(0)
+            return 0
+        if msg == 0x0113 and wp in (1, 2):  # WM_TIMER follow-up / cycle re-show
+            _mu.KillTimer(hwnd, int(wp))
+            if hwnd == self._host and self._active and self._sentinel:
+                _mu.NotifyWinEvent(0x8002, self._sentinel, 0, 0)
+                if wp == 1 and self._cycle_follow:
+                    fl = self._cycle_follow
+                    self._cycle_follow = 0
+                    _mu.SetTimer(hwnd, 2, fl, None)
+            return 0
+        return _mu.DefWindowProcW(hwnd, msg, wp, lp)
+
+    def _on_hide(self, hook, event, hwnd, id_object, id_child, tid, ms):
+        if not self._active or not hwnd or id_object != 0 or id_child != 0:
+            return
+        try:
+            s, h = self._sentinel, self._host
+            if _mu_class_name(hwnd) in _OCC_THUMB_CLASSES and s and h:
+                # Explorer hid its taskbar/Alt+Tab preview (or a peer session finished): immediately re-show
+                # and schedule one 50ms follow-up in case our SHOW raced ahead of the HIDE in Chromium.
+                _mu.NotifyWinEvent(0x8002, s, 0, 0)
+                _mu.SetTimer(h, 1, 50, None)
+        except Exception:
+            pass
+
+    def _loop(self, gen, ready):
+        global _OCC_CLS_REGISTERED
+        hook = 0
+        host = 0
+        sentinel = 0
+        published = False
+        host_cls = f"winhands-occ-host-{os.getpid()}-{id(self)}-{gen}"
+        inst = 0
+        host_reg = False
+        try:
+            inst = _mk.GetModuleHandleW(None)
+            msg = ctypes.wintypes.MSG()
+            _mu.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # ensure thread message queue exists before publishing tid
+            tid = _mk.GetCurrentThreadId()
+            with _OCC_CLS_LOCK:
+                if not _OCC_CLS_REGISTERED:
+                    wc_thumb = _WNDCLASS(lpfnWndProc=_OCC_DEF_PROC, hInstance=inst, lpszClassName="TaskListThumbnailWnd")
+                    atom = _mu.RegisterClassW(ctypes.byref(wc_thumb))
+                    if atom or ctypes.get_last_error() == 1410:  # ERROR_CLASS_ALREADY_EXISTS
+                        _OCC_CLS_REGISTERED = True
+            wc_host = _WNDCLASS(lpfnWndProc=self._wp, hInstance=inst, lpszClassName=host_cls)
+            if _OCC_CLS_REGISTERED and (_mu.RegisterClassW(ctypes.byref(wc_host)) or ctypes.get_last_error() == 1410):
+                host_reg = True
+                host = _mu.CreateWindowExW(
+                    0, host_cls, None, 0, 0, 0, 0, 0, _W.HWND(-3), None, inst, None
+                ) or 0
+                if host:
+                    sentinel = _mu.CreateWindowExW(
+                        0, "TaskListThumbnailWnd", None, 0x40000000, 0, 0, 0, 0, host, None, inst, None
+                    ) or 0
+                if sentinel:
+                    # WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS (0x0002): never fires on our own HIDE
+                    hook = _mu.SetWinEventHook(0x8003, 0x8003, None, self._hp, 0, 0, 0x0002) or 0
+                    with self._lock:
+                        if self._gen == gen:
+                            self._host, self._sentinel, self._tid = host, sentinel, tid
+                            published = True
+        except Exception:
+            if hook:
+                _mu.UnhookWinEvent(hook)
+                hook = 0
+            if sentinel:
+                _mu.DestroyWindow(sentinel)
+                sentinel = 0
+            if host:
+                _mu.DestroyWindow(host)
+                host = 0
+        finally:
+            ready.set()
+        if not sentinel or not published:
+            if hook:
+                _mu.UnhookWinEvent(hook)
+            if sentinel:
+                _mu.DestroyWindow(sentinel)
+            if host:
+                _mu.DestroyWindow(host)
+            if host_reg and inst:
+                _mu.UnregisterClassW(host_cls, inst)
+            return
+        try:
+            while _mu.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                _mu.TranslateMessage(ctypes.byref(msg))
+                _mu.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if hook:
+                _mu.UnhookWinEvent(hook)
+            if sentinel:
+                _mu.DestroyWindow(sentinel)
+            if host:
+                _mu.DestroyWindow(host)
+            with self._lock:
+                if self._gen == gen:
+                    self._sentinel = self._host = self._tid = 0
+            if host_reg and inst:
+                _mu.UnregisterClassW(host_cls, inst)
+
+    @staticmethod
+    def _lease_path():
+        return _GHOST_DIR / f"occ-{os.getpid()}.lease"
+
+    def _write_lease(self):
+        try:
+            _GHOST_DIR.mkdir(parents=True, exist_ok=True)
+            self._lease_path().write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _drop_lease(self):
+        try:
+            self._lease_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _other_occ_active():
+        """True when another live winhands process currently holds an active OcclusionKeeper lease."""
+        try:
+            if not _GHOST_DIR.is_dir():
+                return False
+            me = os.getpid()
+            for f in _GHOST_DIR.glob("occ-*.lease"):
+                try:
+                    pid = int(f.stem.split("-", 1)[1])
+                except ValueError:
+                    continue
+                if pid == me:
+                    continue
+                if _alive_pid(pid):
+                    return True
+                f.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+    def acquire(self, pulse=True, follow_ms=80):
+        """Ensure sentinel exists and mark occlusion-suppression active. Emits EVENT_OBJECT_SHOW when pulse=True."""
+        if not self._ensure_started():
+            return False
+        with self._lock:
+            if not (self._host and self._sentinel):
+                return False
+            self._active = True
+            self._write_lease()
+            if pulse:
+                _mu.PostMessageW(self._host, _OCC_WM_POKE, int(max(0, follow_ms)), 0)
+        return True
+
+    def poke(self, follow_ms=0):
+        """Lightweight re-emit of EVENT_OBJECT_SHOW while active (<0.1ms)."""
+        with self._lock:
+            if not self._active or not self._host:
+                return False
+            _mu.PostMessageW(self._host, _OCC_WM_POKE, int(max(0, follow_ms)), 0)
+            return True
+
+    def cycle(self, gap_ms=45, follow_ms=100):
+        """Emit EVENT_OBJECT_HIDE -> gap_ms -> EVENT_OBJECT_SHOW so Chromium performs a genuine
+        OCCLUDED -> VISIBLE transition (flushing stale OOPIF/AX trees even when already awake)."""
+        if not self._ensure_started():
+            return False
+        with self._lock:
+            if not (self._host and self._sentinel):
+                return False
+            self._active = True
+            self._write_lease()
+            _mu.PostMessageW(self._host, _OCC_WM_CYCLE, int(max(16, gap_ms)), int(max(0, follow_ms)))
+            return True
+
+    def release(self):
+        """Stop keeping occluded windows awake and emit EVENT_OBJECT_HIDE only when no other live winhands
+        session holds an active OcclusionKeeper lease."""
+        with self._lock:
+            was = self._active
+            self._active = False
+            self._drop_lease()
+            if was and self._host and not self._other_occ_active():
+                _mu.PostMessageW(self._host, _OCC_WM_HIDE, 0, self._sentinel)
+
+    def stop(self):
+        """Release occlusion suppression and cleanly destroy the sentinel window and hook thread."""
+        was = False
+        t = None
+        for _ in range(3):
+            with self._lock:
+                was = was or self._active
+                self._active = False
+                self._drop_lease()
+                t_cur = self._thread
+                ready = self._ready
+                if t_cur is t or not (t_cur and t_cur.is_alive()) or t_cur is threading.current_thread():
+                    host = self._host
+                    sentinel = self._sentinel
+                    tid = self._tid
+                    self._gen += 1
+                    self._cycle_follow = 0
+                    self._thread = None
+                    self._host = self._sentinel = self._tid = 0
+                    emit_hide = bool(was and not self._other_occ_active())
+                    if host:
+                        _mu.PostMessageW(host, _OCC_WM_STOP, 1 if emit_hide else 0, sentinel)
+                    elif tid:
+                        _mu.PostThreadMessageW(tid, 0x0012, 0, 0)
+                    t = t_cur
+                    break
+                t = t_cur
+            ready.wait(1.0)
+        else:
+            with self._lock:
+                was = was or self._active
+                self._active = False
+                self._drop_lease()
+                t = self._thread
+                host = self._host
+                sentinel = self._sentinel
+                tid = self._tid
+                self._gen += 1
+                self._cycle_follow = 0
+                self._thread = None
+                self._host = self._sentinel = self._tid = 0
+                emit_hide = bool(was and not self._other_occ_active())
+                if host:
+                    _mu.PostMessageW(host, _OCC_WM_STOP, 1 if emit_hide else 0, sentinel)
+                elif tid:
+                    _mu.PostThreadMessageW(tid, 0x0012, 0, 0)
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(1.5)
 
 
 class DialogParker:
@@ -765,7 +1485,7 @@ class DialogParker:
     def _loop(self):
         msg = ctypes.wintypes.MSG()
         _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # create the queue before tid is published
-        self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        self.tid = _mk.GetCurrentThreadId()
         hook = _mu.SetWinEventHook(0x8000, 0x8002, None, self._proc, 0, 0, 0x0002)  # CREATE..SHOW; OUTOFCONTEXT|SKIPOWN
         self.ready.set()
         try:
@@ -781,12 +1501,12 @@ def _owned(owner):
     """Top-level windows owned (directly or not) by `owner`."""
     out = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    @_ENUM_PROC
     def cb(h, _):
         if h != owner and _u32.GetAncestor(h, 3) == owner:
             out.append(h)
         return True
-    _u32.EnumWindows(cb, None)
+    _u32.EnumWindows(cb, 0)
     return out
 
 
@@ -847,57 +1567,135 @@ def _frame_rect(h, r):
     return bool(getattr(_u32, "GetWindowRect", lambda *a: 0)(h, ctypes.byref(r)))
 
 
-def _rect_covered(box, target_hwnd=0, stop_after=0):
-    """True when opaque, non-layered, non-cloaked visible top-level windows completely cover `box`
+_DESKTOP_CLASSES = {"Progman", "WorkerW"}  # the desktop always sits at the bottom of the Z-order
+
+
+def _adjust_to_fit(rect, area):
+    """gfx::Rect::AdjustToFit: shrink/shift rect (l, t, r, b) so it fits inside area (l, t, r, b)."""
+    def axis(o, s, ao, asz):
+        s = min(asz, s)
+        return (ao if o < ao else min(ao + asz, o + s) - s), s
+    x, w = axis(rect[0], rect[2] - rect[0], area[0], area[2] - area[0])
+    y, h = axis(rect[1], rect[3] - rect[1], area[1], area[3] - area[1])
+    return x, y, x + w, y + h
+
+
+def _work_area(hm):
+    """rcWork (l, t, r, b) of monitor handle hm, else None."""
+    mon_info = getattr(_u32, "GetMonitorInfoW", None)
+    mi = _MONITORINFO(ctypes.sizeof(_MONITORINFO))
+    try:
+        if hm and mon_info and mon_info(hm, ctypes.byref(mi)):
+            w = mi.rcWork
+            return w.left, w.top, w.right, w.bottom
+    except Exception:
+        pass
+    return None
+
+
+def _chromium_box(rect, zoomed):
+    """Screen region Chromium's occlusion tracker uses for a root window whose GetWindowRect was `rect`: a maximized
+    window only spans its monitor's work area, and nothing outside the virtual screen counts."""
+    if zoomed:
+        from_rect = getattr(_u32, "MonitorFromRect", None)
+        try:
+            work = _work_area(from_rect and from_rect(ctypes.byref(ctypes.wintypes.RECT(*rect)), 2))
+        except Exception:
+            work = None
+        if work:
+            rect = _adjust_to_fit(rect, work)
+    vx0, vy0, vx1, vy1 = _virtual_bounds()
+    return max(rect[0], vx0), max(rect[1], vy0), min(rect[2], vx1), min(rect[3], vy1)
+
+
+def _occluder_rect(x):
+    """(l, t, r, b) that top-level window x occludes for Chromium's NativeWindowOcclusionTrackerWin, else None.
+    Mirrors gfx::IsWindowVisibleAndFullyOpaque, so a ghost slot winhands calls uncovered is one where Blink keeps
+    painting and handling input: the primary taskbar (Shell_TrayWnd) DOES occlude; other tool windows (incl.
+    secondary-monitor taskbars), click-through, cloaked and non-Chromium popup windows never do; layered windows only
+    when fully opaque without a color key; a maximized window only over its monitor's work area (its invisible
+    resize border overhangs the taskbar and neighbouring monitors)."""
+    if getattr(_u32, "IsIconic", lambda _: 0)(x):
+        return None
+    cls = _class_name(x)
+    if cls in _DESKTOP_CLASSES:
+        return None
+    get_long = getattr(_u32, "GetWindowLongW", lambda *a: 0)
+    ex = get_long(x, -20) & 0xFFFFFFFF
+    if ex & 0x20:                                    # WS_EX_TRANSPARENT
+        return None
+    if ex & 0x80 and cls != "Shell_TrayWnd":         # WS_EX_TOOLWINDOW
+        return None
+    if ex & 0x80000:                                 # WS_EX_LAYERED
+        alpha, flags = ctypes.c_ubyte(0), _W.DWORD(0)
+        get_attr = getattr(_u32, "GetLayeredWindowAttributes", None)
+        try:
+            ok = bool(get_attr and get_attr(x, None, ctypes.byref(alpha), ctypes.byref(flags)))
+        except Exception:
+            ok = False
+        if not ok or (flags.value & 2 and alpha.value < 255) or flags.value & 1:  # LWA_ALPHA < 255 / LWA_COLORKEY
+            return None
+    r = ctypes.wintypes.RECT()
+    rgn_box = getattr(_u32, "GetWindowRgnBox", None)
+    if rgn_box:
+        try:
+            if rgn_box(x, ctypes.byref(r)) == 3:     # COMPLEXREGION
+                return None
+        except Exception:
+            pass
+    dwm_get = getattr(_dwm, "DwmGetWindowAttribute", None)
+    if dwm_get:
+        cloaked = ctypes.c_int(0)
+        try:
+            if dwm_get(x, 14, ctypes.byref(cloaked), 4) == 0 and cloaked.value:  # DWMWA_CLOAKED
+                return None
+        except Exception:
+            pass
+    if not _u32.GetWindowRect(x, ctypes.byref(r)) or r.right <= r.left or r.bottom <= r.top:
+        return None
+    if (get_long(x, -16) & 0x80000000 and not cls.startswith("Chrome_WidgetWin_")    # WS_POPUP
+            and cls != "Shell_TrayWnd"):
+        return None
+    rect = (r.left, r.top, r.right, r.bottom)
+    if getattr(_u32, "IsZoomed", lambda _: 0)(x):
+        mon_from = getattr(_u32, "MonitorFromWindow", None)
+        try:
+            work = _work_area(mon_from and mon_from(x, 2))  # MONITOR_DEFAULTTONEAREST
+        except Exception:
+            work = None
+        if work:
+            rect = _adjust_to_fit(rect, work)
+    return rect
+
+
+def _rect_covered(box, target_hwnd=0, stop_after=0, only=None, hwnds=None):
+    """True when windows Chromium counts as occluding (see _occluder_rect) completely cover `box`
     (single window or vertical union of stacked windows along a strip).
     target_hwnd > 0: check only windows strictly above target_hwnd in Z-order (current position).
     target_hwnd < 0: check all windows except -target_hwnd (predicts occlusion once parked at HWND_BOTTOM).
     target_hwnd == 0: check all windows.
-    stop_after > 0: check windows up to and including stop_after (predicts occlusion slotted right behind stop_after)."""
+    stop_after > 0: check windows up to and including stop_after (predicts occlusion slotted right behind stop_after).
+    only: optional set/collection of hwnds to consider (e.g. windows originally above a ghosted browser).
+    hwnds: optional pre-captured _top_hwnds() list to avoid redundant EnumWindows scans."""
     bx0, by0, bx1, by1 = box
     if bx1 <= bx0 or by1 <= by0:
         return True
-    try:
-        hwnds = _top_hwnds()
-    except Exception:
-        return False
-    r = ctypes.wintypes.RECT()
-    cloaked = ctypes.c_int(0)
-    dwm_get = getattr(_dwm, "DwmGetWindowAttribute", None)
+    if hwnds is None:
+        try:
+            hwnds = _top_hwnds()
+        except Exception:
+            return False
     skip = -target_hwnd if target_hwnd < 0 else 0
     intervals = []
     for x in hwnds:
         if target_hwnd > 0 and x == target_hwnd:
             break
-        if skip and x == skip:
-            if stop_after and x == stop_after:
-                break
-            continue
-        if getattr(_u32, "IsIconic", lambda _: 0)(x):
-            if stop_after and x == stop_after:
-                break
-            continue
-        if _class_name(x) in SHELL_CLASSES:
-            if stop_after and x == stop_after:
-                break
-            continue
-        if getattr(_u32, "GetWindowLongW", lambda *a: 0)(x, -20) & 0x80000:  # WS_EX_LAYERED never occludes in Chromium
-            if stop_after and x == stop_after:
-                break
-            continue
-        if dwm_get:
-            try:
-                cloaked.value = 0
-                if dwm_get(x, 14, ctypes.byref(cloaked), 4) == 0 and cloaked.value:
-                    if stop_after and x == stop_after:
-                        break
-                    continue
-            except Exception:
-                pass
-        if _u32.GetWindowRect(x, ctypes.byref(r)) and r.left <= bx0 and r.right >= bx1 and r.bottom > by0 and r.top < by1:
-            if r.top <= by0 and r.bottom >= by1:
-                return True
-            intervals.append((max(by0, r.top), min(by1, r.bottom)))
+        if not ((skip and x == skip) or (only is not None and x not in only)):
+            rc = _occluder_rect(x)
+            if rc and rc[0] <= bx0 and rc[2] >= bx1 and rc[3] > by0 and rc[1] < by1:
+                if rc[1] <= by0 and rc[3] >= by1:
+                    return True
+                intervals.append((max(by0, rc[1]), min(by1, rc[3])))
         if stop_after and x == stop_after:
             break
     if not intervals:
@@ -912,6 +1710,9 @@ def _rect_covered(box, target_hwnd=0, stop_after=0):
             if cov >= by1:
                 return True
     return cov >= by1
+
+
+_RECT_COVERED_ORIG = _rect_covered
 
 
 def _is_occluded(h, ghost=False):
@@ -958,16 +1759,35 @@ def _ghost_edge(w, h_px, skip_hwnd=0):
     return candidates[0][0], candidates[0][1]
 
 
+_GHOST_EDGE_ORIG = _ghost_edge
+
+
 def _pick_ghost_slot(w, h_px, h=0):
-    """Pick (gx, gy, z_after, uncovered) for parking a Chromium ghost.
+    """Pick (gx, gy, z_after, uncovered) for parking a Chromium ghost using a single _top_hwnds() snapshot.
     Prefers an uncovered 1px edge at HWND_BOTTOM (z_after=1). If every monitor edge is covered below fg
     (e.g. single-monitor desktop with a full-screen background host like TextInputHost behind maximized fg),
     slots right behind fg (z_after=fg) at an edge whose 1px strip is uncovered by fg — keeping 0 visible DWM
-    frame pixels on screen (8px invisible resize border sits off-screen) while Chromium stays VISIBLE."""
+    frame pixels on screen (8px invisible resize border sits off-screen) while Chromium stays VISIBLE.
+    Never promotes windows to HWND_TOPMOST (single-monitor maximized/fullscreen cases use OcclusionKeeper)."""
+    th = -h if h else 0
+    if _ghost_edge is _GHOST_EDGE_ORIG and _rect_covered is _RECT_COVERED_ORIG:
+        try:
+            hwnds = _top_hwnds()
+        except Exception:
+            hwnds = []
+        candidates = _ghost_candidates(w, h_px)
+        for px, py, strip in candidates:
+            if not _rect_covered(strip, target_hwnd=th, hwnds=hwnds):
+                return px, py, 1, True
+        fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
+        if fg and fg != h and _user_window(fg):
+            for px, py, strip in candidates:
+                if not _rect_covered(strip, target_hwnd=th, stop_after=fg, hwnds=hwnds):
+                    return px, py, fg, True
+        return candidates[0][0], candidates[0][1], 1, False
     vx0, _, _, _ = _virtual_bounds()
     gx, gy = _ghost_edge(w, h_px, skip_hwnd=h)
     edge_x = vx0 if gx < vx0 else gx
-    th = -h if h else 0
     if not _rect_covered((edge_x, gy, edge_x + 1, gy + h_px), target_hwnd=th):
         return gx, gy, 1, True
     fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
@@ -1001,14 +1821,60 @@ def _owned_offscreen(owner):
     """Top-level windows owned by `owner` that sit parked off-screen."""
     out = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    @_ENUM_PROC
     def cb(h, _):
         r = ctypes.wintypes.RECT()
         if h != owner and _u32.GetAncestor(h, 3) == owner and _u32.GetWindowRect(h, ctypes.byref(r)) and _is_parked_rect(r, h):
             out.append(h)
         return True
-    _u32.EnumWindows(cb, None)
+    _u32.EnumWindows(cb, 0)
     return out
+
+
+def _parked_far(h):
+    """True when window `h` sits at one of the far off-screen Ghost Mode slots, whichever session parked it."""
+    r = ctypes.wintypes.RECT()
+    if not h or not getattr(_u32, "GetWindowRect", lambda *a: 0)(h, ctypes.byref(r)):
+        return False
+    return -30000 < r.left <= -10000
+
+
+def _screen_area(rect):
+    """Work area of the monitor nearest to `rect`, else the whole virtual screen."""
+    near = getattr(_u32, "MonitorFromRect", None)
+    try:
+        area = _work_area(near and near(ctypes.byref(ctypes.wintypes.RECT(*rect)), 2))
+    except Exception:
+        area = None
+    return area or _virtual_bounds()
+
+
+def _on_screen(rect):
+    """Can the user see and grab a window at `rect`? A sliver at the edge of a monitor does not count."""
+    x0, y0, x1, y1 = rect
+    ax0, ay0, ax1, ay1 = _screen_area(rect)
+    return (min(x1, ax1) - max(x0, ax0) >= min(240, x1 - x0)
+            and min(y1, ay1) - max(y0, ay0) >= min(120, y1 - y0))
+
+
+def _sane_placement(wp):
+    """Make sure a saved placement brings the window back where the user can see it. A window minimized while it was
+    parked keeps an off-screen "normal" position, which Chromium clamps to a sliver on the left edge: saving that as
+    the original position left the user with a window they could not see. Changes and returns `wp`."""
+    n = wp.rcNorm
+    if _on_screen((n.left, n.top, n.right, n.bottom)):
+        return wp
+    ax0, ay0, ax1, ay1 = _screen_area((0, 0, 1, 1))  # primary monitor
+    aw, ah, w, h = ax1 - ax0, ay1 - ay0, n.right - n.left, n.bottom - n.top
+    if w >= aw * 0.8 and h >= ah * 0.8:  # as big as the screen: it was maximized
+        w, h = int(aw * 0.8), int(ah * 0.8)
+        wp.flags |= 2  # WPF_RESTORETOMAXIMIZED
+        if wp.showCmd == 1:
+            wp.showCmd = 3
+    w, h = min(w, aw), min(h, ah)
+    x, y = ax0 + (aw - w) // 2, ay0 + (ah - h) // 2
+    wp.rcNorm = ctypes.wintypes.RECT(x, y, x + w, y + h)
+    return wp
 
 
 # ---------- ghost journal: windows a killed winhands left off-screen get their place back ----------
@@ -1021,15 +1887,14 @@ def _ghost_file(pid=None):
 
 
 def _alive_pid(pid):
-    k = ctypes.windll.kernel32
-    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    h = _mk.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not h:
         return False
     try:
-        code = ctypes.c_ulong()
-        return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        code = _W.DWORD()
+        return bool(_mk.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
     finally:
-        k.CloseHandle(h)
+        _mk.CloseHandle(h)
 
 
 def _wp_row(wp):
@@ -1068,6 +1933,23 @@ class GhostBook(dict):
         return out
 
 
+def _journal_placement(h):
+    """Original placement of a window that another winhands session parked, from that session's journal, else None."""
+    P = ctypes.wintypes.POINT
+    try:
+        files = [f for f in _GHOST_DIR.glob("ghosts-*.json") if f != _ghost_file()]
+    except OSError:
+        return None
+    for f in files:
+        try:
+            v = json.loads(f.read_text(encoding="utf-8")).get(str(int(h)))
+            if v:
+                return _WP(ctypes.sizeof(_WP), v[0], v[1], P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
+        except (OSError, ValueError, AttributeError, IndexError, TypeError):
+            continue
+    return None
+
+
 def recover_ghosts():
     """Put back the windows that a dead winhands left parked off-screen at (-16000, 0), minimized where they were.
     A window the user already moved back on screen is left alone. Returns how many were restored."""
@@ -1093,8 +1975,9 @@ def recover_ghosts():
             P = ctypes.wintypes.POINT
             was_vis = v[1] in (1, 3)
             wp = _WP(ctypes.sizeof(_WP), v[0], 4 if was_vis else 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
+            _sane_placement(wp)
             for dlg in _owned_offscreen(h):  # its dialogs were parked too: on screen again when it is restored
-                _u32.SetWindowPos(dlg, 0, v[6] + 60, v[7] + 60, 0, 0, 0x0015)  # NOSIZE|NOZORDER|NOACTIVATE
+                _u32.SetWindowPos(dlg, 0, wp.rcNorm.left + 60, wp.rcNorm.top + 60, 0, 0, 0x0015)  # NOSIZE|NOZORDER|NOACTIVATE
             for dlg in _owned(h):
                 _restore_alpha(dlg)
             if not was_vis:
@@ -1103,10 +1986,10 @@ def recover_ghosts():
             if was_vis:
                 fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
                 after = fg if (fg and fg != h) else 1
-                if (v[0] & 2) or v[1] == 3:
+                if (wp.flags & 2) or v[1] == 3:
                     style = getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -16)
                     getattr(_u32, "SetWindowLongW", lambda *a: 0)(h, -16, style | 0x01000000)
-                _slot_behind(h, after, 0, 0, 0, 0, 0x0013 | (0x0020 if ((v[0] & 2) or v[1] == 3) else 0))
+                _slot_behind(h, after, 0, 0, 0, 0, 0x0013 | (0x0020 if ((wp.flags & 2) or v[1] == 3) else 0))
             try:
                 _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(0)), 4)   # animations back on
                 _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(0)), 4)  # uncloak if cloaked
@@ -1208,14 +2091,34 @@ class WindowLocks:
         except OSError:
             pass
 
-    def _remove_claim(self, h):
+    def _remove_claim(self, h, locked=False):
         f = self._file(h)
+
+        def _unlink_if_mine():
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                if int(data.get("pid", 0)) == os.getpid():
+                    f.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+
+        if locked:
+            _unlink_if_mine()
+            return
+        hm = _mk.CreateMutexW(None, False, f"{self._prefix}-hwnd-{int(h)}")
+        if not hm:
+            _unlink_if_mine()
+            return
+        acquired = False
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-            if int(data.get("pid", 0)) == os.getpid():
-                f.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
+            rc = _mk.WaitForSingleObject(hm, 0)
+            if rc in (0, 0x00000080):  # WAIT_OBJECT_0 | WAIT_ABANDONED: safe against concurrent acquirer
+                acquired = True
+                _unlink_if_mine()
+        finally:
+            if acquired:
+                _mk.ReleaseMutex(hm)
+            _mk.CloseHandle(hm)
 
     def acquire(self, h, stop=None, timeout=None):
         """Acquire exclusive cross-process execution lock for hwnd (re-entrant on the same thread)."""
@@ -1289,7 +2192,7 @@ class WindowLocks:
             for h, hm in mine:
                 self._held.pop(h, None)
                 if clear_claims:
-                    self._remove_claim(h)
+                    self._remove_claim(h, locked=True)
                     self._claimed.discard(h)
                 else:
                     self._write_claim(h, "idle")
@@ -1352,6 +2255,16 @@ SWITCHERS = SHELL_CLASSES | {"XamlExplorerHostIslandWindow", "MultitaskingViewFr
                              "ForegroundStaging", "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow"}
 
 
+PICK_IDLE = 1.5  # s: on a loaded PC the foreground event arrives well after the click that caused it
+
+
+def _is_switcher(h):
+    """The taskbar, its thumbnails or the task switcher (any window of the shell but a folder)."""
+    root = _u32.GetAncestor(h, 2) or h
+    cls = _class_name(root)
+    return cls in SWITCHERS or (cls not in ("CabinetWClass", "#32770") and _exe(_pid(root)).lower() == "explorer.exe")
+
+
 DEBUG_FOCUS = False  # trace every foreground event the guard sees
 _gil_users = [0, None]
 
@@ -1369,12 +2282,6 @@ def _fast_gil(on):
             sys.setswitchinterval(_gil_users[1])
 
 
-def _pid_of(h):
-    pid = ctypes.wintypes.DWORD()
-    _u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-    return pid.value
-
-
 class FocusGuard:
     """Safety net for "never take the user's screen". While winhands acts, a window of an app it drives that comes
     to the front without the user clicking it (an app activating itself, a UIA call, a dialog) hands the foreground
@@ -1388,14 +2295,69 @@ class FocusGuard:
         self.ready = threading.Event()
         self._proc = _WINEVENTPROC(self._event)
         self._min_proc = _WINEVENTPROC(self._min_event)
+        self._move_proc = _WINEVENTPROC(self._move_event)
         self.hk_vk, self._busy, self.block_f22 = 0, False, True
+        self._gil_held = False
         self.prev, self.target = 0, 0
         self._last_cursor = None
         self._cursor_moved = 0.0
         self._lbtn_t = 0.0
-        self.on_summon = None    # on_summon(hwnd): the user picked a parked window (server unparks it)
-        self.on_minimize = None  # on_minimize(hwnd): the user minimized a driven window (server ghosts it)
-        self.on_reveal = None    # on_reveal(hwnd): the user minimized/closed their covering window (reveal shielded ghosts)
+        self._alt_t = 0.0
+        self._kbd_switch_t = 0.0
+        self._user_min_t = 0.0     # when the user last minimized the window they had in front
+        self.done_grace = False    # True only during the short post-done() tail, NEVER between active steps
+        self.on_summon = None      # on_summon(hwnd): the user picked a parked window (server unparks it)
+        self.on_minimize = None    # on_minimize(hwnd): the user minimized a driven window (server ghosts it)
+        self.on_reveal = None      # on_reveal(hwnd): the user minimized/moved/closed covering window (reveal shielded ghosts)
+        self.on_background = None  # on_background(hwnd): user switched away from a driven Chromium window (keep awake)
+        self.on_visibility = None  # on_visibility(hwnd) or on_visibility(): foreground/minimize/movesize changed
+
+    def _notify_visibility(self, hwnd=0):
+        cb = self.on_visibility
+        if not cb:
+            return
+        try:
+            cb(hwnd)
+        except TypeError:
+            try:
+                cb()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _poll_switch_keys(self, now=None):
+        """Track recent keyboard window-switching chords (Alt+Tab, Alt+Esc, Win+Tab, Win+1..9).
+        Ignores Spanish AltGr (VK_RMENU) and non-switching Win shortcuts like Win+Shift+S / Win+V."""
+        gaks = getattr(_u32, "GetAsyncKeyState", None)
+        if not gaks:
+            return False
+        now = time.monotonic() if now is None else now
+        try:
+            ralt = bool(gaks(0xA5) & 0x8000)  # AltGr on non-US keyboards: never treat as Alt+Tab
+            shift = bool(gaks(0x10) & 0x8000)
+            win_s = (gaks(0x5B) & 0x8001) or (gaks(0x5C) & 0x8001)
+            win_down = bool((gaks(0x5B) & 0x8000) or (gaks(0x5C) & 0x8000))
+            win_sw = bool(win_s and not shift and (
+                (gaks(0x09) & 0x8001) or any(gaks(vk) & 0x8001 for vk in range(0x31, 0x3A))
+                or (win_down and not (gaks(0x53) & 0x8001) and not (gaks(0x56) & 0x8001) and not (gaks(0x44) & 0x8001))
+            ))
+            alt_s = 0 if ralt else (gaks(0xA4) or gaks(0x12))
+            alt_down = bool(alt_s & 0x8000)
+            alt_recent = bool(alt_s & 0x8001) or (now - self._alt_t < 0.4)
+            if alt_s & 0x8001:
+                self._alt_t = now
+            tab_esc = bool((gaks(0x09) & 0x8001) or (gaks(0x1B) & 0x8001))
+            if win_sw or (alt_recent and tab_esc) or (alt_down and (now - self._kbd_switch_t < 0.8)):
+                self._kbd_switch_t = now
+                return True
+        except Exception:
+            pass
+        return (now - self._kbd_switch_t) < 0.6
+
+    def _kbd_switched(self):
+        now = time.monotonic()
+        return self._poll_switch_keys(now)
 
     def _target_hwnd(self):
         d = self.desk() if callable(self.desk) else self.desk
@@ -1417,15 +2379,25 @@ class FocusGuard:
         fg = _u32.GetForegroundWindow() if fg is None else fg
         root = (_u32.GetAncestor(fg, 3) or fg) if fg else 0
         self.until = float("inf")
+        self.done_grace = False
         pt = _W.POINT()
         if getattr(_u32, "GetCursorPos", lambda *a: 0)(ctypes.byref(pt)):
             self._last_cursor = (pt.x, pt.y)
+        gaks = getattr(_u32, "GetAsyncKeyState", None)
+        if gaks:
+            for vk in (0x01, 0x5B, 0x5C, 0xA4, 0xA5, 0x12, 0x09, 0x1B, *range(0x31, 0x3A)):
+                try:
+                    gaks(vk)
+                except Exception:
+                    pass
         if root and root in self.hwnds:
             if self.user and _u32.IsWindow(self.user):
                 self._give_back(fg)
         else:
             self.user = fg if _user_window(fg) else 0
-        _fast_gil(True)
+        if not self._gil_held:
+            _fast_gil(True)
+            self._gil_held = True
         if (self.user or self.target) and not (self.thread and self.thread.is_alive()):
             self.ready.clear()
             self.thread = threading.Thread(target=self._loop, daemon=True, name="winhands-focus")
@@ -1434,13 +2406,16 @@ class FocusGuard:
         elif self.tid:
             _mu.PostThreadMessageW(self.tid, 0x0400, 0, 0)  # WM_USER: wake the loop so it starts polling
 
-    def disarm(self, grace=30.0):
+    def disarm(self, grace=30.0, done=False):
         """A run ended: keep watching while the agent thinks between steps (Chromium activates itself seconds
-        after the input that woke it). done() ends the task: then only a short tail."""
+        after the input that woke it). done() ends the task: then only a short tail (done=True)."""
         self.target = self._target_hwnd()
         self.hwnds |= self._driven()
+        self.done_grace = bool(done)
         self.until = time.monotonic() + grace
-        _fast_gil(False)
+        if self._gil_held:
+            _fast_gil(False)
+            self._gil_held = False
 
     def _event(self, hook, event, hwnd, id_object, id_child, tid, ms):
         if DEBUG_FOCUS:
@@ -1477,12 +2452,24 @@ class FocusGuard:
     def _min_event(self, hook, event, hwnd, id_object, id_child, tid, ms):
         """User minimized a window winhands is actively driving -> auto-park in Ghost Mode;
         user minimized their own covering front window -> reveal occlusion-shielded windows behind it."""
-        if not hwnd or id_object != 0 or id_child != 0 or time.monotonic() > self.until:
+        if not hwnd or id_object != 0 or id_child != 0:
             return
         d = self.desk() if callable(self.desk) else self.desk
         if d and getattr(d, "_is_internal_min", lambda _: False)(hwnd):
             return
-        if self.on_minimize and (hwnd in self._live_hwnds() or hwnd == self.target):
+        if (d and hwnd in (getattr(d, "ghosts", None) or ()) and hwnd == self.prev and self.on_summon
+                and inputs.user_idle() < PICK_IDLE and self._picked(0)):
+            # A parked window had the foreground off-screen, so its taskbar button minimized it: the user clicked it
+            # to see it, they cannot be minimizing a window that is not on their screen.
+            self._hand_over(hwnd, "user picked a parked window that had the foreground")
+            return
+        if hwnd == self.user:
+            self._user_min_t = time.monotonic()
+        if time.monotonic() > self.until:
+            return
+        self._notify_visibility(hwnd)
+        win_h = getattr(d, "_win_hwnd", 0) if d else 0
+        if self.on_minimize and (hwnd in self._live_hwnds() or hwnd == self.target or (win_h and hwnd == win_h)):
             self.hwnds.add(hwnd)
             if self.user == hwnd:
                 fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
@@ -1493,8 +2480,23 @@ class FocusGuard:
             except Exception:
                 pass
             return
-        if self.on_reveal and hwnd == self.user:
+        has_occ = bool(d and getattr(d, "_occluded_ghosts", None))
+        if self.on_reveal and (hwnd == self.user or has_occ):
             self.trace.append((round(time.monotonic(), 3), hwnd, "user minimized covering window -> reveal"))
+            try:
+                self.on_reveal(hwnd)
+            except Exception:
+                pass
+
+    def _move_event(self, hook, event, hwnd, id_object, id_child, tid, ms):
+        """User moved or resized a window (e.g. dragged/un-maximized their covering window to see Brave beside it)."""
+        if not hwnd or id_object != 0 or id_child != 0 or time.monotonic() > self.until:
+            return
+        self._notify_visibility(hwnd)
+        d = self.desk() if callable(self.desk) else self.desk
+        has_occ = bool(d and getattr(d, "_occluded_ghosts", None))
+        if self.on_reveal and (hwnd == self.user or (self.user and _u32.GetAncestor(hwnd, 3) == self.user) or has_occ):
+            self.trace.append((round(time.monotonic(), 3), hwnd, "user moved/resized window -> reveal"))
             try:
                 self.on_reveal(hwnd)
             except Exception:
@@ -1543,13 +2545,13 @@ class FocusGuard:
         """The window came up from the taskbar or the task switcher: the one in front just before was one of
         them, or the user actively moved/clicked the mouse on one (never merely resting the cursor over the
         taskbar while typing in another app)."""
-        if prev and _class_name(_u32.GetAncestor(prev, 2) or prev) in SWITCHERS:
+        if prev and _is_switcher(prev):
             return True
         pt = _W.POINT()
         if not _u32.GetCursorPos(ctypes.byref(pt)):
             return False
         under = _u32.WindowFromPoint(pt)
-        if not (under and _class_name(_u32.GetAncestor(under, 2) or under) in SWITCHERS):
+        if not (under and _is_switcher(under)):
             return False
         cur = (pt.x, pt.y)
         now = time.monotonic()
@@ -1569,10 +2571,73 @@ class FocusGuard:
                 pass
         return (now - self._cursor_moved < 1.5) or (now - self._lbtn_t < 1.5)
 
+    def _clicked_exposed(self, root, prev_user):
+        """True when the user clicked directly on an exposed (on-screen, non-ghosted) driven window whose cursor
+        lies OUTSIDE `prev_user`'s rect (e.g. user moved/un-maximized their front window aside to watch Brave)."""
+        pt = _W.POINT()
+        if not getattr(_u32, "GetCursorPos", lambda *a: 0)(ctypes.byref(pt)):
+            return False
+        if prev_user:
+            ur = ctypes.wintypes.RECT()
+            if getattr(_u32, "GetWindowRect", lambda *a: 0)(prev_user, ctypes.byref(ur)):
+                if ur.left <= pt.x < ur.right and ur.top <= pt.y < ur.bottom:
+                    return False  # cursor was inside the user's covering window: never treat as clicking behind it
+        under = getattr(_u32, "WindowFromPoint", lambda *a: 0)(pt)
+        if not under:
+            return False
+        under_root = _u32.GetAncestor(under, 3) or under
+        if under_root != root:
+            return False
+        now = time.monotonic()
+        gaks = getattr(_u32, "GetAsyncKeyState", None)
+        if gaks:
+            try:
+                if gaks(0x01) & 0x8001:
+                    self._lbtn_t = now
+                    return True
+            except Exception:
+                pass
+        return (now - self._lbtn_t) < 0.6
+
+    def _hand_over(self, root, why):
+        self.hwnds.discard(root)
+        self.user = root
+        self.trace.append((round(time.monotonic(), 3), root, why))
+        if self.on_summon:
+            self.on_summon(root)
+
+    def _picked_parked(self, h, prev):
+        """Root of the parked window the user just picked in the taskbar or the task switcher, else 0. Holds whatever
+        the guard thinks is in front (nothing, or a window the user minimized) and also once it rests: a parked window
+        that comes to the front unseen is no use to them."""
+        if not h or h == prev or inputs.consent or inputs.user_idle() >= PICK_IDLE:
+            return 0
+        root = _u32.GetAncestor(h, 3) or h
+        d = self.desk() if callable(self.desk) else self.desk
+        if not d or not (root in (getattr(d, "ghosts", None) or ())
+                         or (root in self._live_hwnds() and _parked_far(root))):
+            return 0
+        if time.monotonic() - self._user_min_t < 0.5:
+            return 0  # the user minimized their window and Windows activated the next one by itself
+        if self.user and not (_u32.IsWindow(self.user) and getattr(_u32, "IsWindowVisible", lambda _: 1)(self.user)):
+            return 0  # same when they closed it (from its taskbar thumbnail, say)
+        if h != root or _class_name(h) == "#32770":  # its dialog: only when the switcher itself handed over
+            return root if prev and _is_switcher(prev) else 0
+        return root if self._picked(prev) or self._kbd_switched() else 0
+
     def check(self, h):
         prev, self.prev = self.prev, h
         u = self.user
-        if not h or h == u or inputs.consent or time.monotonic() > self.until:
+        root = self._picked_parked(h, prev)
+        if root:
+            self._notify_visibility(h)
+            self._hand_over(root, "user picked a parked window")
+            return
+        if not h or time.monotonic() > self.until:
+            return
+        if h != prev:
+            self._notify_visibility(h)
+        if h == u or inputs.consent:
             return
         root = _u32.GetAncestor(h, 3) or h  # GA_ROOTOWNER: a dialog of the user's own window is theirs
         if not u:
@@ -1585,8 +2650,13 @@ class FocusGuard:
             return
         if not _u32.IsWindow(u) or getattr(_u32, "IsIconic", lambda _: 0)(u):
             # User closed or minimized their foreground window (e.g. minimized a game to watch Brave behind it)
-            self.hwnds.discard(root)
-            self.user = h if _user_window(h) else 0
+            d = self.desk() if callable(self.desk) else self.desk
+            if (root in (getattr(d, "ghosts", None) or ())
+                    and root not in (getattr(d, "_occluded_ghosts", None) or ())):
+                self.user = 0  # Windows activated a parked window that stays off-screen: not one the user looks at
+            else:
+                self.hwnds.discard(root)
+                self.user = h if _user_window(h) else 0
             if self.on_reveal:
                 try:
                     self.on_reveal(u)
@@ -1601,20 +2671,22 @@ class FocusGuard:
         # another pre-existing top-level window the user clicked (e.g. a second Brave window watching a video).
         d = self.desk() if callable(self.desk) else self.desk
         preexisting_user = not idle and _user_window(root) and root in (getattr(d, "before", None) or ())
-        same_pid = _pid_of(root) in {_pid_of(x) for x in hwnds}
-        mine = root in hwnds or (same_pid and not preexisting_user and (idle or (self.until == float("inf") and not self._picked(prev))))
+        same_pid = _pid(root) in {_pid(x) for x in hwnds}
+        kbd_sw = (not idle) and self._kbd_switched()
+        picked = self._picked(prev) if not idle else False
+        mine = root in hwnds or (same_pid and not preexisting_user and (idle or (self.until == float("inf") and not picked and not kbd_sw)))
         live_ghosts = (set(getattr(d, "ghosts", ()) or ()) | set(getattr(d, "detached", ()) or ())) if d else set()
         is_dlg = h != root or _class_name(h) == "#32770"
+        clicked_exposed = (not idle and not is_dlg and root not in live_ghosts and self._clicked_exposed(root, u))
+        post_done = getattr(self, "done_grace", False) or (
+            self.until != float("inf") and (self.until - time.monotonic()) <= 2.0 and not getattr(d, "win", None)
+        )
         if mine and root in hwnds and not idle and not is_dlg and (
-            self._picked(prev) or (self.until != float("inf") and root not in live_ghosts)
+            picked or kbd_sw or clicked_exposed or (post_done and root not in live_ghosts)
         ):
-            # the user clicked a parked window's taskbar button / Alt+Tab, or actively brought up a window
-            # after done() already released it from Ghost Mode: hand it over immediately and never fight them.
-            self.hwnds.discard(root)
-            self.user = root
-            self.trace.append((round(time.monotonic(), 3), h, "user picked a parked window"))
-            if self.on_summon:
-                self.on_summon(root)
+            # the user clicked a parked window's taskbar button, used Alt+Tab / Win+N / Alt+Esc, clicked directly
+            # on an exposed driven window beside their front window, or brought up a window after done(): hand over.
+            self._hand_over(root, "user picked a parked window")
             return
         if not mine and (not idle or self.until != float("inf")):
             # the user switched windows, or between steps an app of theirs came up by itself (a game that
@@ -1623,6 +2695,13 @@ class FocusGuard:
                 inputs.fake_active.discard(_u32.GetAncestor(prev, 2) or prev)
             if _user_window(h):
                 self.user = h
+                if self.on_background and d is not None:
+                    bg_h = getattr(d, "_win_hwnd", 0) or 0
+                    if bg_h and bg_h != root and _class_name(bg_h) == "Chrome_WidgetWin_1":
+                        try:
+                            self.on_background(bg_h)
+                        except Exception:
+                            pass
             self.trace.append((round(time.monotonic(), 3), h, "user"))
             return
         # an app winhands drives jumped up, or something came up during a step with nobody at the keyboard
@@ -1647,15 +2726,18 @@ class FocusGuard:
             _slot_behind(h, u, 0, 0, 0, 0, 0x0013)  # NOSIZE|NOMOVE|NOACTIVATE (never promotes to WS_EX_TOPMOST)
         if ok and h:
             inputs.fake_active.discard(_u32.GetAncestor(h, 2) or h)
+        if ok:
+            self._notify_visibility(u)
         ms = round((time.monotonic() - now) * 1000)
         self.trace.append((round(now, 3), h, f"given back in {ms} ms" if ok else f"give back FAILED ({ms} ms)"))
 
     def _loop(self):
         msg = ctypes.wintypes.MSG()
         _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
-        self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        self.tid = _mk.GetCurrentThreadId()
         hook = _mu.SetWinEventHook(0x0003, 0x0003, None, self._proc, 0, 0, 0x0000)  # FOREGROUND; OUTOFCONTEXT: our own calls count too
         min_hook = _mu.SetWinEventHook(0x0016, 0x0016, None, self._min_proc, 0, 0, 0x0000)  # EVENT_SYSTEM_MINIMIZESTART
+        move_hook = _mu.SetWinEventHook(0x000B, 0x000B, None, self._move_proc, 0, 0, 0x0000)  # EVENT_SYSTEM_MOVESIZEEND
         for vk in (0x87, 0x86, 0x84, 0x83, 0x82, 0x81, 0x80):  # F24, F23, F21..F17 (skip F22): supports multiple sessions
             if _u32.RegisterHotKey(None, 0x5A00 + vk, 0x4000, vk):  # MOD_NOREPEAT, thread hotkey
                 self.hk_vk = vk
@@ -1667,7 +2749,7 @@ class FocusGuard:
         if shell_win:
             _mu.RegisterShellHookWindow(shell_win)
         self.ready.set()
-        last, blocking = 0, False
+        last, blocking, last_occ_check = 0, False, 0.0
         try:
             while True:
                 armed = (bool(self.user) or bool(self._live_hwnds())) and time.monotonic() <= self.until
@@ -1681,7 +2763,8 @@ class FocusGuard:
                     else:
                         _u32.UnregisterHotKey(None, 0x5B85)
                         blocking = False
-                _u32.MsgWaitForMultipleObjects(0, None, False, 15 if armed else 0xFFFFFFFF, 0x04FF)  # QS_ALLINPUT
+                wait_ms = (15 if self.until == float("inf") else 50) if armed else 0xFFFFFFFF
+                _u32.MsgWaitForMultipleObjects(0, None, False, wait_ms, 0x04FF)  # QS_ALLINPUT
                 while _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # PM_REMOVE (also runs WinEvents)
                     if msg.message == 0x0012:  # WM_QUIT
                         return
@@ -1694,15 +2777,17 @@ class FocusGuard:
                     _u32.TranslateMessage(ctypes.byref(msg))
                     _u32.DispatchMessageW(ctypes.byref(msg))
                 if armed and not self._busy:
+                    now = time.monotonic()
                     pt = _W.POINT()
                     if _u32.GetCursorPos(ctypes.byref(pt)):
                         cur = (pt.x, pt.y)
                         if self._last_cursor is not None and cur != self._last_cursor:
-                            self._cursor_moved = time.monotonic()
+                            self._cursor_moved = now
                         self._last_cursor = cur
                     if getattr(_u32, "GetAsyncKeyState", lambda _: 0)(0x01) & 0x8000:
-                        self._lbtn_t = time.monotonic()
-                    fg = _u32.GetForegroundWindow()
+                        self._lbtn_t = now
+                    self._poll_switch_keys(now)
+                    fg = _u32.GetForegroundWindow() or 0
                     if fg != last:
                         last = fg
                         self._busy = True
@@ -1712,11 +2797,39 @@ class FocusGuard:
                             pass
                         finally:
                             self._busy = False
+                    if self.on_reveal and now - last_occ_check >= 0.15:
+                        last_occ_check = now
+                        d = self.desk() if callable(self.desk) else self.desk
+                        if d:
+                            glock = getattr(d, "_glock", None)
+                            if callable(glock):
+                                with glock():
+                                    occ_g = tuple(getattr(d, "_occluded_ghosts", ()) or ())
+                                    above_map = getattr(d, "_occluded_above", {}) or {}
+                                    pairs = [(gh, tuple(above_map.get(gh) or ())) for gh in occ_g]
+                            else:
+                                occ_g = tuple(getattr(d, "_occluded_ghosts", ()) or ())
+                                above_map = getattr(d, "_occluded_above", {}) or {}
+                                pairs = [(gh, tuple(above_map.get(gh) or ())) for gh in occ_g]
+                            for _gh, above in pairs:
+                                if above and any(
+                                    not getattr(_u32, "IsWindow", lambda _: 1)(x)
+                                    or not getattr(_u32, "IsWindowVisible", lambda _: 1)(x)
+                                    or getattr(_u32, "IsIconic", lambda _: 0)(x)
+                                    for x in above
+                                ):
+                                    try:
+                                        self.on_reveal(0)
+                                    except Exception:
+                                        pass
+                                    break
         finally:
             if hook:
                 _mu.UnhookWinEvent(hook)
             if min_hook:
                 _mu.UnhookWinEvent(min_hook)
+            if move_hook:
+                _mu.UnhookWinEvent(move_hook)
             if self.hk_vk:
                 _u32.UnregisterHotKey(None, 0x5A00 + self.hk_vk)
             if blocking:
@@ -1804,16 +2917,21 @@ class Desk:
         self._internal_min = {}  # hwnd -> monotonic deadline: minimizes done by winhands itself (ignored by on_minimize)
         self._occluded_ghosts = set()  # non-minimized Chromium windows temporarily occlusion-shielded at 1px edge
         self._occluded_rects = {}      # hwnd -> original on-screen (l, t, r, b) before occlusion-shielding
+        self._occluded_above = {}      # hwnd -> set of hwnds that were strictly above it when shielded
+        self._awake_bg = set()         # non-minimized covered Chromium windows kept awake in-place by OcclusionKeeper
         self._dialog_owners = {}       # modal dialog hwnd -> owner hwnd (restored when dialog closes)
         self._driven_hwnds = set()     # plain ints of background windows targeted during this task (hook-thread safe)
         self.parker = DialogParker(self._park_dialog, self._fade_new)
+        self.occlusion = OcclusionKeeper()
+        self.on_first_ghost = None     # lazy callback invoked once on the first real ghost park (e.g. start watchdog)
+        self._first_ghost_fired = False
         self.last_ghost_use = 0.0
         self.stop = lambda: None
         self.ct = dict(auto.ControlTypeNames)
         ia = _AutomationClient.instance().IUIAutomation
         cr, cr_g = ia.CreateCacheRequest(), ia.CreateCacheRequest()
         cr_s, cr_gs = ia.CreateCacheRequest(), ia.CreateCacheRequest()
-        for pid in (P_RID, P_RECT, P_PID, P_TYPE, P_NAME, P_FOCUS, P_ENABLED, P_CLASS, P_INVOKE,
+        for pid in (P_RID, P_RECT, P_TYPE, P_NAME, P_FOCUS, P_ENABLED, P_INVOKE,
                     P_EXPAND_OK, P_SCROLL_OK, P_SEL_OK, P_TOGGLE_OK, P_VALUE_OK, P_LEGACY_OK, P_VALUE,
                     P_READONLY, P_EXPAND, P_SELECTED, P_TOGGLE):
             cr.AddProperty(pid)
@@ -1900,19 +3018,96 @@ class Desk:
         locks = self.__dict__.get("locks")
         return locks.other_active(h) if (locks is not None and h) else None
 
-    # --- ghost mode (minimized windows & 100%-occluded Chromium windows kept active off-screen) ---
-    def ensure_ghost(self, h):
-        """Park minimized (IsIconic) windows OR 100%-occluded Chromium browser windows at an uncovered 1px
-        virtual-desktop edge (HWND_BOTTOM, SW_SHOWNOACTIVATE, DWM transitions disabled) so Chromium never enters
-        NativeWindowOcclusionTrackerWin's OCCLUDED/HIDDEN state (which blocks file pickers, freezes F5/OAuth
-        reloads on blank gray, and stalls React clicks) and DialogParker catches #32770 dialogs off-screen."""
-        if not h or not _u32.IsWindow(h):
+    # --- ghost mode (minimized windows & occluded Chromium windows kept active in background) ---
+    def has_bg_state(self):
+        """True while any window is parked in Ghost Mode, kept awake in-place, or OcclusionKeeper is active."""
+        occ = self.__dict__.get("occlusion")
+        return bool(self.ghosts or self.__dict__.get("_awake_bg") or (occ is not None and occ.active))
+
+    def keep_awake(self, h):
+        """Keep a non-minimized background Chromium browser live: if 100% covered, park off-screen via
+        ensure_ghost() (auto-restored when uncovered); if exposed on a side monitor, keep awake in place."""
+        if not h or not _u32.IsWindow(h) or _u32.IsIconic(h):
+            return False
+        if not (inputs.virtual and not inputs.consent
+                and _class_name(h) == "Chrome_WidgetWin_1"
+                and _exe(_pid(h)).lower() in BROWSERS
+                and h != getattr(_u32, "GetForegroundWindow", lambda: 0)()):
+            return False
+        if _is_occluded(h, ghost=False):
+            return self.ensure_ghost(h)
+        occ = self.__dict__.get("occlusion")
+        if occ is None:
             return False
         with self._glock():
+            if h in self.ghosts:
+                occ.poke()
+                self.last_ghost_use = time.monotonic()
+                return True
+            if not occ.acquire(pulse=True, follow_ms=80):
+                return False
+            self.__dict__.setdefault("_awake_bg", set()).add(h)
             self.last_ghost_use = time.monotonic()
+            if getattr(self, "parker", None):
+                self.parker.start()
+        return True
+
+    @staticmethod
+    def _offscreen_slot(h, w):
+        """Pick a non-overlapping off-screen X slot <= -16000 so concurrent sessions never stack ghosts."""
+        occupied = []
+        try:
+            r = ctypes.wintypes.RECT()
+            for x in _top_hwnds():
+                if x == h:
+                    continue
+                if getattr(_u32, "GetWindowRect", lambda *a: 0)(x, ctypes.byref(r)) and r.left <= -10000:
+                    occupied.append((r.left, r.right))
+        except Exception:
+            pass
+        span = max(800, w)
+        for gx in (-16000, -18400, -20800, -23200, -25600):
+            if not any(gx < ox1 and gx + span > ox0 for ox0, ox1 in occupied):
+                return gx
+        return -16000
+
+    def ensure_ghost(self, h):
+        """Keep minimized (IsIconic) windows and 100%-covered Chromium browsers active off-screen with
+        OcclusionKeeper:
+        - Covered (non-minimized) Chromium parks atomically off-screen at its own non-overlapping slot
+          (-16000 - k*2400, 0) via SetWindowPos (zero SW_SHOWNOACTIVATE flash, zero covering window, live
+          PrintWindow at 145 FPS) and snaps back to its exact original coordinates the instant the covering
+          window is moved, minimized, or closed (reveal_unoccluded).
+        - Minimized Chromium parks off-screen at (-16000 - k*2400, 0) preserving work-area/rcNorm size.
+        - Falls back to 1px uncovered edge-slot parking only when OcclusionKeeper is unavailable."""
+        if not h or not _u32.IsWindow(h):
+            return False
+        fire_first = None
+        with self._glock():
+            occ = self.__dict__.get("occlusion")
             if h in self.ghosts and not _u32.IsIconic(h):
+                self.last_ghost_use = time.monotonic()
+                if occ is not None and occ.active:
+                    occ.poke()
                 return True
             iconic = bool(_u32.IsIconic(h))
+            if not iconic and _parked_far(h) and (h in (self.__dict__.get("parked") or ())
+                                                  or getattr(_u32, "GetAncestor", lambda x, f: x)(h, 3) not in (0, h)):
+                return False  # a dialog moved off-screen along with its owner (GA_ROOTOWNER): it goes back with it
+            if not iconic and _parked_far(h):
+                # Another session parked it: share it, keeping its real position (that session may leave first)
+                wp0 = _journal_placement(h)
+                if wp0 is None:
+                    wp0 = _WP(ctypes.sizeof(_WP))
+                    _u32.GetWindowPlacement(h, ctypes.byref(wp0))
+                    wp0.showCmd = 2
+                if occ is not None:
+                    occ.acquire(pulse=False)
+                if getattr(self, "parker", None):
+                    self.parker.start()
+                self.ghosts[h] = _sane_placement(wp0)
+                self.last_ghost_use = time.monotonic()
+                return True
             occluded_browser = False
             if not iconic:
                 if (inputs.virtual and not inputs.consent
@@ -1923,67 +3118,124 @@ class Desk:
                     occluded_browser = True
                 else:
                     return False
+            else:
+                self.__dict__.get("_awake_bg", set()).discard(h)
+            self.last_ghost_use = time.monotonic()
+            occ_above = None
+            if occluded_browser:
+                try:
+                    ths = _top_hwnds()
+                    if h in ths:
+                        occ_above = set(ths[:ths.index(h)])
+                except Exception:
+                    pass
             is_chrome = _class_name(h).startswith("Chrome_WidgetWin_")
             wp0 = self.ghosts.get(h)
+            zoomed0 = bool(getattr(_u32, "IsZoomed", lambda _: 0)(h)) if occluded_browser else False
             if not isinstance(wp0, _WP):
                 wp0 = _WP(ctypes.sizeof(_WP))
                 _u32.GetWindowPlacement(h, ctypes.byref(wp0))
                 if occluded_browser:
-                    zoomed0 = bool(getattr(_u32, "IsZoomed", lambda _: 0)(h))
                     wp0.showCmd = 3 if zoomed0 else 1
                     if zoomed0:
                         wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
+                _sane_placement(wp0)
             r0 = ctypes.wintypes.RECT()
             have_r0 = occluded_browser and bool(getattr(_u32, "GetWindowRect", lambda *a: 0)(h, ctypes.byref(r0)))
             z_after = 1
+            used_occ = False
             if is_chrome:
                 _, _, vh = _virtual_edge()
                 vx0, vy0, vx1, vy1 = _virtual_bounds()
+                work = None
                 if occluded_browser and have_r0:
                     w = max(800, min(r0.right - r0.left, max(1920, vx1 - vx0)))
                     h_px = max(600, r0.bottom - r0.top)
                 else:
-                    w = max(1600, wp0.rcNorm.right - wp0.rcNorm.left)
-                    h_px = max(1000, wp0.rcNorm.bottom - wp0.rcNorm.top, vh - 40)
-                gx, gy, z_after, uncovered = _pick_ghost_slot(w, h_px, h=h)
-                if occluded_browser and not uncovered:
-                    return False  # every monitor edge is covered (e.g. fullscreen game): leave in place for _pulse_wake
+                    if wp0.flags & 2:
+                        mon_from = getattr(_u32, "MonitorFromRect", None)
+                        try:
+                            work = _work_area(mon_from and mon_from(ctypes.byref(wp0.rcNorm), 2))
+                        except Exception:
+                            work = None
+                    if work and work[2] - work[0] >= 800 and work[3] - work[1] >= 600:
+                        w, h_px = work[2] - work[0], work[3] - work[1]
+                    else:
+                        w = max(1600, wp0.rcNorm.right - wp0.rcNorm.left)
+                        h_px = max(1000, wp0.rcNorm.bottom - wp0.rcNorm.top, vh - 40)
+                if occ is not None and occ.acquire(pulse=False):
+                    gx, gy, z_after, uncovered, used_occ = self._offscreen_slot(h, w), 0, 1, True, True
+                    if not occluded_browser and not (work and work[2] - work[0] >= 800 and work[3] - work[1] >= 600):
+                        nw, nh = wp0.rcNorm.right - wp0.rcNorm.left, wp0.rcNorm.bottom - wp0.rcNorm.top
+                        if nw >= 800 and nh >= 600:
+                            w, h_px = nw, nh
+                else:
+                    gx, gy, z_after, uncovered = _pick_ghost_slot(w, h_px, h=h)
+                    if occluded_browser and not uncovered:
+                        return False  # every monitor edge is covered: leave in place for _pulse_wake
             else:
                 w = max(1600, wp0.rcNorm.right - wp0.rcNorm.left)
-                gx, gy = -16000, 0
+                gx, gy = self._offscreen_slot(h, w), 0
                 h_px = max(1000, wp0.rcNorm.bottom - wp0.rcNorm.top)
             if getattr(self, "parker", None):
                 self.parker.start()  # before the owner shows/acts: its dialogs fade & park off-screen
             if h not in self.ghosts:
                 self.ghosts[h] = wp0
             if occluded_browser:
+                self.__dict__.get("_awake_bg", set()).discard(h)
                 self.__dict__.setdefault("_occluded_ghosts", set()).add(h)
                 if have_r0:
                     self.__dict__.setdefault("_occluded_rects", {})[h] = (r0.left, r0.top, r0.right, r0.bottom)
+                if occ_above is not None:
+                    self.__dict__.setdefault("_occluded_above", {})[h] = occ_above
             try:
                 _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(1)), 4)   # DWMWA_TRANSITIONS_FORCEDISABLED
             except Exception:
                 pass
             if occluded_browser:
-                wp = _WP(ctypes.sizeof(_WP), 0, 4, wp0.ptMin, wp0.ptMax, ctypes.wintypes.RECT(gx, gy, gx + w, gy + h_px))
-                _u32.SetWindowPlacement(h, ctypes.byref(wp))                          # SW_SHOWNOACTIVATE to uncovered edge
-                if z_after == 1:
-                    _u32.SetWindowPos(h, 1, gx, gy, w, h_px, 0x0010)                  # HWND_BOTTOM | SWP_NOACTIVATE
+                if used_occ:
+                    # Atomic off-screen move behind HWND_BOTTOM (no SW_SHOWNOACTIVATE flash over covering window)
+                    if zoomed0:
+                        style = getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -16)
+                        getattr(_u32, "SetWindowLongW", lambda *a: 0)(h, -16, style & ~0x01000000)
+                    _u32.SetWindowPos(h, 1, gx, gy, w, h_px, 0x0010 | (0x0020 if zoomed0 else 0))
+                    inputs.fake_active.discard(h)
+                    occ.acquire(pulse=True, follow_ms=100)
+                    time.sleep(0.08)
                 else:
-                    _slot_behind(h, z_after, gx, gy, w, h_px, 0x0010)                 # behind fg (above full-screen host)
-                inputs.fake_active.discard(h)
-                time.sleep(0.08)  # let Chromium's NativeWindowOcclusionTrackerWin flip OCCLUDED -> VISIBLE
+                    wp = _WP(ctypes.sizeof(_WP), 0, 4, wp0.ptMin, wp0.ptMax, ctypes.wintypes.RECT(gx, gy, gx + w, gy + h_px))
+                    _u32.SetWindowPlacement(h, ctypes.byref(wp))                          # SW_SHOWNOACTIVATE to uncovered edge
+                    if z_after == 1:
+                        _u32.SetWindowPos(h, 1, gx, gy, w, h_px, 0x0010)                  # HWND_BOTTOM | SWP_NOACTIVATE
+                    else:
+                        _slot_behind(h, z_after, gx, gy, w, h_px, 0x0010)                 # behind fg (above full-screen host)
+                    inputs.fake_active.discard(h)
+                    time.sleep(0.08)  # let Chromium's NativeWindowOcclusionTrackerWin flip OCCLUDED -> VISIBLE
             else:
                 wp = _WP(ctypes.sizeof(_WP), 0, 7, wp0.ptMin, wp0.ptMax, ctypes.wintypes.RECT(gx, gy, gx + w, gy + h_px))
                 _u32.SetWindowPlacement(h, ctypes.byref(wp))                          # update rcNorm while SW_SHOWMINNOACTIVE
                 _u32.ShowWindow(h, 4)                                                 # SW_SHOWNOACTIVATE to (gx, gy)
                 if z_after == 1:
-                    _u32.SetWindowPos(h, 1, gx, gy, w, h_px, 0x0010)                  # HWND_BOTTOM | SWP_NOACTIVATE
+                    _u32.SetWindowPos(h, 1, gx, gy, w, h_px, 0x0010)
                 else:
                     _slot_behind(h, z_after, gx, gy, w, h_px, 0x0010)
                 inputs.fake_active.discard(h)
-                time.sleep(0.03)
-            return True
+                if used_occ:
+                    time.sleep(0.05)  # let Chromium re-register WinEvent hooks if all browser windows were iconic
+                    occ.acquire(pulse=True, follow_ms=100)
+                    time.sleep(0.06)
+                else:
+                    time.sleep(0.03)
+            cb = self.__dict__.get("on_first_ghost")
+            if cb and not self.__dict__.get("_first_ghost_fired"):
+                self._first_ghost_fired = True
+                fire_first = cb
+        if fire_first:
+            try:
+                fire_first()
+            except Exception:
+                pass
+        return True
 
     def unghost(self, h, minimize=True, activate=None):
         """Restore a ghost window to its exact original WINDOWPLACEMENT.
@@ -1992,27 +3244,36 @@ class Desk:
           placement behind the foreground window when minimize=True or activate=False (zero focus steal,
           never unexpectedly minimized); activated on screen when minimize=False and activate is not False."""
         with self._glock():
+            self.__dict__.get("_awake_bg", set()).discard(h)
             wp0 = self.ghosts.pop(h, None)
             was_occ = h in self.__dict__.get("_occluded_ghosts", ())
             if was_occ:
                 self._occluded_ghosts.discard(h)
             orig_rect = self.__dict__.get("_occluded_rects", {}).pop(h, None)
+            self.__dict__.get("_occluded_above", {}).pop(h, None)
             self._unpark(h)
             inputs.fake_active.discard(h)
-            if not self.ghosts and getattr(self, "parker", None):
-                self.parker.stop()
+            if not self.ghosts and not self.__dict__.get("_awake_bg"):
+                if getattr(self, "parker", None):
+                    self.parker.stop()
+                occ = self.__dict__.get("occlusion")
+                if occ is not None and occ.active:
+                    occ.release()
             if wp0 is None or not _u32.IsWindow(h):
                 return
             if not isinstance(wp0, _WP):
                 return
             if minimize and self._other_session(h):
                 return  # another live winhands session is actively using this window: do not restore/minimize under it
+            if minimize and getattr(_u32, "GetForegroundWindow", lambda: 0)() == h and self._seen(h):
+                return  # the user brought it back (through another session's guard) and is looking at it
             wp = _WP(ctypes.sizeof(_WP), wp0.flags, wp0.showCmd, wp0.ptMin, wp0.ptMax, wp0.rcNorm)
             if was_occ:
                 was_zoomed = bool((wp0.flags & 2) or wp0.showCmd == 3)
-                passive = minimize or (activate is False)
-                if passive:
-                    fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
+                fg = getattr(_u32, "GetForegroundWindow", lambda: 0)()
+                # minimize=True (done()/release_ghosts()) MUST ALWAYS slot behind the user's window, even if h
+                # momentarily stole focus; only reveal_unoccluded(minimize=False, activate=False) respects fg==h.
+                if minimize or (activate is False and fg != h):
                     after = fg if (fg and fg != h) else 1
                     if orig_rect:
                         ox0, oy0, ox1, oy1 = orig_rect
@@ -2036,6 +3297,7 @@ class Desk:
                                         break
                             except Exception:
                                 pass
+                    _slot_behind(h, after, 0, 0, 0, 0, 0x0013)  # place behind `after` BEFORE moving back on-screen
                     wp.showCmd = 4  # SW_SHOWNOACTIVATE
                     _u32.SetWindowPlacement(h, ctypes.byref(wp))
                     if was_zoomed:
@@ -2048,7 +3310,10 @@ class Desk:
                             _slot_behind(h, after, 0, 0, 0, 0, 0x0013 | 0x0020)
                     else:
                         _slot_behind(h, after, 0, 0, 0, 0, 0x0013)
+                    if fg and fg != h and getattr(_u32, "GetForegroundWindow", lambda: 0)() == h and _user_window(fg):
+                        _give_foreground(fg)
                 else:
+                    # Active summon OR Windows already gave foreground focus to `h`: restore cleanly without slotting behind.
                     wp.showCmd = 3 if was_zoomed else 9  # SW_SHOWMAXIMIZED else SW_RESTORE
                     _u32.SetWindowPlacement(h, ctypes.byref(wp))
             else:
@@ -2065,20 +3330,76 @@ class Desk:
             except Exception:
                 pass
 
+    @staticmethod
+    def _seen(h):
+        """True when window `h` is on the user's screen."""
+        r = ctypes.wintypes.RECT()
+        if not getattr(_u32, "GetWindowRect", lambda *a: 0)(h, ctypes.byref(r)) or _u32.IsIconic(h):
+            return False
+        return not _is_parked_rect(r, h) and _on_screen((r.left, r.top, r.right, r.bottom))
+
+    def show_on_screen(self, h):
+        """The user picked `h`: make sure it really is on their screen and in front, whoever parked it."""
+        seen = False
+        for wait in (0.0, 0.12, 0.25):  # a minimize or Chromium's own resize may still be on its way
+            time.sleep(wait)
+            if not _u32.IsWindow(h) or (seen and _u32.IsIconic(h)):
+                return False  # closed, or the user already minimized it again
+            if self._seen(h):
+                seen = True
+                continue
+            wp = _journal_placement(h)
+            if wp is None:
+                wp = _WP(ctypes.sizeof(_WP))
+                _u32.GetWindowPlacement(h, ctypes.byref(wp))
+            _sane_placement(wp)
+            wp.showCmd = 3 if (wp.flags & 2 or wp.showCmd == 3) else 9  # SW_SHOWMAXIMIZED else SW_RESTORE
+            _u32.SetWindowPlacement(h, ctypes.byref(wp))
+        if _u32.GetForegroundWindow() != h and inputs.user_idle() < 3:
+            _give_foreground(h)
+        return self._seen(h)
+
     def reveal_unoccluded(self, _hwnd=0):
-        """Called when the user minimizes/closes their covering front window: restore any occlusion-shielded
-        browser whose original screen rect is no longer 100% covered so the user can watch it work live."""
+        """Called when the user minimizes/moves/closes their covering front window: restore any occlusion-shielded
+        browser whose original screen rect is no longer 100% covered by the windows that were originally above it."""
         with self._glock():
+            above_map = self.__dict__.get("_occluded_above", {})
             for gh in list(self.__dict__.get("_occluded_ghosts", ())):
                 orig = self.__dict__.get("_occluded_rects", {}).get(gh)
-                if not orig or not _rect_covered(orig, target_hwnd=gh):
+                above = above_map.get(gh)
+                if orig:
+                    wp0 = getattr(self, "ghosts", {}).get(gh)
+                    zoomed = isinstance(wp0, _WP) and bool(wp0.flags & 2 or wp0.showCmd == 3)
+                    orig = _chromium_box(orig, zoomed)
+                if not orig:
+                    covered = False
+                elif above is not None:
+                    try:
+                        covered = _rect_covered(orig, only=above)
+                    except TypeError:
+                        covered = _rect_covered(orig, target_hwnd=gh)
+                else:
+                    covered = _rect_covered(orig, target_hwnd=gh)
+                if not covered:
                     self.unghost(gh, minimize=False, activate=False)
+                elif above is not None:
+                    # Prune closed/hidden/minimized windows so FocusGuard._loop never spin-fires on_reveal(0)
+                    above_map[gh] = {
+                        x for x in above
+                        if getattr(_u32, "IsWindow", lambda _: 1)(x)
+                        and getattr(_u32, "IsWindowVisible", lambda _: 1)(x)
+                        and not getattr(_u32, "IsIconic", lambda _: 0)(x)
+                    }
 
     def _fade_new(self, h):
-        """A window was just created: if a parked window owns it (a dialog on its way: Guardar como, a message box),
-        make it fully transparent until it is parked off-screen, so the user never sees a frame of it."""
+        """A window was just created: if a parked or background-driven window owns it (a dialog on its way: Guardar
+        como, a message box), make it fully transparent until it is parked off-screen, so the user never sees a frame."""
         owner = _u32.GetAncestor(h, 3)
-        if not owner or owner == h or owner not in self.ghosts:
+        in_ghost = owner in self.ghosts
+        in_bg = owner in self.__dict__.get("_awake_bg", ())
+        if not owner or owner == h or not (in_ghost or in_bg):
+            return
+        if in_bg and not in_ghost and owner == getattr(_u32, "GetForegroundWindow", lambda: 0)():
             return
         if _u32.GetAncestor(h, 1) != _u32.GetDesktopWindow():  # GA_PARENT: top-level windows only
             return
@@ -2097,7 +3418,7 @@ class Desk:
         _unfade_window(h)
 
     def _park_dialog(self, h):
-        """A window just showed: if it is a dialog of a parked window, move it off-screen next to its owner.
+        """A window just showed: if it is a dialog of a parked/background window, move it off-screen.
         Either way a window faded at creation is made visible again (off-screen if parked)."""
         try:
             self._park(h)
@@ -2106,8 +3427,12 @@ class Desk:
 
     def _park(self, h):
         owner = _u32.GetAncestor(h, 3)  # GA_ROOTOWNER: a confirm box owned by a file dialog counts too
-        if not owner or owner == h or owner not in self.ghosts:
+        in_ghost = owner in self.ghosts
+        in_bg = owner in self.__dict__.get("_awake_bg", ())
+        if not owner or owner == h or not (in_ghost or in_bg):
             return
+        if in_bg and not in_ghost and owner == getattr(_u32, "GetForegroundWindow", lambda: 0)():
+            return  # user brought the browser to the front: let its dialog show on screen
         if _class_name(h) != "#32770" and _u32.IsWindowEnabled(owner):
             return  # menus, tooltips, tool windows stay: only Win32 dialogs and windows that block their owner
         r, o = ctypes.wintypes.RECT(), ctypes.wintypes.RECT()
@@ -2117,12 +3442,16 @@ class Desk:
             return
         with self._park_lock:
             self.parked.setdefault(h, (owner, r.left, r.top))
-        if o.left >= _virtual_edge()[0] - 2:
-            try:
-                _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(1)), 4)
-            except Exception:
-                pass
-        _u32.SetWindowPos(h, 0, o.left + 60, o.top + 60, 0, 0, 0x0015)  # SWP_NOSIZE|NOZORDER|NOACTIVATE
+        if in_bg and not in_ghost:
+            tx, ty = -15940, 60  # owner is on-screen behind user's foreground window: park dialog completely off-screen
+        else:
+            if o.left >= _virtual_edge()[0] - 2:
+                try:
+                    _dwm.DwmSetWindowAttribute(h, 13, ctypes.byref(ctypes.c_int(1)), 4)
+                except Exception:
+                    pass
+            tx, ty = o.left + 60, o.top + 60
+        _u32.SetWindowPos(h, 0, tx, ty, 0, 0, 0x0015)  # SWP_NOSIZE|NOZORDER|NOACTIVATE
 
     def _unpark(self, owner):
         """Put the dialogs of `owner` back where Windows had placed them (the owner leaves the parking)."""
@@ -2141,62 +3470,123 @@ class Desk:
                 _u32.SetWindowPos(d, 0, x, y, 0, 0, 0x0015)
 
     def check_ghosts(self):
-        """Prune closed windows from ghosts."""
+        """Prune closed windows from ghosts, Registry, and per-window caches."""
         with self._glock():
+            awake = self.__dict__.get("_awake_bg")
+            had_bg = bool(self.ghosts or awake)
             for h in list(self.ghosts):
                 if not _u32.IsWindow(h):
                     self.ghosts.pop(h, None)
                     self.__dict__.get("_occluded_ghosts", set()).discard(h)
                     self.__dict__.get("_occluded_rects", {}).pop(h, None)
+                    self.__dict__.get("_occluded_above", {}).pop(h, None)
+            if awake:
+                for h in list(awake):
+                    if not _u32.IsWindow(h):
+                        awake.discard(h)
+            if had_bg and not self.ghosts and not awake:
+                if getattr(self, "parker", None):
+                    self.parker.stop()
+                occ = self.__dict__.get("occlusion")
+                if occ is not None and occ.active:
+                    occ.release()
+        reg = self.__dict__.get("reg")
+        flat = self.__dict__.get("flat")
+        last = self.__dict__.get("last")
+        canvas = self.__dict__.get("canvas")
+        dlg_owners = self.__dict__.get("_dialog_owners")
+        tracked = set()
+        if reg is not None:
+            tracked |= set(reg.current) | set(reg.snap)
+        for cache in (flat, last, canvas):
+            if isinstance(cache, dict):
+                tracked |= set(cache)
+        if isinstance(dlg_owners, dict):
+            tracked |= set(dlg_owners)
+        cur_win = self.__dict__.get("_win_hwnd", 0)
+        cur_alive = bool(cur_win and self._alive(self.win))
+        dead = [h for h in tracked if isinstance(h, int) and not (cur_alive and h == cur_win) and not _u32.IsWindow(h)]
+        if not dead:
+            return
+        for h in dead:
+            if reg is not None:
+                reg.drop(h)
+            if isinstance(flat, dict):
+                flat.pop(h, None)
+            if isinstance(last, dict):
+                last.pop(h, None)
+            if isinstance(canvas, dict):
+                canvas.pop(h, None)
+            if isinstance(dlg_owners, dict) and h in dlg_owners:
+                owner = dlg_owners[h]
+                if not (h == cur_win and owner and _u32.IsWindow(owner)):
+                    dlg_owners.pop(h, None)
+        if isinstance(dlg_owners, dict):
+            dead_set = set(dead)
+            for k in [k for k, v in dlg_owners.items() if v in dead_set]:
+                dlg_owners.pop(k, None)
 
     def release_idle(self, idle):
         """Parked windows stay parked between the steps of a task: re-minimizing and restoring a browser on every
         step made Chromium re-activate itself over the user's window. They go back once the agent has not used
         them for `idle` seconds (done() releases them at once)."""
         with self._glock():
-            if self.ghosts and time.monotonic() - self.last_ghost_use > idle:
+            if self.has_bg_state() and time.monotonic() - self.last_ghost_use > idle:
                 self.release_ghosts()
                 self.unlock_windows(clear_claims=True)
                 return True
             return False
 
     def release_ghosts(self):
-        """Restore all ghosted windows back to their original WINDOWPLACEMENT (minimized or behind foreground)."""
+        """Restore all ghosted windows back to their original WINDOWPLACEMENT and release OcclusionKeeper."""
         locks = self.__dict__.get("locks")
         skip = {h for h in list(inputs.fake_active) if self._other_session(h)} if locks is not None else ()
         inputs.release_page_focus(skip=skip, sync=locks is not None)
         self.__dict__.get("_driven_hwnds", set()).clear()
         with self._glock():
+            awake = self.__dict__.get("_awake_bg")
+            if awake:
+                for h in list(awake):
+                    awake.discard(h)
+                    self._unpark(h)
             for h in list(self.ghosts):
                 self.unghost(h, minimize=True)
+            if not self.ghosts and getattr(self, "parker", None):
+                self.parker.stop()
+            occ = self.__dict__.get("occlusion")
+            if occ is not None:
+                occ.release()
 
     def minimize(self, target=None):
         """Put a window into background Ghost Mode (minimized/invisible to the user, active for winhands)."""
         self.acted = True
         w = self.resolve(target)
         h = w.NativeWindowHandle
-        if h in self.__dict__.get("_occluded_ghosts", ()):
-            self._occluded_ghosts.discard(h)
-            self.__dict__.get("_occluded_rects", {}).pop(h, None)
-            wp0 = self.ghosts.get(h)
-            if isinstance(wp0, _WP):
-                wp0.showCmd = 2
-                self.ghosts[h] = wp0
-        if h not in self.ghosts:
-            if not _u32.IsIconic(h):
-                wp0 = _WP(ctypes.sizeof(_WP))
-                _u32.GetWindowPlacement(h, ctypes.byref(wp0))
-                if _u32.IsZoomed(h):
-                    wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
-                wp0.showCmd = 2     # SW_SHOWMINIMIZED
-                self.ghosts[h] = wp0
-                try:
-                    _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(1)), 4)
-                except Exception:
-                    pass
-                self._mark_internal_min(h)
-                _u32.ShowWindow(h, 6)  # SW_MINIMIZE: also hands foreground back to previous window
-            self.ensure_ghost(h)
+        with self._glock():
+            if h in self.__dict__.get("_occluded_ghosts", ()):
+                self._occluded_ghosts.discard(h)
+                self.__dict__.get("_occluded_rects", {}).pop(h, None)
+                self.__dict__.get("_occluded_above", {}).pop(h, None)
+                wp0 = self.ghosts.get(h)
+                if isinstance(wp0, _WP):
+                    wp0.showCmd = 2
+                    self.ghosts[h] = wp0
+            if h not in self.ghosts:
+                if not _u32.IsIconic(h):
+                    wp0 = _WP(ctypes.sizeof(_WP))
+                    _u32.GetWindowPlacement(h, ctypes.byref(wp0))
+                    if _u32.IsZoomed(h):
+                        wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
+                    wp0.showCmd = 2     # SW_SHOWMINIMIZED
+                    self.ghosts[h] = _sane_placement(wp0)
+                    try:
+                        _dwm.DwmSetWindowAttribute(h, 3, ctypes.byref(ctypes.c_int(1)), 4)
+                    except Exception:
+                        pass
+                    self._mark_internal_min(h)
+                    # SW_MINIMIZE hands the foreground to the next window; SW_SHOWMINNOACTIVE leaves the user's alone
+                    _u32.ShowWindow(h, 6 if getattr(_u32, "GetForegroundWindow", lambda: h)() == h else 7)
+                self.ensure_ghost(h)
         self.win = w
         return f'{w.Name} (minimized/background)'
 
@@ -2281,6 +3671,7 @@ class Desk:
         self._guard(w)
         self.lock_window(w.NativeWindowHandle)
         self.ensure_ghost(w.NativeWindowHandle)  # first: a minimized/occluded owner hides its dialogs until parked
+        redirected = False
         for _ in range(4):  # a modal dialog disables its owner: act on the dialog (pickers can nest a confirm box)
             if _u32.IsWindowEnabled(w.NativeWindowHandle):
                 break
@@ -2291,9 +3682,11 @@ class Desk:
             if getattr(self, "parker", None) and self.parker.running():
                 self._park_dialog(dlg)  # already showing when its owner was parked, or missed by the hook
             w = self.auto.ControlFromHandle(dlg)
-        self._guard(w)
-        self.lock_window(w.NativeWindowHandle)
-        self.ensure_ghost(w.NativeWindowHandle)
+            redirected = True
+        if redirected:
+            self._guard(w)
+            self.lock_window(w.NativeWindowHandle)
+            self.ensure_ghost(w.NativeWindowHandle)
         return w
 
     @staticmethod
@@ -2333,29 +3726,49 @@ class Desk:
                                    "ask the user, then run(..., confirm=True)")
 
     def windows(self):
-        """Top-level windows: hwnd, title, exe, bounds, state."""
+        """Top-level windows: hwnd, title, exe, bounds, state (pure Win32, zero COM calls)."""
         self.check_ghosts()
         fg, out = _u32.GetForegroundWindow(), []
-        for h, w in self._wins().items():
-            try:
-                nm = w.Name
+        occ = self.__dict__.get("_occluded_ghosts", ())
+        if "_wins" in self.__dict__:
+            rows = []
+            for h, w in self._wins().items():
+                try:
+                    nm = w.Name
+                    if not nm:
+                        continue
+                    r = w.BoundingRectangle
+                    rows.append((h, nm, (r.left, r.top, r.right, r.bottom)))
+                except Exception:
+                    continue
+        else:
+            rows = []
+            hidden = self.__dict__.get("hidden") or ()
+            r = ctypes.wintypes.RECT()
+            for h in _top_hwnds():
+                if h in hidden:
+                    continue
+                nm = _title(h)
                 if not nm:
                     continue
-                r = w.BoundingRectangle
-            except Exception:
-                continue
-            st = ("background (ghost)" if h in self.__dict__.get("_occluded_ghosts", ())
+                if not _u32.GetWindowRect(h, ctypes.byref(r)):
+                    continue
+                rows.append((h, nm, (r.left, r.top, r.right, r.bottom)))
+        for h, nm, (rl, rt, rr, rb) in rows:
+            st = ("background (ghost)" if h in occ
                   else "min (ghost)" if h in self.ghosts else "min" if _u32.IsIconic(h)
                   else "max" if _u32.IsZoomed(h) else "normal")
             other = self._other_session(h)
             peer = (f' [{"busy" if other["state"] == "busy" else "in use by"} pid={other["pid"]}]' if other else "")
             out.append(f'hwnd={h} "{_clip(nm)}" exe={_exe(_pid(h))} '
-                       f'[{r.left},{r.top},{r.right},{r.bottom}] {st}{" foreground" if h == fg else ""}{peer}')
+                       f'[{rl},{rt},{rr},{rb}] {st}{" foreground" if h == fg else ""}{peer}')
         return "\n".join(out)
 
     def mark(self):
         self.acted = False
+        self._run_consent = bool(inputs.consent)
         self.before = set(_top_hwnds()) - self.hidden
+        self._seen_at_mark = frozenset(self.before)
 
     def _popups(self, w):
         """Owned dialogs and same-process menus shown as separate top-level windows (fast Win32 filter)."""
@@ -2378,7 +3791,11 @@ class Desk:
         return v if isinstance(v, (bool, int, float, str, tuple)) else default
 
     def _node(self, e):
-        r = e.CachedBoundingRectangle
+        try:
+            r = e.CachedBoundingRectangle
+            rect = (r.left, r.top, r.right, r.bottom)
+        except Exception:
+            rect = (0, 0, 0, 0)
         v = lambda pid, d=None: self._v(e, pid, d)
         exp_ok, tog_ok, sel_ok = bool(v(P_EXPAND_OK, False)), bool(v(P_TOGGLE_OK, False)), bool(v(P_SEL_OK, False))
         exp = v(P_EXPAND) if exp_ok else None
@@ -2386,24 +3803,53 @@ class Desk:
         sel = v(P_SELECTED) if sel_ok else None
         val = v(P_VALUE, "") if v(P_VALUE_OK, False) else ""
         rid = v(P_RID, None)
+        try:
+            ct_id = e.CachedControlType
+        except Exception:
+            ct_id = v(P_TYPE, 0)
+        try:
+            name = e.CachedName or ""
+        except Exception:
+            name = str(v(P_NAME, "") or "")
+        try:
+            focused = bool(e.CachedHasKeyboardFocus)
+        except Exception:
+            focused = bool(v(P_FOCUS, False))
+        try:
+            enabled = bool(e.CachedIsEnabled)
+        except Exception:
+            enabled = bool(v(P_ENABLED, True))
         return {"rid": tuple(rid) if rid else (id(e),),
-                "role": role_name(self.ct.get(e.CachedControlType, "CustomControl")),
-                "name": e.CachedName or "", "value": str(val or ""),
-                "rect": (r.left, r.top, r.right, r.bottom), "focused": bool(e.CachedHasKeyboardFocus),
-                "enabled": bool(e.CachedIsEnabled), "selected": bool(sel) if sel is not None else None,
+                "role": role_name(self.ct.get(ct_id, "CustomControl")),
+                "name": name, "value": str(val or ""),
+                "rect": rect, "focused": focused,
+                "enabled": enabled, "selected": bool(sel) if sel is not None else None,
                 "checked": {0: "off", 1: "on", 2: "mixed"}.get(tog),
                 "expanded": {0: False, 1: True, 2: True}.get(exp),
                 "settable": bool(v(P_VALUE_OK, False)) and not v(P_READONLY, True),
                 "scrollable": bool(v(P_SCROLL_OK, False)), "invoke": bool(v(P_INVOKE, False)),
                 "sel_ok": sel_ok, "toggle_ok": tog_ok, "expand_ok": exp_ok,
                 "legacy": bool(v(P_LEGACY_OK, False)),
-                "cls": e.CachedClassName or "", "el": e, "children": []}
+                "el": e, "children": []}
 
     def _walk(self, e):
         n = self._node(e)
-        kids = e.GetCachedChildren()
+        try:
+            kids = e.GetCachedChildren()
+        except Exception as err:
+            if type(err).__name__ == "COMError":
+                return n
+            raise
         if kids:
-            n["children"] = [self._walk(kids.GetElement(i)) for i in range(kids.Length)]
+            out = []
+            for i in range(kids.Length):
+                try:
+                    out.append(self._walk(kids.GetElement(i)))
+                except Exception as err:
+                    if type(err).__name__ == "COMError":
+                        continue
+                    raise
+            n["children"] = out
         return n
 
     def _walk_resilient(self, e, step_cr, deadline, budget, depth=0):
@@ -2432,7 +3878,8 @@ class Desk:
         return n
 
     def _tree(self, w, ghost=False):
-        use_g = ghost or w.NativeWindowHandle in self.ghosts
+        h = w.NativeWindowHandle
+        use_g = ghost or h in self.ghosts or h in self.__dict__.get("_awake_bg", ())
         cr = getattr(self, "cr_ghost", self.cr) if use_g else self.cr
         try:
             raw = self._walk(w.Element.BuildUpdatedCache(cr))
@@ -2460,25 +3907,52 @@ class Desk:
         g = h in self.ghosts
         main = self._tree(w, g)
         if self._wake_page(h, main):
-            for _ in range(4):
-                time.sleep(0.15)
+            for delay in (0.05, 0.08, 0.12, 0.15):
+                time.sleep(delay)
                 main = self._tree(w, g)
                 if not _needs_wake(main):
                     break
+            if _needs_wake(main) and not g and h in self.__dict__.get("_awake_bg", ()):
+                # OOPIF UIA still collapsed after OcclusionKeeper cycle: run one non-topmost edge-peek / frame flush
+                self._pulse_wake(h, hold=0.24, allow_occ=False)
+                for delay in (0.06, 0.10):
+                    time.sleep(delay)
+                    main = self._tree(w, g)
+                    if not _needs_wake(main):
+                        break
             if _needs_wake(main):
                 # Still blank (e.g. OAuth popup / slow SPA still loading over network): allow future wake after cooldown
                 self.__dict__.get("woken", {}).pop((h, _title(h)), None)
         else:
             dirty = self.__dict__.get("_occ_dirty")
-            if dirty and h in dirty and _class_name(h) == "Chrome_WidgetWin_1" and _is_occluded(h, ghost=g):
-                dirty.discard(h)
-                self._pulse_wake(h)
-                time.sleep(0.18)
-                main = self._tree(w, g)
+            if dirty and h in dirty and _class_name(h) == "Chrome_WidgetWin_1":
+                occ = self.__dict__.get("occlusion")
+                if occ is not None and occ.active and (g or h in self.__dict__.get("_awake_bg", ())):
+                    dirty.discard(h)
+                    if hasattr(occ, "cycle"):
+                        if occ.cycle(gap_ms=45, follow_ms=100) is not False:
+                            time.sleep(0.09)
+                            main = self._tree(w, g)
+                    else:
+                        occ.poke()
+                elif _is_occluded(h, ghost=g):
+                    dirty.discard(h)
+                    self._pulse_wake(h)
+                    for delay in (0.04, 0.06, 0.08):
+                        time.sleep(delay)
+                        main = self._tree(w, g)
+                        if not _needs_wake(main):
+                            break
         trees = [main] + [self._tree(p, g) for p in self._popups(w)]
         for t in trees:
             self._annotate_clip(t)
-        flat = [n for t in trees for n in flatten(t)]
+        flat = [n for t in trees for n in all_nodes(t)]
+        if _class_name(h) == "Chrome_WidgetWin_1":
+            docs = _top_docs(main)
+            if docs:  # the browser's own buttons ("Cerrar", "Volver") must not pass for the page's
+                page = {id(n) for doc in docs for n in all_nodes(doc)}
+                for n in all_nodes(main):
+                    n["frame"] = id(n) not in page
         wo = (main["rect"][0], main["rect"][1])
         for n in flat:
             n["win_origin"] = wo
@@ -2502,7 +3976,7 @@ class Desk:
                 my_clip = (max(clip_y[0], r[1]), min(clip_y[1], r[3])) if clip_y else (r[1], r[3])
         if my_clip and my_clip[1] > my_clip[0]:
             node["clip_y"] = my_clip
-        for ch in node.get("children", ()):
+        for ch in (*node.get("children", ()), *node.get("inner", ()), *node.get("overflow", ())):
             cls._annotate_clip(ch, my_clip)
 
     def _reset_wake(self, h=None):
@@ -2519,22 +3993,42 @@ class Desk:
             woken.pop(k, None)
 
     def ensure_ready(self, h):
-        """Prepare a window for PrintWindow / OCR: ghost-parks minimized windows and flushes dirty
-        100%-occluded Chromium windows via zero-steal edge peek so screenshots never return stale frames."""
+        """Prepare a window for PrintWindow / OCR: keeps background/minimized windows awake and flushes dirty
+        occluded Chromium windows so screenshots never return stale frames."""
         self.lock_window(h)
         res = self.ensure_ghost(h)
         dirty = self.__dict__.get("_occ_dirty")
-        if dirty and h in dirty and _class_name(h) == "Chrome_WidgetWin_1" and _is_occluded(h, ghost=h in self.ghosts):
-            dirty.discard(h)
-            self._pulse_wake(h)
-            time.sleep(0.06)
+        if dirty and h in dirty and _class_name(h) == "Chrome_WidgetWin_1":
+            occ = self.__dict__.get("occlusion")
+            if occ is not None and occ.active and (h in self.ghosts or h in self.__dict__.get("_awake_bg", ())):
+                dirty.discard(h)
+                if hasattr(occ, "cycle"):
+                    if occ.cycle(gap_ms=45, follow_ms=100) is not False:
+                        time.sleep(0.09)
+                else:
+                    occ.poke()
+            elif _is_occluded(h, ghost=h in self.ghosts):
+                dirty.discard(h)
+                self._pulse_wake(h)
+                time.sleep(0.06)
         return res
 
-    def _pulse_wake(self, h, hold=0.24):
-        """Zero-focus-steal visibility pulse behind the covering window to force an occluded Chromium window
-        to flush its Blink/OOPIF UIA tree. Prefers a brief uncovered 1px virtual-edge peek via SetWindowPos
-        (never minimizes, keeps WS_MAXIMIZE, zero focus steal/rescues); falls back to SW_SHOWMINNOACTIVE /
-        SW_SHOWNOACTIVATE only when every monitor edge is covered by fullscreen windows."""
+    def _pulse_wake(self, h, hold=0.24, allow_occ=True):
+        """Zero-focus-steal visibility wake to flush an occluded Chromium window's Blink/OOPIF UIA tree.
+        Prefers OcclusionKeeper (cycle HIDE->SHOW if already awake, else acquire SHOW: zero window movement).
+        Falls back to 1px virtual-edge peek (or in-place SWP_FRAMECHANGED when OcclusionKeeper is active on a
+        single monitor) and min/restore only when OcclusionKeeper is absent."""
+        occ = self.__dict__.get("occlusion")
+        if allow_occ and occ is not None:
+            if occ.active and hasattr(occ, "cycle"):
+                if occ.cycle(gap_ms=45, follow_ms=100):
+                    self.last_ghost_use = time.monotonic()
+                    time.sleep(max(0.08, min(hold, 0.16)))
+                    return
+            elif occ.acquire(pulse=True, follow_ms=80):
+                self.last_ghost_use = time.monotonic()
+                time.sleep(min(hold, 0.12))
+                return
         if h in self.ghosts:
             r0 = ctypes.wintypes.RECT()
             if getattr(_u32, "GetWindowRect", lambda *a: 0)(h, ctypes.byref(r0)) and r0.right > r0.left and r0.bottom > r0.top:
@@ -2547,11 +4041,12 @@ class Desk:
                     nx = gx - 1 if gx >= vx0 else gx + 1
                     if z_after == 1:
                         _u32.SetWindowPos(h, 1, nx, gy, w, hp, 0x0010)
-                        time.sleep(min(hold, 0.12))
-                        _u32.SetWindowPos(h, 1, gx, gy, w, hp, 0x0010)
                     else:
                         _slot_behind(h, z_after, nx, gy, w, hp, 0x0010)
-                        time.sleep(min(hold, 0.12))
+                    time.sleep(min(hold, 0.12))
+                    if z_after == 1:
+                        _u32.SetWindowPos(h, 1, gx, gy, w, hp, 0x0010)
+                    else:
                         _slot_behind(h, z_after, gx, gy, w, hp, 0x0010)
                 else:
                     if z_after == 1:
@@ -2595,12 +4090,19 @@ class Desk:
                 if uncovered:
                     # Pure SetWindowPos edge peek: keeps WS_MAXIMIZE, never minimizes, 0 focus steals, flushes OOPIF UIA
                     if z_after == 1:
-                        _u32.SetWindowPos(h, 1, gx, gy, w, hp, 0x0010)          # HWND_BOTTOM | SWP_NOACTIVATE
+                        _u32.SetWindowPos(h, 1, gx, gy, w, hp, 0x0010)
                     else:
                         _slot_behind(h, z_after, gx, gy, w, hp, 0x0010)
                     time.sleep(hold)
                     _slot_behind(h, after, r0.left, r0.top, w, hp, 0x0010)      # right back behind covering window
                     return
+            if occ is not None and occ.active:
+                # Single-monitor fully covered with OcclusionKeeper active: nudge frame in-place without minimizing
+                _u32.SetWindowPos(h, 0, 0, 0, 0, 0, 0x0037)  # NOSIZE|NOMOVE|NOZORDER|NOACTIVATE|FRAMECHANGED
+                if hasattr(occ, "cycle"):
+                    occ.cycle(gap_ms=45, follow_ms=100)
+                time.sleep(0.10)
+                return
             # Fallback when every monitor edge is 100% fullscreen-covered: focus-preserving min/restore behind `after`
             wp0 = _WP(ctypes.sizeof(_WP))
             _u32.GetWindowPlacement(h, ctypes.byref(wp0))
@@ -2609,13 +4111,19 @@ class Desk:
             _u32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE
             wp_clean = _WP(ctypes.sizeof(_WP), 0, 7, wp0.ptMin, wp0.ptMax, wp0.rcNorm)
             _u32.SetWindowPlacement(h, ctypes.byref(wp_clean))
-            _u32.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
+            _slot_behind(h, after, 0, 0, 0, 0, 0x0013)  # place behind `after` before restoring
+            _u32.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE (preserves wp0.rcNorm)
             if zoomed0:
                 style = _u32.GetWindowLongW(h, -16)
                 _u32.SetWindowLongW(h, -16, style | 0x01000000)
-                _slot_behind(h, after, r0.left, r0.top, w, hp, 0x0010 | 0x0020)
-            else:
+                if w > 0 and hp > 0:
+                    _slot_behind(h, after, r0.left, r0.top, w, hp, 0x0010 | 0x0020)
+                else:
+                    _slot_behind(h, after, 0, 0, 0, 0, 0x0013 | 0x0020)
+            elif w > 0 and hp > 0:
                 _slot_behind(h, after, r0.left, r0.top, w, hp, 0x0010)
+            else:
+                _slot_behind(h, after, 0, 0, 0, 0, 0x0013)
             inputs.fake_active.discard(h)
         finally:
             try:
@@ -2650,23 +4158,26 @@ class Desk:
         self.win = w
         h = w.NativeWindowHandle
         trees, flat = self._snap(w)
-        lines = self.reg.lines(flat)
+        lines = self.reg.lines([n for n in flat if not n.get("offlist")])
         exe = _exe(_pid(h))
         r = trees[0]["rect"]
-        g_tag = (" (background)" if h in self.__dict__.get("_occluded_ghosts", ())
+        g_tag = (" (background)" if (h in self.__dict__.get("_occluded_ghosts", ()) or h in self.__dict__.get("_awake_bg", ()))
                  else " (minimized/background)" if h in self.ghosts else "")
         head = f'window "{_clip(w.Name or "")}" hwnd={h} exe={exe} [{r[0]},{r[1]},{r[2]},{r[3]}]{g_tag}'
-        canvas = self.canvas[h] = canvas_like(flatten(trees[0]), r)
+        canvas = self.canvas[h] = canvas_like(flat if len(trees) == 1 else flatten(trees[0]), r)
+        whole = None
         if mode == "diff" and h in self.last:
             body = diff(self.last[h], lines)
         else:
             trim = exe.lower() in BROWSERS
             body = "\n".join(render(trim_browser_chrome(t) if trim else t, self.reg) if i == 0
                              else "popup:\n" + render(t, self.reg, 1) for i, t in enumerate(trees))
-            body = cap_lines(body, SHOW_LINES)
+            whole = body
+            body = cap_lines(body, SHOW_LINES, "find(), or observe(quiet=True) inside run(), for all")
             focused = next((self.reg.id_of(n) for n in flat if n["focused"]), None)
             if focused:
                 body += f"\nfocused: {focused}"
+                whole += f"\nfocused: {focused}"
         self.last[h] = lines
         locks = self.__dict__.get("locks")
         notice = locks.pop_notice(h) if locks is not None else None
@@ -2677,10 +4188,47 @@ class Desk:
         self.__dict__["_fresh_obs"] = (h, head)
         if isinstance(self.__dict__.get("before"), set):
             self.before.add(h)
-        return {"text": head + "\n" + body, "canvas": canvas, "hwnd": h, "rect": r, "exe": exe}
+        text = head + "\n" + body
+        return {"text": text, "full": text if whole is None else head + "\n" + whole, "canvas": canvas, "hwnd": h,
+                "rect": r, "exe": exe}
+
+    def _not_ours(self, nh, cur_h):
+        """A window that appeared while we work on cur_h but must not become the target by itself: claimed by
+        another session, owned by another window, or one more top-level window of the same browser (the user and
+        every session share one browser process, so nothing tells who opened it)."""
+        if not inputs.virtual or inputs.consent or self.__dict__.get("_run_consent"):
+            return False
+        if self._claimed(nh):
+            return True
+        own = getattr(_u32, "GetWindow", lambda *a: 0)(nh, 4) or 0
+        root = _u32.GetAncestor(nh, 3) or 0
+        if own or (root and root != nh):
+            return cur_h not in (own, root)
+        return _class_name(cur_h).startswith("Chrome_WidgetWin_") and _pid(nh) == _pid(cur_h)
+
+    def _claimed(self, h):
+        locks = self.__dict__.get("locks")
+        return bool(locks is not None and locks.other_active(h))
+
+    def _skipped_windows(self):
+        """Note about new windows that were not made the target, so the agent can pick one on purpose."""
+        try:
+            cur = self.win.NativeWindowHandle if self.win is not None else 0
+            seen = self.__dict__.get("_seen_at_mark") or ()
+            new = [h for h in _top_hwnds() if h != cur and h not in seen and h not in self.hidden and _title(h)
+                   and cur and _pid(h) == _pid(cur) and self._not_ours(h, cur) and not self._claimed(h)
+                   and not (getattr(_u32, "GetWindow", lambda *a: 0)(h, 4) or 0)]
+        except Exception:
+            return ""
+        return "".join(f'\nnew window, not the target: hwnd={h} "{_clip(_title(h))}" (observe({h}) only if your '
+                       "action opened it)" for h in new[:3])
 
     def after_action(self):
         """Validate step: full tree of a new unrelated window, else diff of the target (+popups)."""
+        note = self._skipped_windows() if self.acted else ""
+        return self._after_action() + note
+
+    def _after_action(self):
         self.check_ghosts()
         try:
             if not self.acted:
@@ -2689,7 +4237,7 @@ class Desk:
                     self.done_flag = False
                 if self._alive(self.win):
                     h = self.win.NativeWindowHandle
-                    g_tag = (" (background)" if h in self.__dict__.get("_occluded_ghosts", ())
+                    g_tag = (" (background)" if (h in self.__dict__.get("_occluded_ghosts", ()) or h in self.__dict__.get("_awake_bg", ()))
                              else " (minimized/background)" if h in self.ghosts else "")
                     return f'window "{_clip(self.win.Name or "")}" hwnd={h}{g_tag} (no UI action)'
                 return "(no UI action)"
@@ -2701,6 +4249,33 @@ class Desk:
                 time.sleep(0.03 if fast else 0.05)
             cur_hwnds = [h for h in _top_hwnds() if h not in self.hidden and (_title(h) or _modal(h))]
             new_hwnds = [h for h in cur_hwnds if h not in self.before]
+            if new_hwnds and alive and inputs.virtual and not (inputs.consent or self.__dict__.get("_run_consent")):
+                # In background mode the user is actively using other apps (or another window of the same Chrome PID):
+                # ignore unrelated processes, popups owned by OTHER windows of the same PID (e.g. "Editar marcador"),
+                # and non-modal browser flyouts (downloads/translate) so they NEVER hijack self.win.
+                cur_h = self.win.NativeWindowHandle
+                cur_pid = _pid(cur_h)
+                fg_cur = getattr(_u32, "GetForegroundWindow", lambda: 0)()
+                fg_same_pid = bool(fg_cur and fg_cur != cur_h and cur_pid and _pid(fg_cur) == cur_pid)
+                related = []
+                for nh in new_hwnds:
+                    anc = _u32.GetAncestor(nh, 3) or 0
+                    own = getattr(_u32, "GetWindow", lambda *a: 0)(nh, 4) or 0
+                    owner = own or (anc if anc != nh else 0)
+                    if owner == cur_h:
+                        if _modal(nh) or _class_name(nh) == "#32770":
+                            related.append(nh)
+                        elif isinstance(self.__dict__.get("before"), set):
+                            self.before.add(nh)
+                    elif owner and owner != cur_h:
+                        if isinstance(self.__dict__.get("before"), set):
+                            self.before.add(nh)
+                    elif cur_pid and _pid(nh) == cur_pid and not fg_same_pid and not self._not_ours(nh, cur_h):
+                        related.append(nh)
+                    elif isinstance(self.__dict__.get("before"), set):
+                        self.before.add(nh)
+                new_hwnds = related
+            new_hwnds = [h for h in new_hwnds if not self._claimed(h)]  # another session is working there
             new = [w for h in new_hwnds if (w := self.auto.ControlFromHandle(h))]
             if new and alive:
                 owned = [w for w in new if _u32.GetAncestor(w.NativeWindowHandle, 3) == self.win.NativeWindowHandle
@@ -2728,6 +4303,7 @@ class Desk:
                 return f"{fresh[1]} (already observed in run)"
             return self.observe(mode="diff")["text"]
         finally:
+            self._run_consent = False
             if getattr(self, "done_flag", False):
                 self.release_ghosts()
             self.done_flag = False
@@ -2768,10 +4344,11 @@ class Desk:
         except Exception:
             return None
 
-    def _checked(self, i, need_rect=False):
+    def _checked(self, i, need_rect=False, allow_container_rename=False):
         rec = self._rec(i)
         live = self._live(rec)
-        why = stale_reason(rec, live, need_rect)
+        check_name = not (allow_container_rename and rec.get("role") in (CONTAINERS | {"document"}))
+        why = stale_reason(rec, live, need_rect, check_name=check_name)
         if why:
             raise StaleTarget(f"id {i} {why}; observe again")
         return rec, live
@@ -2782,7 +4359,8 @@ class Desk:
         hits = [n for n in flat if (not r or n["role"].replace(" ", "") == r) and
                 (not t or t in " ".join([n["name"], n["value"], *n.get("extra", [])]).lower())]
         if t:
-            hits.sort(key=lambda n: (n["name"].lower() != t, t not in n["name"].lower()))  # exact name, then name match, then value
+            # exact name, then name match, then value; the page before the browser's own buttons
+            hits.sort(key=lambda n: (n["name"].lower() != t, t not in n["name"].lower(), bool(n.get("frame"))))
         return hits
 
     def find(self, role=None, name=None, raw=False, fresh=False):
@@ -2798,7 +4376,7 @@ class Desk:
             hits = self._match(flat, role, name)
         if not hits:
             for h, x in self._wins().items():
-                if h not in self.before and h != w.NativeWindowHandle:
+                if h not in self.before and h != w.NativeWindowHandle and not self._not_ours(h, w.NativeWindowHandle):
                     _, f2 = self._snap(x)
                     hits = self._match(f2, role, name)
                     if hits:
@@ -2807,7 +4385,10 @@ class Desk:
         ids = [self.reg.id_of(n) for n in hits]
         if raw:
             return ids
-        return "\n".join(node_line(i, n) for i, n in zip(ids, hits)) or "(none)"
+        lines = [node_line(i, n) for i, n in zip(ids, hits)]
+        if len(lines) > FIND_LINES:
+            lines[FIND_LINES:] = [f"... +{len(lines) - FIND_LINES} more (add name=, or raw=True for every id)"]
+        return "\n".join(lines) or "(none)"
 
     def _id(self, i, name, role):
         if i is not None:
@@ -2815,7 +4396,7 @@ class Desk:
         ids = self.find(role=role, name=name, raw=True)
         reg = self.__dict__.get("reg")
         if ids and reg is not None and ids[0] in reg.rec:
-            if stale_reason(reg.rec[ids[0]], self._live(reg.rec[ids[0]])):
+            if stale_reason(reg.rec[ids[0]], self._live(reg.rec[ids[0]]), need_rect=True):
                 ids = self.find(role=role, name=name, raw=True, fresh=True)
         if not ids:
             raise LookupError(f"no element name={name!r} role={role!r}")
@@ -2843,9 +4424,10 @@ class Desk:
             zoomed = _u32.IsZoomed(h)
             _u32.ShowWindow(h, 6)                    # SW_MINIMIZE: lifts the foreground lock
             _u32.ShowWindow(h, 3 if zoomed else 9)   # SW_MAXIMIZE / SW_RESTORE
-        time.sleep(0.25)
-        fg = _u32.GetForegroundWindow()
-        if fg != h and _u32.GetAncestor(fg, 3) != h:
+        end = time.monotonic() + 0.25
+        while not _in_front(h) and time.monotonic() < end:
+            time.sleep(0.01)
+        if not _in_front(h):
             raise RuntimeError(f"could not bring {w.Name!r} to front; input not sent")
 
     def detach_tab(self, rec, live):
@@ -3021,7 +4603,15 @@ class Desk:
         return True
 
     @staticmethod
-    def _row_center(rec, live):
+    def _row_label(rec):
+        """Header label child of a tree item (needed when a container tree item's rect spans all children)."""
+        if rec.get("role") != "tree item":
+            return None
+        return next((ch for ch in rec.get("children", ())
+                     if ch["role"] in ("edit", "text") and ch["rect"][3] > ch["rect"][1]), None)
+
+    @classmethod
+    def _row_center(cls, rec, live):
         """Click point for an element; for a tree item whose rect spans all children, aim at its header label row
         so clicks track both window relocation and inner tree scrolling without hitting side buttons or nav rails."""
         x0, y0, x1, y1 = live["rect"]
@@ -3031,8 +4621,7 @@ class Desk:
             ro, lo = rec.get("win_origin"), live.get("win_origin")
             dx = (x0 - rr[0]) if rr else ((lo[0] - ro[0]) if (ro and lo) else 0)
             dy = (y0 - rr[1]) if rr else ((lo[1] - ro[1]) if (ro and lo) else 0)
-            lbl = next((ch for ch in rec.get("children", ())
-                        if ch["role"] in ("edit", "text") and ch["rect"][3] > ch["rect"][1]), None)
+            lbl = cls._row_label(rec)
             if lbl:
                 cx = max(x0, min(x1, (lbl["rect"][0] + lbl["rect"][2]) // 2 + dx))
                 cy = max(y0, min(y1, (lbl["rect"][1] + lbl["rect"][3]) // 2 + dy))
@@ -3040,42 +4629,103 @@ class Desk:
                 cy = y0 + 18
         return cx, cy
 
+    def _viewport_y(self, rec, live):
+        h = rec["hwnd"]
+        x0, _, x1, _ = live["rect"]
+        ro, lo = rec.get("win_origin"), live.get("win_origin")
+        dx = (lo[0] - ro[0]) if (ro and lo) else 0
+        dy = (lo[1] - ro[1]) if (ro and lo) else 0
+        clip_y = rec.get("clip_y")
+        if clip_y:
+            return clip_y[0] + dy, clip_y[1] + dy
+        cont = next((n for n in getattr(self, "flat", {}).get(h, ())
+                     if n["role"] in ("tree", "list", "table", "document")
+                     and n["rect"][0] + dx - 8 <= x0 and n["rect"][2] + dx + 60 >= x1
+                     and n["rect"][3] > n["rect"][1]), None)
+        if cont is None:
+            return None
+        return cont["rect"][1] + dy, cont["rect"][3] + dy
+
     def _scroll_if_clipped(self, rec, live, cy, force=False):
         """If an interactive element lies outside its visible viewport (e.g. scrolled off-screen in Ghost Mode
-        or clipped in a virtualized tree/list), scroll it into view via UIA ScrollItemPattern (zero focus steal)."""
+        or clipped in a virtualized tree/list), scroll it into view via UIA ScrollItemPattern on the header label
+        (for container tree items whose rect spans descendants) or the element itself, falling back to ScrollPattern."""
         role = rec.get("role", "")
         if not force and role not in INTERACTIVE:
             return live
+        vp = self._viewport_y(rec, live)
         if not force:
-            h = rec["hwnd"]
-            x0, _, x1, _ = live["rect"]
-            ro, lo = rec.get("win_origin"), live.get("win_origin")
-            dx = (lo[0] - ro[0]) if (ro and lo) else 0
-            dy = (lo[1] - ro[1]) if (ro and lo) else 0
-            clip_y = rec.get("clip_y")
-            if clip_y:
-                vy0, vy1 = clip_y[0] + dy, clip_y[1] + dy
-            else:
-                cont = next((n for n in getattr(self, "flat", {}).get(h, ())
-                             if n["role"] in ("tree", "list", "table", "document")
-                             and n["rect"][0] + dx - 8 <= x0 and n["rect"][2] + dx + 60 >= x1
-                             and n["rect"][3] > n["rect"][1]), None)
-                if cont is None:
-                    return live
-                vy0, vy1 = cont["rect"][1] + dy, cont["rect"][3] + dy
-            if vy0 + 4 <= cy <= vy1 - 4:
+            if vp is None or (vp[0] + 4 <= cy <= vp[1] - 4):
                 return live
-        try:
-            sip = _get_pattern(self._ctl(rec), "GetScrollItemPattern")
-            if sip:
+        lbl = self._row_label(rec)
+        targets = [t for t in (lbl, rec) if t is not None and t.get("el") is not None] or [rec]
+        for tgt in targets:
+            try:
+                sip = _get_pattern(self._ctl(tgt), "GetScrollItemPattern")
+                if not sip:
+                    continue
+                old_rect = live["rect"]
+                el = tgt.get("el") or rec.get("el")
+                try:
+                    r_t = el.CurrentBoundingRectangle if el is not None else None
+                    old_t = (r_t.left, r_t.top, r_t.right, r_t.bottom) if r_t is not None else old_rect
+                except Exception:
+                    old_t = old_rect
                 sip.ScrollIntoView()
-                time.sleep(0.10)
+                end = time.monotonic() + 0.15
+                while time.monotonic() < end:
+                    time.sleep(0.02)
+                    if el is None:
+                        break
+                    try:
+                        r = el.CurrentBoundingRectangle
+                        if (r.left, r.top, r.right, r.bottom) != old_t:
+                            break
+                    except Exception:
+                        break
                 live2 = self._live(rec)
                 if live2:
-                    return live2
-        except Exception:
-            pass
+                    live = live2
+                    _, cy = self._row_center(rec, live)
+                    if vp is None or (vp[0] + 4 <= cy <= vp[1] - 4):
+                        return live
+            except Exception:
+                pass
+        # Fallback: step ancestor ScrollPattern toward clipped element if ScrollIntoView was a no-op
+        if vp is not None and not (vp[0] + 4 <= cy <= vp[1] - 4):
+            h = rec["hwnd"]
+            ro, lo = rec.get("win_origin"), live.get("win_origin")
+            dx = (lo[0] - ro[0]) if (ro and lo) else 0
+            x0, _, x1, _ = live["rect"]
+            sc = next((n for n in reversed(getattr(self, "flat", {}).get(h, ()))
+                       if n.get("scrollable") and n["role"] != "document"
+                       and n["rect"][0] + dx - 8 <= x0 and n["rect"][2] + dx + 60 >= x1), None)
+            if sc is not None:
+                try:
+                    sp = _get_pattern(self._ctl(sc), "GetScrollPattern")
+                    if sp and getattr(sp, "VerticallyScrollable", False):
+                        for _ in range(6):
+                            amt = 1 if cy < vp[0] + 4 else 4  # SmallDecrement / SmallIncrement
+                            sp.Scroll(2, amt)
+                            time.sleep(0.03)
+                            live2 = self._live(rec)
+                            if not live2:
+                                break
+                            live = live2
+                            _, cy = self._row_center(rec, live)
+                            if vp[0] + 4 <= cy <= vp[1] - 4:
+                                break
+                except Exception:
+                    pass
         return live
+
+    def _is_covered_bg(self, h):
+        """True when browser window `h` is actually hidden from the user (ghosted, minimized, or 100% occluded):
+        keep tab actions inside `h` instead of detaching/reattaching a separate window that flashes over the user.
+        Exposed side-monitor browsers (even if in `_awake_bg`) return False so their visible tab stays protected."""
+        return (h in self.ghosts
+                or bool(_u32.IsIconic(h))
+                or _is_occluded(h, ghost=False))
 
     # --- actions (REPL helpers) ---
     def click(self, id=None, name=None, role=None, button="left", double=False, real=False):
@@ -3087,13 +4737,18 @@ class Desk:
         rec, live = self._checked(i)
         if risky(rec["name"]) and rec.get("role") not in NON_RISKY_CLICK_ROLES and not self.confirmed:
             raise GuardBlocked(f"clicking {rec['name']!r} is risky: ask the user, then run(..., confirm=True)")
+        if (rec.get("frame") and rec["role"] == "button" and rec["name"].strip().lower() in _BTN["close"]
+                and not self.confirmed and self._is_strip_tab(rec["hwnd"], live["rect"][1])):
+            raise GuardBlocked(f"id {i} {rec['name']!r} is the browser's own button: it closes the tab or the whole window, "
+                               "not something in the page. key('ctrl+w') closes the tab; run(..., confirm=True) if you "
+                               "really mean this button")
         self._reset_wake(rec["hwnd"])
         x0, y0, x1, y1 = live["rect"]
         cx, cy = self._row_center(rec, live)
         ch_hwnd = inputs._child_target(rec["hwnd"], cx, cy)
         is_chrome = _class_name(ch_hwnd).startswith("Chrome_WidgetWin_")
         if button == "left" and not double and not real and inputs.virtual and is_chrome:
-            if rec["role"] == "tab item" and not rec.get("selected") and not _u32.IsIconic(rec["hwnd"]) and rec["hwnd"] not in self.ghosts:
+            if rec["role"] == "tab item" and not rec.get("selected") and not self._is_covered_bg(rec["hwnd"]):
                 if self._is_strip_tab(rec["hwnd"], y0) and self.detach_tab(rec, live):
                     return
         has_rect = x1 > x0 and y1 > y0
@@ -3108,8 +4763,14 @@ class Desk:
                         p = _get_pattern(ctl, "GetInvokePattern")
                         if p:
                             inputs.notify_click(cx, cy, button)
-                            p.Invoke(waitTime=0)
+                            press = lambda: p.Invoke(waitTime=0)
+                            if inputs.virtual and rec["role"] in ("button", "split button") and _is_file_dialog(rec["hwnd"]):
+                                _press_dialog_button(rec["hwnd"], ctl.NativeWindowHandle, press, rec["name"], self.stop)
+                            else:
+                                press()
                             return
+                    except DialogIgnored:
+                        raise
                     except Exception:
                         pass
                 if rec.get("legacy") and not is_chrome and rec["role"] in ("tab item", "hyperlink", "button", "menu item", "split button"):
@@ -3157,6 +4818,24 @@ class Desk:
         if inputs.virtual and not real:
             live = self._scroll_if_clipped(rec, live, cy)
             cx, cy = self._row_center(rec, live)
+            if is_chrome and rec["role"] == "group":
+                # Focusable search/input wrapper (e.g. Power Apps group "Buscar"): aim at inner edit if present
+                # and re-arm WA_ACTIVE so keyboard focus cleanly leaves Monaco Formula Bar.
+                inner = next((ch for ch in rec.get("children", ())
+                              if ch["role"] == "edit" and ch["rect"][2] > ch["rect"][0] and ch["rect"][3] > ch["rect"][1]), None)
+                if inner:
+                    rr = rec.get("rect")
+                    dx = (live["rect"][0] - rr[0]) if rr else 0
+                    dy = (live["rect"][1] - rr[1]) if rr else 0
+                    cx = (inner["rect"][0] + inner["rect"][2]) // 2 + dx
+                    cy = (inner["rect"][1] + inner["rect"][3]) // 2 + dy
+                if any(k in (rec.get("name") or "").lower() for k in ("buscar", "search", "filtrar", "filter")):
+                    inputs.fake_active.discard(rec["hwnd"])
+            if (is_chrome and rec["role"] == "edit" and button == "left" and not double
+                    and 0 < live["rect"][3] - live["rect"][1] <= 8):
+                # Code editors (Power Apps formula bar) expose a 2 px strip: a click on its centre misses the editor.
+                self._require_focus(rec, live, rec["hwnd"])
+                return
             inputs.vclick_at(cx, cy, button, 2 if double else 1, hwnd=rec["hwnd"])
             return
         self._front(self._top_of(rec))
@@ -3174,20 +4853,33 @@ class Desk:
         wr = ctypes.wintypes.RECT()
         return bool(_u32.GetWindowRect(hwnd, ctypes.byref(wr)) and y0 - wr.top < 90)
 
+    @classmethod
+    def _focus_inside(cls, ctl, depth=3):
+        """Does an element inside ctl have the keyboard focus (the text field of a combo box)?"""
+        for c in ctl.GetChildren():
+            if c.HasKeyboardFocus or (depth > 1 and cls._focus_inside(c, depth - 1)):
+                return True
+        return False
+
     def _wait_focus(self, rec, timeout=0.45):
-        """Poll HasKeyboardFocus after a background click so Ctrl+A/C/V never races occluded Chromium/Monaco."""
+        """Poll HasKeyboardFocus after a background click so Ctrl+A/C/V never races occluded Chromium/Monaco.
+        True / False, or None when the element does not let us read it."""
         try:
             ctl = self._ctl(rec)
         except Exception:
             time.sleep(0.08)
-            return False
-        end = time.monotonic() + timeout
+            return None
+        # a wrapper around the real field; give the click time to land, its inside may hold an older focus
+        role, start = rec.get("role"), time.monotonic()
+        inside_from = start + (0.0 if role == "combo box" else 0.1) if role in ("combo box", "group", "custom") else None
+        end = start + timeout
         while time.monotonic() < end:
             try:
-                if ctl.HasKeyboardFocus:
+                if ctl.HasKeyboardFocus or (inside_from is not None and time.monotonic() >= inside_from
+                                            and self._focus_inside(ctl)):
                     return True
             except Exception:
-                return False
+                return None
             time.sleep(0.03)
         return False
 
@@ -3195,13 +4887,18 @@ class Desk:
         """Focus a Chromium edit/Monaco/Lexical field in background: auto-scrolls clipped edits into view first;
         if an occluded renderer or sticky footer blocks the first click, scrolls via ScrollIntoView + flushes
         visibility via _pulse_wake + re-arms WM_ACTIVATE(WA_ACTIVE) and retries, then settles before chords."""
+        was_focused = False
+        try:
+            was_focused = bool(self._ctl(rec).HasKeyboardFocus)
+        except Exception:
+            pass
         x0, y0, x1, y1 = live["rect"]
         live = self._scroll_if_clipped(rec, live, (y0 + y1) // 2)
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         inputs.vclick_at(cx, cy, hwnd=h)
         if self._wait_focus(rec):
-            time.sleep(0.22)
+            time.sleep(0.03 if was_focused else 0.10)  # let heavy Monaco/Power Fx editors mount keybindings on focus
             return True
         # First click missed (e.g. sticky footer covered the edit or occluded renderer dropped it):
         # scroll into view explicitly and wake if occluded before retrying.
@@ -3218,12 +4915,129 @@ class Desk:
         near_bottom = bool(clip_y and y1 >= clip_y[1] + dy - 120 and y1 - y0 > 24)
         retry_y = (y0 + 14) if (y1 - y0 <= 8) else (y0 + 10 if near_bottom else cy)
         inputs.vclick_at(cx, retry_y, hwnd=h)
-        if self._wait_focus(rec, timeout=0.4):
-            time.sleep(0.22)
+        got = self._wait_focus(rec, timeout=0.4)
+        if got:
+            time.sleep(0.10)
             return True
+        return got
+
+    def _require_focus(self, rec, live, h):
+        """_focus_edit, but raise when the field is known not to have the keyboard: Ctrl+A / Backspace / text would
+        go to whatever does have it (the whole page, the selected control of a designer...)."""
+        if self._focus_edit(rec, live, h) is False:
+            raise FocusFailed(f"could not put the cursor in {rec.get('role')} {_clip(rec.get('name') or '')!r}: nothing "
+                              "was typed. Something may cover it: observe() or show(), then try again")
+
+    def _read_value(self, rec):
+        """Live text of a field through ValuePattern (dots for a password); None when it cannot be read."""
+        try:
+            p = self._ctl(rec).GetValuePattern()
+            v = p.Value if p else None
+            return v if isinstance(v, str) else None
+        except Exception:
+            return None
+
+    def _settled(self, rec, text, before=None):
+        """Wait for the page to show what was written -> (field_holds verdict, text seen). Waits longer while the
+        field still shows its old value: a busy page is slow to report, not necessarily wrong."""
+        t0 = time.monotonic()
+        try:
+            secret = getattr(self._ctl(rec), "IsPassword", False) is True
+        except Exception:
+            secret = False
+        while True:
+            got = self._read_value(rec)
+            if got is None:
+                return None, None
+            ok = len(got) == len(text) if secret else field_holds(got, text)  # a password only shows its length
+            if ok is False and not secret and (completed(got, text, before) or reformatted(got, text, before)):
+                ok = True
+            if secret and not ok and time.monotonic() - t0 > 3.0:
+                raise RuntimeError(f"the password field shows {len(got)} characters instead of {len(text)}")
+            if ok or time.monotonic() - t0 > (3.0 if got == before else 1.2):
+                return ok, got
+            self.stop()
+            time.sleep(0.05)
+
+    def _clear_field(self, rec, h, is_chr=True):
+        """Ctrl+A and Backspace, checked. A busy page or another window can swallow the Ctrl+A: writing then added the
+        new text to the old one (two formulas mixed). Raises, with nothing written, when the old text will not go."""
+        old = self._read_value(rec) if is_chr and rec is not None else None
+        now = old
+        for attempt in range(3):
+            if attempt:
+                inputs.fake_active.discard(h)
+                self._require_focus(rec, self._live(rec) or rec, h)
+            inputs.vkey("ctrl+a", hwnd=h)
+            time.sleep((0.10 + 0.3 * attempt) if is_chr else 0.02)
+            inputs.vkey("backspace", hwnd=h)
+            time.sleep(0.06 if is_chr else 0.03)
+            if not old or not _squash(old):
+                return
+            end = time.monotonic() + 0.4 + 0.6 * attempt
+            while True:
+                now = self._read_value(rec)
+                if now is None or not _squash(now):
+                    return
+                if time.monotonic() >= end:
+                    break
+                self.stop()
+                time.sleep(0.04)
+        # a mask or a default value may stay ("0", "$"); most of the old text must not
+        if re.search(r"[^\W0]", now) and len(now) >= len(old) - 3 and (now in old or old in now):
+            raise RuntimeError(f"could not delete the old text of {rec.get('role')} {_clip(rec.get('name') or '')!r}: "
+                               "the new one was not written, and the old one may have lost its last characters. The page "
+                               "is busy or the field is read-only: check it and try again")
+
+    def _holds_all(self, h, text):
+        """Compare the whole text of the focused editor (the accessible value stops at 500 characters: old text left
+        below went unseen). True / False / None when it does not let us copy. Leaves the cursor at the end."""
+        want, seen = _squash(text), None
+        for wait in (0.10, 0.4, 0.9):  # a busy editor selects late: copying too early only gives one line
+            got = self.copy(hwnd=h, _wait=wait)
+            if got:
+                seen = _squash(got) == want
+                if seen:
+                    break
+        inputs.vkey("ctrl+end", hwnd=h)  # never leave everything selected: the next key would replace it
+        return seen
+
+    def _steady_front(self, quiet=0.4, timeout=2.5):
+        """Wait until the same window has been in front for `quiet` seconds."""
+        fg, since, end = _u32.GetForegroundWindow(), time.monotonic(), time.monotonic() + timeout
+        while time.monotonic() < end:
+            self.stop()
+            time.sleep(0.03)
+            now = _u32.GetForegroundWindow()
+            if now != fg:
+                fg, since = now, time.monotonic()
+            elif time.monotonic() - since >= quiet:
+                return True
         return False
 
-    def copy(self, id=None, name=None, role=None, hwnd=None):
+    def _write_checked(self, rec, h, text, write):
+        """Replace a field's text and read it back: on a mismatch write again, then raise. Never leaves a mix of the
+        old and the new text without telling. Keys get lost while windows are fighting for the foreground (one is
+        opening, the user is switching), so the second try waits for that to settle and there is a third one."""
+        before = self._read_value(rec)
+        got, below = None, ""
+        for attempt in range(3):
+            if attempt:
+                self._steady_front()
+                inputs.fake_active.discard(h)
+                self._require_focus(rec, self._live(rec) or rec, h)
+            write()
+            ok, got = self._settled(rec, text, before)
+            if ok is not False and text and ("\n" in text or len(text) >= UIA_VALUE_CAP):
+                if self._holds_all(h, text) is False:
+                    ok, below = False, " (and other text further down)"
+            if ok is not False:
+                return
+        raise RuntimeError(f"{rec.get('role')} {_clip(rec.get('name') or '')!r} holds {_clip(got or '')!r}{below} instead of "
+                           f"{_clip(text)!r} after 3 tries. The page may reformat what is typed: check the field "
+                           "before saving")
+
+    def copy(self, id=None, name=None, role=None, hwnd=None, _wait=0.05):
         """Read full text from a code editor, long field, or browser document (where UIA caps ValuePattern at
         500 chars or stores only the URL on document nodes) via background Ctrl+A + Ctrl+C, preserving all
         clipboard formats."""
@@ -3238,7 +5052,39 @@ class Desk:
             is_doc = rec.get("role") == "document"
             self._reset_wake(h)
             try:
-                already = bool(self._ctl(rec).HasKeyboardFocus)
+                ctl = self._ctl(rec)
+                role_r = rec.get("role")
+                if role_r == "text" and rec.get("el_name") is not None:
+                    return rec["name"]  # several texts shown as one line: its element only holds the first
+                if role_r in ("text", "document"):
+                    # Direct UIA TextPattern (or full Name on text nodes): instant (<2ms), zero clipboard
+                    # touch, works in background even when Omnibox keeps focus or text extends past viewport.
+                    tp = _get_pattern(ctl, "GetTextPattern")
+                    if tp is not None:
+                        try:
+                            txt = tp.DocumentRange.GetText(-1)
+                            if isinstance(txt, str):
+                                cleaned = txt.replace("\ufffc", "")
+                                if cleaned.strip():
+                                    return cleaned
+                        except Exception:
+                            pass
+                    if role_r == "text":
+                        nm = getattr(ctl, "Name", None)
+                        if isinstance(nm, str) and nm.strip():
+                            return nm
+                eh = ctl.NativeWindowHandle if inputs.virtual else 0
+                if eh and _class_name(eh) in ("Edit", "RichEdit20W", "RichEdit20A", "RICHEDIT50W", "RichEditD2DPT"):
+                    # Direct Win32/RichEdit read: <2ms, locale-independent (never trips Spanish Ctrl+A=Abrir), zero clipboard touch
+                    n = ctypes.c_size_t(0)
+                    if inputs._u32.SendMessageTimeoutW(eh, 0x000E, 0, 0, 0x0002, 500, ctypes.byref(n)):
+                        if n.value == 0:
+                            return ""
+                        buf = ctypes.create_unicode_buffer(n.value + 2)
+                        res = ctypes.c_size_t(0)
+                        if inputs._u32.SendMessageTimeoutW(eh, 0x000D, n.value + 1, ctypes.addressof(buf), 0x0002, 500, ctypes.byref(res)):
+                            return buf.value
+                already = bool(ctl.HasKeyboardFocus)
             except Exception:
                 pass
         elif not h:
@@ -3250,6 +5096,12 @@ class Desk:
             if not rec or not live:
                 return
             x0, y0, x1, y1 = live["rect"]
+            rw = ctypes.wintypes.RECT()
+            if _u32.GetWindowRect(h, ctypes.byref(rw)) and rw.right > rw.left and rw.bottom > rw.top:
+                cx0, cx1 = max(x0, rw.left + 8), min(x1, rw.right - 8)
+                cy0, cy1 = max(y0, rw.top + 8), min(y1, rw.bottom - 8)
+                if cx1 > cx0 and cy1 > cy0:
+                    x0, y0, x1, y1 = cx0, cy0, cx1, cy1
             cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
             if inputs.virtual:
                 if is_doc:
@@ -3259,8 +5111,10 @@ class Desk:
                     py = y0 + 6 if (y1 - y0) > 20 else cy
                     inputs.vclick_at(px, py, hwnd=h)
                     time.sleep(0.10)
+                elif rec.get("role") in ("edit", "combo box"):
+                    self._require_focus(rec, {**live, "rect": (x0, y0, x1, y1)}, h)
                 else:
-                    self._focus_edit(rec, live, h)
+                    self._focus_edit(rec, {**live, "rect": (x0, y0, x1, y1)}, h)
             else:
                 self._front(self._top_of(rec))
                 px = (x0 + 6 if (x1 - x0) > 20 else cx) if is_doc else cx
@@ -3274,12 +5128,22 @@ class Desk:
             prev = _clip_save()
             sentinel = f"__WINHANDS_COPY_{time.monotonic_ns()}__"
             min_len = 0 if is_doc else (len((rec.get("value") or "").rstrip("…").strip()) if rec else 0)
+            doc_url = (rec.get("value") or "").strip() if (is_doc and rec) else ""
+            bare_url = re.sub(r"^https?://", "", doc_url, flags=re.I).rstrip("/") if doc_url else ""
 
-            def _grab_once():
+            def _is_own_url(s):
+                if not doc_url or not s:
+                    return False
+                t = s.strip()
+                if t == doc_url:
+                    return True
+                return bool(bare_url) and re.sub(r"^https?://", "", t, flags=re.I).rstrip("/") == bare_url
+
+            def _grab_once(wait=_wait):
                 _clip_set_transient(sentinel)
                 if inputs.virtual:
                     inputs.vkey("ctrl+a", hwnd=h)
-                    time.sleep(0.12)
+                    time.sleep(wait)
                     inputs.vkey("ctrl+c", hwnd=h)
                 else:
                     inputs.press("ctrl+a")
@@ -3295,33 +5159,53 @@ class Desk:
 
             try:
                 got = _grab_once()
-                if got is None and rec is not None and already:
-                    # Cold focus or browser popup (e.g. Translate bubble) swallowed Ctrl+A/C despite HasKeyboardFocus:
+                if is_doc and _is_own_url(got):
+                    # Omnibox kept focus after address-bar navigation and Ctrl+A/C copied the URL instead of the page.
+                    got = None
+                if got is None and rec is not None and (already or is_doc):
+                    # Cold focus or browser popup (e.g. Translate bubble / Omnibox) swallowed Ctrl+A/C:
                     # re-arm WA_ACTIVE, explicitly click into the document/field, and retry once.
                     inputs.fake_active.discard(h)
                     _focus_target()
                     got = _grab_once()
+                    if is_doc and _is_own_url(got):
+                        got = None
                 if got is not None and min_len and len(got.strip()) < min_len:
                     # Monaco copies only the current line when Ctrl+A races cold focus; settle once and retry.
                     time.sleep(0.15)
                     got2 = _grab_once()
                     if got2 is not None and len(got2) > len(got):
                         got = got2
+                is_field = rec is not None and rec.get("role") in ("edit", "combo box")
+                shown = self._read_value(rec) if is_field else None
+                for wait in (0.4, 0.9):  # a busy editor had not selected everything yet: only one line was copied
+                    if got is None or not shown or _squash(shown[:UIA_VALUE_CAP]) in _squash(got):
+                        break
+                    inputs.fake_active.discard(h)
+                    _focus_target()
+                    got = _grab_once(wait) or got
+                    shown = self._read_value(rec)
                 if got is not None:
+                    if shown and _squash(shown[:UIA_VALUE_CAP]) not in _squash(got):
+                        raise RuntimeError(f"copy read text that is not in {rec['role']} {_clip(rec.get('name') or '')!r} "
+                                           f"(it shows {_clip(shown)!r}): click the field and try again")
                     return got
-                return "" if is_doc else (rec.get("value", "") if rec else "")
+                if is_field and len(shown or rec.get("value") or "") >= UIA_VALUE_CAP:
+                    raise RuntimeError("copy got no answer from the page, and its accessible value is cut at 500 "
+                                       "characters: try again")
+                return "" if is_doc else (shown or rec.get("value", "")) if rec else ""
             finally:
                 try:
                     _clip_restore(prev)
                 except Exception:
                     pass
 
-    def paste(self, text, id=None, name=None, role=None, replace=False, hwnd=None):
+    def paste(self, text, id=None, name=None, role=None, replace=False, hwnd=None, _retry_rec=None):
         """Paste exact text (ideal for multi-line formulas / Monaco editors) via Ctrl+V in background without
         stealing focus, saving and restoring all clipboard formats."""
         self.stop()
         self.acted = True
-        h, rec = hwnd, None
+        h, rec, live = hwnd, None, None
         if id is not None or name is not None or role is not None:
             rec, live = self._checked(self._id(id, name, role))
             h = rec["hwnd"]
@@ -3329,7 +5213,11 @@ class Desk:
             cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
             if inputs.virtual:
                 if _class_name(inputs._child_target(h, cx, cy)).startswith("Chrome_WidgetWin_"):
-                    self._focus_edit(rec, live, h)
+                    self._require_focus(rec, live, h)
+                    if replace:
+                        self._write_checked(rec, h, text, lambda: self.paste(text, hwnd=h, replace=True,
+                                                                             _retry_rec=(rec, live)))
+                        return
                 else:
                     inputs.vclick_at(cx, cy, hwnd=h)
                     time.sleep(0.04)
@@ -3341,25 +5229,90 @@ class Desk:
             h = self.resolve().NativeWindowHandle
         else:
             self.lock_window(h)
+        if rec is None and _retry_rec is not None:
+            rec, live = _retry_rec
         self._reset_wake(h)
-        if replace:
-            if inputs.virtual:
-                inputs.vkey("ctrl+a", hwnd=h)
-                time.sleep(0.12 if _class_name(h).startswith("Chrome_WidgetWin_") else 0.02)
-                inputs.vkey("backspace", hwnd=h)
-                time.sleep(0.03)
-            else:
-                inputs.press("ctrl+a")
-                inputs.press("backspace")
+        is_chr = _class_name(h).startswith("Chrome_WidgetWin_") if inputs.virtual else False
         with _clip_lock(stop=self.stop):
             prev = _clip_save()
+            tpid = _pid(h) if h else 0
+
+            def _make_offer():
+                try:
+                    return _clip_offer(text, target_pid=tpid)
+                except TypeError:
+                    return _clip_offer(text)
+
             try:
-                _clip_set_transient(text)
+                read = _make_offer()
+                if read is None:
+                    _clip_set_transient(text)
+                if replace:  # only once the text is on the clipboard: a busy one must not empty the field
+                    if inputs.virtual:
+                        self._clear_field(rec, h, is_chr)
+                    else:
+                        inputs.press("ctrl+a")
+                        inputs.press("backspace")
                 if inputs.virtual:
                     inputs.vkey("ctrl+v", hwnd=h)
                 else:
                     inputs.press("ctrl+v")
-                time.sleep(0.12)
+                sent = time.monotonic()
+                got_read = False
+                if read is not None:
+                    # keep the text on the clipboard until the app really read it (a background page can take
+                    # seconds); restoring earlier makes it paste the user's old clipboard. If the first Ctrl+V
+                    # goes unread (cold Monaco focus or dropped WA_ACTIVE), re-arm WA_ACTIVE, re-focus, and retry once.
+                    # Without replace there is no second one: a first Ctrl+V that was only late would paste twice.
+                    can_retry = replace and inputs.virtual and (rec is not None or is_chr)
+                    first_budget = min(1.2, PASTE_READ_TIMEOUT) if can_retry else (
+                        PASTE_READ_TIMEOUT if replace or not is_chr else max(PASTE_READ_TIMEOUT, 8.0))
+                    end1 = sent + first_budget
+                    while True:
+                        if read.wait(0.05):
+                            got_read = True
+                            break
+                        if time.monotonic() >= end1:
+                            break
+                        self.stop()
+                    if not got_read and can_retry:
+                        inputs.fake_active.discard(h)
+                        if rec is not None and live is not None:
+                            x0, y0, x1, y1 = live["rect"]
+                            cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+                            if is_chr or _class_name(inputs._child_target(h, cx, cy)).startswith("Chrome_WidgetWin_"):
+                                self._require_focus(rec, live, h)
+                            else:
+                                inputs.vclick_at(cx, cy, hwnd=h)
+                                time.sleep(0.04)
+                        read2 = read = _make_offer()
+                        if read2 is None:  # nobody tells when it is read: like a first paste without an offer
+                            _clip_set_transient(text)
+                        if replace:  # after the offer, as above
+                            self._clear_field(rec, h, is_chr)
+                        inputs.vkey("ctrl+v", hwnd=h)
+                        sent = time.monotonic()
+                        if read2 is not None:
+                            end2 = sent + PASTE_READ_TIMEOUT
+                            while True:
+                                if read.wait(0.05):
+                                    got_read = True
+                                    break
+                                if time.monotonic() >= end2:
+                                    break
+                                self.stop()
+                if read is not None and not got_read:
+                    # Both Ctrl+V offers expired unread: never fail silently!
+                    if (rec is not None and rec.get("settable")
+                            and (replace or not str(rec.get("value") or "").strip())
+                            and "\n" not in text and len(text) <= 500):
+                        self._set_text(rec, text)
+                        return
+                    raise RuntimeError("paste timed out: target window did not read clipboard. It may be busy: check the "
+                                       "field before pasting again")
+                # never less than 0.12 s after Ctrl+V (or 0.75 s if a foreign clipboard monitor consumed the offer)
+                floor = 0.75 if getattr(read, "foreign_read", False) else 0.12
+                time.sleep(max(0.03, floor - (time.monotonic() - sent)))
             finally:
                 try:
                     _clip_restore(prev)
@@ -3382,17 +5335,18 @@ class Desk:
         if not rec.get("settable") and not (is_chrome and rec["role"] in ("edit", "combo box")):
             raise ValueError(f"id {id} is not settable")
         if inputs.virtual and is_chrome:
-            self._focus_edit(rec, live, h)  # let Chromium process posted click + move DOM focus before Ctrl+A
-            inputs.vkey("ctrl+a", hwnd=h)
-            time.sleep(0.12)  # let Blink/Monaco complete SelectAll before paste/backspace
-            if not value:
-                inputs.vkey("backspace", hwnd=h)
-            elif "\n" in value or len(value) > 20 or any(c in value for c in "({[\"'"):
-                self.paste(value, hwnd=h)
-            else:
-                inputs.vkey("backspace", hwnd=h)
-                time.sleep(0.03)
-                inputs.vtext(value, hwnd=h)
+            self._require_focus(rec, live, h)  # let Chromium process posted click + move DOM focus before Ctrl+A
+
+            def write():
+                if value and ("\n" in value or len(value) > 20 or any(c in value for c in "({[\"'")):
+                    # Always replace=True (ctrl+a + backspace + ctrl+v on initial try & retry) so formulas never append
+                    self.paste(value, hwnd=h, replace=True, _retry_rec=(rec, live))
+                    return
+                self._clear_field(rec, h)
+                if value:
+                    inputs.vtext(value, hwnd=h)
+
+            self._write_checked(rec, h, value, write)
             return
         self._set_text(rec, value)
 
@@ -3403,8 +5357,19 @@ class Desk:
         up, the user's window gets the foreground back."""
         ctl = self._ctl(rec)
         eh = ctl.NativeWindowHandle if inputs.virtual else 0
-        if eh and _class_name(eh) in inputs.EDIT_CLASSES:
+        cls = _class_name(eh) if eh else ""
+        if eh and cls in inputs.EDIT_CLASSES:
             inputs._u32.SendMessageTimeoutW(eh, 0x00B1, 0, -1, 0x0002, 300, None)  # EM_SETSEL all, SMTO_ABORTIFHUNG
+            if cls != "Scintilla":
+                if "rich" not in cls.lower():  # a classic Edit does not break the line at a lone \n
+                    text = re.sub(r"\r\n|\r|\n", "\r\n", text)
+                buf = ctypes.create_unicode_buffer(text)
+                # EM_REPLACESEL: synchronous, atomic, preserves undo, handles full Unicode/multiline
+                if inputs._u32.SendMessageTimeoutW(eh, 0x00C2, 1, ctypes.addressof(buf), 0x0002, 3000, None):
+                    return
+                # a message that timed out is still applied later: typing the text as well would write it twice
+                raise inputs.InputNotDelivered("the app is too busy: the field did not confirm the new text in 3 s and "
+                                               "may still take it; observe() and check the field before trying again")
             inputs.vtext(text, hwnd=eh)
             return
         fg0 = _u32.GetForegroundWindow()
@@ -3425,6 +5390,10 @@ class Desk:
             cx, cy = self._row_center(rec, live)
             inputs.notify_click(cx, cy)
         if what == "focus":
+            if (inputs.virtual and has_rect and rec["role"] in ("edit", "combo box") and not _in_front(h)
+                    and _class_name(inputs._child_target(h, cx, cy)).startswith("Chrome_WidgetWin_")):
+                self._require_focus(rec, live, h)  # background focus: no window comes to the front
+                return None
             if not _in_front(h):
                 _may_take_front()  # UIA SetFocus brings the window to the front
             return c.SetFocus()
@@ -3480,8 +5449,31 @@ class Desk:
                 cx, cy = self._row_center(rec, live)
                 live = self._scroll_if_clipped(rec, live, cy)
                 cx, cy = self._row_center(rec, live)
+                vp = self._viewport_y(rec, live)
+                if what == "select" and vp is not None and not (vp[0] + 4 <= cy <= vp[1] - 4):
+                    # Element header stayed scrolled outside its visible viewport: fall back to UIA Select()
+                    # instead of clicking blank space above/below the tree.
+                    p = _get_pattern(c, "GetSelectionItemPattern")
+                    if p:
+                        fg0 = getattr(_u32, "GetForegroundWindow", lambda: 0)()
+                        try:
+                            p.Select(waitTime=0)
+                            if not inputs.consent and fg0 and fg0 != h and _user_window(fg0) and getattr(_u32, "GetForegroundWindow", lambda: 0)() != fg0:
+                                _give_foreground(fg0)
+                            return None
+                        except Exception:
+                            pass
                 inputs.vclick_at(cx, cy, hwnd=h)
                 return None
+        if what == "scroll_into_view":
+            lbl = self._row_label(rec)
+            if lbl and lbl.get("el") is not None:
+                try:
+                    p_lbl = _get_pattern(self._ctl(lbl), "GetScrollItemPattern")
+                    if p_lbl:
+                        return p_lbl.ScrollIntoView()
+                except Exception:
+                    pass
         get, meth = {"invoke": ("GetInvokePattern", "Invoke"), "toggle": ("GetTogglePattern", "Toggle"),
                      "select": ("GetSelectionItemPattern", "Select"),
                      "expand": ("GetExpandCollapsePattern", "Expand"),
@@ -3536,20 +5528,70 @@ class Desk:
             if inputs.virtual and not real:
                 self._reset_wake(h)
                 if is_chrome and self._is_address_bar(rec):
-                    # Address bar: replace existing URL cleanly instead of appending onto the middle of it
+                    # Address bar: click + confirm keyboard focus, paste URL, verify Omnibox received it, ensure Enter navigates
                     inputs.vclick_at(cx, cy, hwnd=h)
-                    time.sleep(0.08)
+                    ctl_ab = None
+                    try:
+                        ctl_ab = self._ctl(rec)
+                    except Exception:
+                        pass
+                    if ctl_ab is not None:
+                        if not self._wait_focus(rec, timeout=0.4):
+                            inputs.fake_active.discard(h)
+                            inputs.vclick_at(cx, cy, hwnd=h)
+                            self._wait_focus(rec, timeout=0.4)
+                    else:
+                        time.sleep(0.08)
                     inputs.vkey("ctrl+a", hwnd=h)
                     time.sleep(0.05)
-                    self.paste(text, hwnd=h)
+                    paste_failed = False
+                    try:
+                        self.paste(text, hwnd=h)
+                    except RuntimeError:
+                        paste_failed = True
+                    want = text.strip()
+                    bare = re.sub(r"^https?://", "", want, flags=re.I).rstrip("/")
+                    if want and (paste_failed or ctl_ab is not None):
+                        if paste_failed:
+                            cur_val = ""
+                        else:
+                            try:
+                                cur_val = str(ctl_ab.GetValuePattern().Value or "").strip()
+                            except Exception:
+                                cur_val = want
+                        if paste_failed or (bare and bare.lower() not in cur_val.lower() and want.lower() not in cur_val.lower()):
+                            inputs.fake_active.discard(h)
+                            inputs.vclick_at(cx, cy, hwnd=h)
+                            if ctl_ab is not None:
+                                self._wait_focus(rec, timeout=0.4)
+                            else:
+                                time.sleep(0.08)
+                            inputs.vkey("ctrl+a", hwnd=h)
+                            time.sleep(0.04)
+                            inputs.vkey("backspace", hwnd=h)
+                            time.sleep(0.03)
+                            inputs.vtext(want, hwnd=h)
+                            time.sleep(0.06)
                     if enter:
-                        time.sleep(0.04)
+                        time.sleep(0.06)
                         inputs.vkey("enter", hwnd=h)
+                        if ctl_ab is not None:
+                            time.sleep(0.12)
+                            try:
+                                if ctl_ab.HasKeyboardFocus:
+                                    cur_val = str(ctl_ab.GetValuePattern().Value or "").strip()
+                                    if bare and (bare.lower() in cur_val.lower() or want.lower() in cur_val.lower()):
+                                        inputs.vkey("enter", hwnd=h)
+                            except Exception:
+                                pass
                     return
                 if is_chrome:
-                    self._focus_edit(rec, live, h)
+                    self._require_focus(rec, live, h)
                     if self._needs_paste(text):
-                        self.paste(text, hwnd=h)
+                        try:
+                            self.paste(text, hwnd=h, _retry_rec=(rec, live))
+                        except TypeError:
+                            self.paste(text, hwnd=h)
                     else:
                         inputs.vtext(text, hwnd=h)
                 else:
@@ -3566,7 +5608,7 @@ class Desk:
                 pass
         if inputs.virtual and not real:
             h = (w or self.resolve()).NativeWindowHandle
-            if _class_name(h).startswith("Chrome_WidgetWin_") and ("\n" in text or any(ord(c) > 0xFFFF for c in text)):
+            if _class_name(h).startswith("Chrome_WidgetWin_") and self._needs_paste(text):
                 self.paste(text, hwnd=h)
             else:
                 inputs.vtext(text, hwnd=h)
@@ -3628,6 +5670,28 @@ class Desk:
                     return False  # not found (other language, odd layout): send the keys as asked
                 break
             inputs.vclick_at(*center(target), hwnd=h)
+            # When opening a new tab (ctrl+t) in a visible/exposed side-monitor browser window, detach that new tab
+            # into its own Ghost window so the user's active tab is never switched away. Covered/background/ghost
+            # browsers keep the new tab inside `h` so Chromium never spawns/flashes a new window over the user.
+            if (kind == "button" and arg == "new_tab" and times == 1 and len(tabs) >= 1
+                    and h != getattr(_u32, "GetForegroundWindow", lambda: 0)()
+                    and h not in getattr(self, "detached", ())
+                    and not self._is_covered_bg(h)
+                    and getattr(self, "auto", None) is not None):
+                end_nt = time.monotonic() + 0.45
+                while time.monotonic() < end_nt:
+                    time.sleep(0.06)
+                    try:
+                        nodes2 = flatten(self._tree(w, h in self.ghosts))
+                        all2 = [n for n in nodes2 if n["role"] == "tab item"]
+                        tabs2 = [n for n in all2 if self._is_strip_tab(h, n["rect"][1])] or all2
+                        if len(tabs2) > len(tabs):
+                            nt = next((t for t in reversed(tabs2) if t.get("selected")), tabs2[-1])
+                            nt_rec = {**nt, "hwnd": h}
+                            self.detach_tab(nt_rec, nt_rec)
+                            break
+                    except Exception:
+                        break
         return True
 
     def menu(self, *path, target=None):
@@ -3670,7 +5734,11 @@ class Desk:
 
     def scroll(self, id=None, dir="down", n=3, name=None, role=None, real=False):
         self.acted = True
-        rec, live = self._checked(self._id(id, name, role))
+        i = self._id(id, name, role)
+        try:
+            rec, live = self._checked(i, allow_container_rename=True)
+        except TypeError:
+            rec, live = self._checked(i)
         h = rec["hwnd"]
         self._reset_wake(h)
         x0, y0, x1, y1 = live["rect"]
@@ -3681,10 +5749,14 @@ class Desk:
                 # Chromium drops WM_MOUSEWHEEL when WindowFromPoint misses a covered/off-screen window:
                 # try UIA ScrollPattern on rec (or its tightest scrollable ancestor), else ScrollIntoView on a
                 # child item (virtualized trees/lists), else focus + keyboard scroll.
+                ro, lo = rec.get("win_origin"), live.get("win_origin")
+                dx = (lo[0] - ro[0]) if (ro and lo) else 0
+                dy = (lo[1] - ro[1]) if (ro and lo) else 0
                 scroll_cand = rec if rec.get("scrollable") else next(
                     (n for n in reversed(getattr(self, "flat", {}).get(h, ()))
                      if n.get("scrollable") and n["role"] != "document"
-                     and n["rect"][0] <= x0 and n["rect"][1] <= y0 and n["rect"][2] >= x1 and n["rect"][3] >= y1),
+                     and n["rect"][0] + dx <= x0 and n["rect"][1] + dy <= y0
+                     and n["rect"][2] + dx >= x1 and n["rect"][3] + dy >= y1),
                     None)
                 if scroll_cand is not None:
                     try:
@@ -3698,24 +5770,24 @@ class Desk:
                     except Exception:
                         pass
                 if rec["role"] in ("tree", "list", "table"):
-                    ro, lo = rec.get("win_origin"), live.get("win_origin")
-                    dy = (lo[1] - ro[1]) if (ro and lo) else 0
                     clip_y = rec.get("clip_y")
                     vy0, vy1 = (clip_y[0] + dy, clip_y[1] + dy) if clip_y else (y0, y1)
                     items = [m for m in getattr(self, "flat", {}).get(h, ())
                              if m["role"] in ("tree item", "list item", "data item")
-                             and m["rect"][0] >= x0 - 4 and m["rect"][2] <= x1 + 60]
+                             and m["rect"][0] + dx >= x0 - 4 and m["rect"][2] + dx <= x1 + 60]
                     target_item = None
                     if items:
                         if dir == "down":
-                            below = [m for m in items if m["rect"][1] >= vy1 - 20]
+                            below = [m for m in items if m["rect"][1] + dy >= vy1 - 20]
                             target_item = below[min(max(0, abs(n) - 1), len(below) - 1)] if below else items[-1]
                         else:
-                            above = [m for m in items if m["rect"][1] < vy0 + 4 or m["rect"][3] <= vy0 + 20]
+                            above = [m for m in items if m["rect"][1] + dy < vy0 + 4 or m["rect"][3] + dy <= vy0 + 20]
                             target_item = above[-min(max(1, abs(n)), len(above))] if above else items[0]
                     if target_item is not None:
                         try:
-                            sip = _get_pattern(self._ctl(target_item), "GetScrollItemPattern")
+                            tgt = self._row_label(target_item)
+                            tgt = tgt if (tgt and tgt.get("el") is not None) else target_item
+                            sip = _get_pattern(self._ctl(tgt), "GetScrollItemPattern")
                             if sip:
                                 sip.ScrollIntoView()
                                 return
@@ -3743,7 +5815,7 @@ class Desk:
             return item
         found = []
 
-        @ctypes.WINFUNCTYPE(ctypes.c_bool, _W.HWND, _W.LPARAM)
+        @_ENUM_PROC
         def _cb(ch, _):
             if _class_name(ch) in inputs.EDIT_CLASSES:
                 found.append(ch)
@@ -3777,7 +5849,7 @@ class Desk:
             rec = self._rec(i)
             parent_h = rec["hwnd"]
             self.ensure_ghost(parent_h)
-            if getattr(self, "parker", None) and parent_h in self.ghosts:
+            if getattr(self, "parker", None) and (parent_h in self.ghosts or parent_h in self.__dict__.get("_awake_bg", ())):
                 self.parker.start()
             self.click(i)
             pid = _pid(parent_h)
@@ -3794,7 +5866,7 @@ class Desk:
                             break
                 if dh:
                     break
-                time.sleep(0.1)
+                time.sleep(0.03)
         else:
             w = self.resolve()
             h = w.NativeWindowHandle
@@ -3808,12 +5880,12 @@ class Desk:
                     dh = _dialog_of(parent_h) or 0
                     if dh:
                         break
-                    time.sleep(0.1)
+                    time.sleep(0.03)
         if not dh:
             raise TimeoutError(f"file picker dialog did not open within {timeout}s")
         if parent_h and parent_h != dh:
             self.__dict__.setdefault("_dialog_owners", {})[dh] = parent_h
-            if getattr(self, "parker", None) and parent_h in self.ghosts:
+            if getattr(self, "parker", None) and (parent_h in self.ghosts or parent_h in self.__dict__.get("_awake_bg", ())):
                 self._park_dialog(dh)
         # Wait briefly for Common Item Dialog child controls to finish initializing
         eh = 0
@@ -3822,7 +5894,7 @@ class Desk:
             eh = self._find_dialog_edit(dh)
             if eh:
                 break
-            time.sleep(0.05)
+            time.sleep(0.03)
 
         def _submit_text(payload):
             if eh:
@@ -3836,19 +5908,36 @@ class Desk:
                 if not ed:
                     raise LookupError("file-name edit box not found in file dialog")
                 self._set_text(ed, payload)
-            time.sleep(0.08)
+            time.sleep(0.03)
             inputs._dialog_default(dh)
 
         if len(abs_paths) == 1:
             _submit_text(abs_paths[0])
         else:
-            _submit_text(os.path.dirname(abs_paths[0]))
-            time.sleep(0.5)
+            folder = os.path.dirname(abs_paths[0])
+            title0 = _title(dh)
+            _submit_text(folder)
+            end_nav = time.monotonic() + 0.50
+            while time.monotonic() < end_nav and _u32.IsWindow(dh):
+                time.sleep(0.03)
+                eh_now = self._find_dialog_edit(dh) or eh
+                if _title(dh) != title0:
+                    eh = eh_now
+                    break
+                if eh_now:
+                    res = ctypes.c_size_t(len(folder))
+                    try:
+                        ok = inputs._u32.SendMessageTimeoutW(eh_now, 0x000E, 0, 0, 0x0002, 100, ctypes.byref(res))
+                        if ok and res.value != len(folder):
+                            eh = eh_now
+                            break
+                    except Exception:
+                        pass
             eh = self._find_dialog_edit(dh) or eh
             _submit_text(" ".join(f'"{os.path.basename(p)}"' for p in abs_paths))
         end_close = time.monotonic() + 4.0
         while time.monotonic() < end_close and _u32.IsWindow(dh):
-            time.sleep(0.08)
+            time.sleep(0.03)
         if _u32.IsWindow(dh):
             raise TimeoutError("file picker dialog did not accept the file(s); check path or file filter")
         if parent_h and _u32.IsWindow(parent_h):
@@ -3862,15 +5951,37 @@ class Desk:
     def wait_for(self, name=None, role=None, timeout=5.0):
         if name is None and role is None:
             raise ValueError("wait_for() requires name and/or role")
+        skip_addr = False
+        if name is None and role is not None and role.lower() == "edit":
+            try:
+                wh = self.win.NativeWindowHandle if self._alive(self.win) else 0
+                skip_addr = bool(wh and _exe(_pid(wh)).lower() in BROWSERS)
+            except Exception:
+                skip_addr = False
         end = time.time() + timeout
+        refresh = time.time() + 1.5
         while time.time() < end:
             self.stop()
-            ids = self.find(role=role, name=name, raw=True, fresh=True)
+            if time.time() >= refresh:
+                # A background page can go on showing an old tree after a menu or dialog opened: wake it again.
+                refresh = time.time() + 2.0
+                if inputs.virtual and self.__dict__.get("win") is not None:
+                    self._reset_wake(self.win.NativeWindowHandle)
+            try:
+                ids = self.find(role=role, name=name, raw=True, fresh=True)
+            except Exception as err:
+                if type(err).__name__ == "COMError":
+                    time.sleep(0.15)
+                    continue
+                raise
+            if skip_addr and ids and getattr(self, "reg", None) is not None:
+                ids = [i for i in ids if not self._is_address_bar(self.reg.rec.get(i, {}))]
             if ids:
                 return ids[0]
             time.sleep(0.15)
         what = f"{name!r} (role={role!r})" if role is not None else repr(name)
-        raise TimeoutError(f"{what} not found in {timeout}s")
+        raise TimeoutError(f"{what} not found in {timeout}s. If show() displays it, use click_text() or click_xy()"
+                           + (self._skipped_windows() if self.__dict__.get("win") is not None else ""))
 
     def focus(self, target=None, hwnd=None, title=None):
         """Bring a window to front and target it: focus(hwnd=...), focus(title=...) or positional."""
@@ -3895,16 +6006,33 @@ class Desk:
             self._spawn(f'"{cmd}"' if os.path.exists(cmd) else cmd, show=7 if background else 4 if keep else None)
         end = time.time() + timeout
         transient = None
+        tl = title.lower() if title else None
+        use_win32 = "_wins" not in self.__dict__ and getattr(self, "auto", None) is not None
         while time.time() < end:
             self.stop()
-            time.sleep(0.2)
             new = []
-            for h, w in self._wins().items():
-                if h in before or not self._usable(w):
-                    continue
-                nm = self._win_name(w, h)
-                if not title or title.lower() in nm.lower():
-                    new.append((h, w, nm))
+            if use_win32:
+                for h in _top_hwnds():
+                    if h in before or h in self.hidden:
+                        continue
+                    nm = _title(h)
+                    if not nm and not _modal(h):
+                        continue
+                    if _exe(_pid(h)).lower() in SHELL_HOSTS:
+                        continue
+                    if tl and tl not in nm.lower():
+                        continue
+                    w = self.auto.ControlFromHandle(h)
+                    if w is not None:
+                        new.append((h, w, nm))
+                        break
+            else:
+                for h, w in self._wins().items():
+                    if h in before or not self._usable(w):
+                        continue
+                    nm = self._win_name(w, h)
+                    if not tl or tl in nm.lower():
+                        new.append((h, w, nm))
             if new:
                 h, w, nm = new[0]
                 self._guard(w)
@@ -3913,7 +6041,7 @@ class Desk:
                 if background:
                     self.minimize(h)
                 if keep:
-                    note = self._keep_front(fg0, h)
+                    note = self._keep_front(fg0, h, before)
                 elif background:
                     pass
                 elif not inputs.virtual:
@@ -3939,6 +6067,7 @@ class Desk:
                 self.win = w
                 self.before = set(_top_hwnds()) - self.hidden
                 return (final_name or nm) + note
+            time.sleep(0.08)
         if transient is not None:
             self.before = set(_top_hwnds()) - self.hidden
             if self._alive(self.win):
@@ -3950,31 +6079,59 @@ class Desk:
     def wait_window(self, title=None, exe=None, timeout=30.0):
         """Block until a top-level window matching title substring and/or exe name exists, then target it."""
         t, e, end = (title or "").lower(), (exe or "").lower(), time.time() + timeout
-        while time.time() < end:
+        use_win32 = "_wins" not in self.__dict__ and getattr(self, "auto", None) is not None
+        hidden = self.__dict__.get("hidden") or ()
+        while True:
             self.stop()
-            for w in self._wins().values():
-                try:
-                    ok = self._usable(w) and t in (w.Name or "").lower() and (not e or _exe(w.ProcessId).lower() == e)
-                except Exception:
-                    continue
-                if ok:
-                    self._guard(w)
-                    self.win = w
-                    return w.Name
-            time.sleep(0.25)
+            if use_win32:
+                for h in _top_hwnds():
+                    if h in hidden:
+                        continue
+                    nm = _title(h)
+                    if not nm or (t and t not in nm.lower()):
+                        continue
+                    ex = _exe(_pid(h)).lower()
+                    if ex in SHELL_HOSTS or (e and ex != e):
+                        continue
+                    w = self.auto.ControlFromHandle(h)
+                    if w is not None:
+                        self._guard(w)
+                        self.win = w
+                        return self._win_name(w, h) or nm
+            else:
+                for w in self._wins().values():
+                    try:
+                        ok = self._usable(w) and t in (w.Name or "").lower() and (not e or _exe(w.ProcessId).lower() == e)
+                    except Exception:
+                        continue
+                    if ok:
+                        self._guard(w)
+                        self.win = w
+                        return w.Name
+            if time.time() >= end:
+                break
+            time.sleep(0.08)
         raise TimeoutError(f"no window title~{title!r} exe={exe!r} after {timeout}s")
 
-    def _keep_front(self, fg0, h):
+    reclaim = None  # reclaim(hwnd) -> bool: the server's FocusGuard way past Windows' foreground lock
+
+    def _keep_front(self, fg0, h, before=()):
         """app() opened a window while the user has another one in front (a game, a video, their work): if the new
-        window took the foreground, hand it back; if it shows on top, put it right behind the user's window."""
-        time.sleep(0.15)
-        if _u32.IsWindow(fg0) and _u32.GetForegroundWindow() != fg0:
-            _give_foreground(fg0)
-        if _u32.IsWindow(h) and not _u32.IsIconic(h):
-            _slot_behind(h, fg0, 0, 0, 0, 0, 0x0013)  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE (never promotes to TOPMOST)
-        if _u32.GetForegroundWindow() != fg0:
-            return f" (it took the screen from the user's {_title(fg0)!r}: could not give it back)"
-        return " (opened behind the user's window: work on it in the background)"
+        window took the foreground, hand it back (retrying briefly while Chromium finishes activating); if it shows
+        on top, put it right behind the user's window. A window the user switched to meanwhile is theirs: followed."""
+        for _ in range(4):
+            time.sleep(0.12)
+            fg = _u32.GetForegroundWindow()
+            if before and fg and fg != fg0 and fg in before and fg != h and _user_window(fg) and inputs.user_idle() < 1.5:
+                fg0 = fg
+            if _u32.IsWindow(fg0) and fg != fg0:
+                if not _give_foreground(fg0) and self.reclaim:
+                    self.reclaim(fg0)
+            if _u32.IsWindow(h) and not _u32.IsIconic(h):
+                _slot_behind(h, fg0, 0, 0, 0, 0, 0x0013)  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE (never promotes to TOPMOST)
+            if _u32.GetForegroundWindow() == fg0:
+                return " (opened behind the user's window: work on it in the background)"
+        return f" (it took the screen from the user's {_title(fg0)!r}: could not give it back)"
 
     @staticmethod
     def _resolve_app_cmd(cmd):
