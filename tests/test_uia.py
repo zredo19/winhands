@@ -2268,11 +2268,17 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
         assert d._focus_edit(strip, moved, 9) is True
     d.flat = {9: [strip, {**below, "rect": (900, 265, 1000, 290)}]}
     assert d._focus_edit(strip, {"rect": (476, 260, 1397, 262)}, 9) is True  # narrower now: its middle is over it
+    d.flat = {9: [strip, {**below, "rect": (1000, 365, 1200, 390)}]}  # a fixed panel: the page moved, it did not
+    assert d._focus_edit(strip, moved, 9) is True
     reads = iter([True, False])  # the first read was the old focus: nothing may be typed
     d._ctl = lambda rec: SimpleNamespace(HasKeyboardFocus=next(reads))
     d.flat = {9: [strip, below]}
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is False
     assert len(clicks) == 2
+    reads = iter([True, False])  # the click gave the focus to something else, and the read right after it is old
+    d.flat = {9: [strip]}
+    d._wait_focus = lambda rec, timeout=0.45: timeout == 0.45
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is False
 
 
 def test_a_page_that_goes_blank_again_with_the_same_title_is_woken_again(monkeypatch):

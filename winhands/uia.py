@@ -5598,14 +5598,23 @@ class Desk:
         holds the whole field is its wrapper, not a neighbour."""
         x0, y0, x1, y1 = rec["rect"]
         lx0, ly0, lx1, _ = live["rect"]
-        y -= ly0 - y0  # the window or the page moved since the snapshot
+        ys = {y, y - (ly0 - y0)}  # the page moved since the snapshot; a fixed panel over it did not
         cx = (lx0 + lx1) // 2 - (lx0 - x0)
         for n in self.__dict__.get("flat", {}).get(rec["hwnd"], ()):
             a, b, c, e = n["rect"]
             wraps = a <= x0 and b <= y0 and c >= x1 and e >= y1
-            if n["role"] in INTERACTIVE and n["role"] != "document" and a <= cx < c and b <= y < e and not wraps:
+            if n["role"] in INTERACTIVE and n["role"] != "document" and a <= cx < c and not wraps \
+                    and any(b <= v < e for v in ys):
                 return True
         return False
+
+    def _still_focused(self, rec):
+        """Focus read once more after a pause: the read right after an action can still be the old one."""
+        time.sleep(0.10)
+        try:
+            return bool(self._ctl(rec).HasKeyboardFocus)
+        except Exception:
+            return False
 
     def _focus_edit(self, rec, live, h):
         """Focus a Chromium edit/Monaco/Lexical field in background: auto-scrolls clipped edits into view first;
@@ -5620,7 +5629,7 @@ class Desk:
         live = self._scroll_if_clipped(rec, live, (y0 + y1) // 2)
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-        seen = rec.get("rect") or live["rect"]
+        seen, below = rec.get("rect") or live["rect"], False
         if was_focused and rec.get("role") == "edit" and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
             # A code editor (Power Apps formula bar) shows a 2 px strip on the edge of its bar: a click on the strip
             # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
@@ -5628,14 +5637,10 @@ class Desk:
             if self._control_below(rec, live, y0 + 14):
                 # It has the keyboard, and keys wake the page themselves: no click, so nothing is pressed. Read the
                 # focus again first: the one above can be older than the last action.
-                time.sleep(0.10)
-                try:
-                    return bool(self._ctl(rec).HasKeyboardFocus)
-                except Exception:
-                    return False
-            cy = y0 + 14
+                return self._still_focused(rec)
+            cy, below = y0 + 14, True
         inputs.vclick_at(cx, cy, hwnd=h)
-        if self._wait_focus(rec):
+        if self._wait_focus(rec) and (not below or self._still_focused(rec)):
             time.sleep(0.03 if was_focused else 0.10)  # let heavy Monaco/Power Fx editors mount keybindings on focus
             return True
         # First click missed (e.g. sticky footer covered the edit or occluded renderer dropped it):
