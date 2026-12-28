@@ -14,7 +14,7 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from . import inputs, memory, vision
 from .tabwatch import TabWatch
 from .uia import (BROWSERS, INTERACTIVE, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
-                  _popup_owner, _title, recover_ghosts)
+                  _popup_owner, _title, free_children, recover_ghosts)
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
 LINGER = float(os.environ.get("WINHANDS_LINGER", "90"))           # s overlay stays in "thinking" between steps
@@ -130,7 +130,7 @@ def _init():
     state["tid"] = threading.get_ident()
     d = Desk(DENY)
     d.stop = inputs.check = vision.check = _check
-    d.on_first_ghost = _ensure_watchdog
+    d.on_first_ghost = inputs.on_mark = _ensure_watchdog
     inputs.virtual = VIRTUAL
     inputs.target_hwnd = d.live_hwnd
     inputs.target_closed = d.input_lost
@@ -170,6 +170,8 @@ def _init():
             recover_ghosts()
         except Exception:
             pass
+    else:
+        free_children()
 
 
 def _covered_target(d, region):

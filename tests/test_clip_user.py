@@ -115,7 +115,8 @@ def test_a_late_answer_of_the_page_is_not_a_copy_of_the_user(clip, monkeypatch):
     assert late and clip.data == "de antes"
 
 
-@pytest.mark.parametrize("late, kept", [("texto de la página", "de antes"), ("algo mío", "algo mío")])
+@pytest.mark.parametrize("late, kept", [("texto de la página", "de antes"), ("algo mío", "algo mío"),
+                                        (b"una captura", b"una captura")])
 def test_a_text_from_the_users_own_browser_is_told_by_what_the_page_answers(clip, monkeypatch, late, kept):
     """The user is in another window of the same browser: its copies and the page's have the same owner."""
     pressed = []

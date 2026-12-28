@@ -297,3 +297,20 @@ def test_closing_its_window_gives_the_target_back(desk):
     d.close_openers()
     s.windows.discard(OWN)
     assert s.posted == [(OWN, 0x10)] and d.win.NativeWindowHandle == TARGET and not d.target_closed()
+
+
+@pytest.mark.parametrize("title", ["Sin t\u00edtulo - Brave", "Sin t\u00edtulo - Perfil 1: Microsoft\u200b Edge",
+    "Sin t\u00edtulo y 1 p\u00e1gina m\u00e1s - Personal: Microsoft\u200b Edge",
+    "Untitled and 1 more page - Personal - Microsoft\u200b Edge"])
+def test_a_tab_without_a_page_yet_has_not_loaded(desk, monkeypatch, title):
+    d, s = desk
+    monkeypatch.setattr(uia, "_title", lambda h: title if s.opened else s.tabs[-1])
+    with pytest.raises(TimeoutError, match="has not loaded"):
+        d.open_url(URL, timeout=3)
+
+
+@pytest.mark.parametrize("title", ["Untitled - Notes - Brave", "Pedidos y 1 p\u00e1gina m\u00e1s - Personal: Microsoft\u200b Edge"])
+def test_a_page_with_a_title_has_loaded(desk, monkeypatch, title):
+    d, s = desk
+    monkeypatch.setattr(uia, "_title", lambda h: title if s.opened else s.tabs[-1])
+    assert d.open_url(URL, timeout=3) == title

@@ -174,10 +174,11 @@ class RealInput:
 
     def __enter__(self):
         self.last = self.heard = None  # the user's latest event; the latest one of any origin
-        self.tid, self.on, self._set = 0, False, threading.Event()
+        self.tid, self.on, self.closed, self._set = 0, False, False, threading.Event()
         return self
 
     def __exit__(self, *exc):
+        self.closed = True  # a thread that has not started yet sees it; one that has gets the message
         if self.tid:
             _hooks.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT
         return False
@@ -217,6 +218,8 @@ class RealInput:
         msg = W.MSG()
         _hooks.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         self.tid = _hooks.GetCurrentThreadId()
+        if self.closed:
+            return
         mod = _hooks.GetModuleHandleW(None)
         hs = [_hooks.SetWindowsHookExW(13, key, mod, 0), _hooks.SetWindowsHookExW(14, mouse, mod, 0)]
         self.on = all(hs)
@@ -240,9 +243,11 @@ def _hook_calls():
     u.CallNextHookEx.restype = ctypes.c_ssize_t
     u.UnhookWindowsHookEx.argtypes = (W.HHOOK,)
     u.PostThreadMessageW.argtypes = (W.DWORD, W.UINT, W.WPARAM, W.LPARAM)
+    u.SetPropW.argtypes, u.RemovePropW.argtypes = (W.HWND, W.LPCWSTR, W.HANDLE), (W.HWND, W.LPCWSTR)
     k.GetModuleHandleW.argtypes, k.GetModuleHandleW.restype = (W.LPCWSTR,), W.HMODULE
     return SimpleNamespace(**{n: getattr(u, n) for n in (
-        "SetWindowsHookExW", "CallNextHookEx", "UnhookWindowsHookEx", "PostThreadMessageW", "PeekMessageW", "GetMessageW")},
+        "SetWindowsHookExW", "CallNextHookEx", "UnhookWindowsHookEx", "PostThreadMessageW", "PeekMessageW", "GetMessageW",
+        "SetPropW", "RemovePropW")},
         GetModuleHandleW=k.GetModuleHandleW, GetCurrentThreadId=k.GetCurrentThreadId)
 
 
@@ -542,6 +547,10 @@ def _beside_front(root, fg=None):
         return False
 
 
+MARKED = "winhandsChild"  # window property: pid of the server that has it marked as a child window
+on_mark = None            # starts the watchdog, which repairs the window if this server is killed meanwhile
+
+
 @contextlib.contextmanager
 def _as_child(root):
     """Windows never activates a child window. Hearing it is active, or a click, makes a Chromium window come to the
@@ -554,11 +563,15 @@ def _as_child(root):
     if style & 0x40000000:
         yield
         return
+    if on_mark:
+        on_mark()
     try:
+        _hooks.SetPropW(root, MARKED, os.getpid())
         _u32.SetWindowLongW(root, -16, style | 0x40000000)
         yield
     finally:
         _u32.SetWindowLongW(root, -16, _u32.GetWindowLongW(root, -16) & ~0x40000000)
+        _hooks.RemovePropW(root, MARKED)
 
 
 def _tell_active(root, beside=False):

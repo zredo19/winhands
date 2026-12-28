@@ -214,3 +214,48 @@ def test_the_hooks_tell_injected_input_apart(monkeypatch, flags, kind, mine):
     monkeypatch.setattr(inputs, "_hooks", fake)
     r._listen()
     assert (r.last > 0) is mine and r.heard > 0 and heard == [13, 14]  # and both hooks removed
+
+
+def test_a_target_that_moved_during_the_wait_is_not_clicked(monkeypatch):
+    d, sent, rec = _desk(monkeypatch, "Enlace", "hyperlink")
+    Clock(monkeypatch, lambda t: t)
+    monkeypatch.setattr(d, "_live", lambda r: dict(rec, rect=(10, 400, 60, 420)))  # a banner loaded above it
+    with pytest.raises(uia.StaleTarget, match="moved"):
+        d.click(1)
+    assert sent == []
+
+
+def test_a_hook_thread_that_starts_late_leaves_no_hook(monkeypatch):
+    fake = SimpleNamespace(PeekMessageW=lambda *a: 0, GetCurrentThreadId=lambda: 7, GetModuleHandleW=lambda n: 0,
+                           PostThreadMessageW=lambda *a: 1, SetWindowsHookExW=lambda *a: pytest.fail("installed a hook"))
+    monkeypatch.setattr(inputs, "_hooks", fake)
+    with inputs.RealInput() as r:
+        pass
+    r._listen()
+
+
+def test_a_window_left_marked_by_a_dead_session_is_a_normal_one_again(monkeypatch):
+    """The server was killed inside _as_child(): real windows, one of a dead session and one of a live one."""
+    u = ctypes.WinDLL("user32")
+    u.CreateWindowExW.restype = ctypes.c_void_p
+    u.CreateWindowExW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32] + [ctypes.c_int] * 4 \
+        + [ctypes.c_void_p] * 4
+    u.DestroyWindow.argtypes = [ctypes.c_void_p]
+    hs = [u.CreateWindowExW(0, "STATIC", "winhands test", 0x80000000, 0, 0, 9, 9, None, None, None, None) for _ in "ab"]
+    style = lambda h: uia._u32.GetWindowLongW(h, -16) & 0x40000000
+    monkeypatch.setattr(uia, "_alive_pid", lambda pid: pid == 222)
+    try:
+        for h, pid in zip(hs, (111, 222)):
+            monkeypatch.setattr(inputs.os, "getpid", lambda pid=pid: pid)
+            mark = inputs._as_child(h)
+            mark.__enter__()
+            assert style(h)
+            if h == hs[0]:
+                killed = mark  # never leaves
+        uia.free_children()
+        assert not style(hs[0]) and style(hs[1])
+        mark.__exit__(None, None, None)
+        assert not style(hs[1]) and not any(uia._mu.GetPropW(h, inputs.MARKED) for h in hs)
+    finally:
+        for h in hs:
+            u.DestroyWindow(h)

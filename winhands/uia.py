@@ -2088,10 +2088,27 @@ def _journal_placement(h):
     return None
 
 
+def free_children():
+    """Windows that a dead winhands left marked as child windows (inputs._as_child) are normal ones again: marked, they
+    cannot come to the front."""
+    @_ENUM_PROC
+    def cb(h, _):
+        pid = _mu.GetPropW(h, inputs.MARKED)
+        if pid and not _alive_pid(pid):
+            _u32.SetWindowLongW(h, -16, _u32.GetWindowLongW(h, -16) & ~0x40000000)
+            _mu.RemovePropW(h, inputs.MARKED)
+        return True
+    try:
+        _u32.EnumWindows(cb, 0)
+    except Exception:
+        pass  # the parked windows matter more
+
+
 def recover_ghosts():
     """Put back the windows that a dead winhands left parked off-screen at (-16000, 0), minimized where they were.
     A window the user already moved back on screen is left alone. Returns how many were restored."""
     n = 0
+    free_children()
     for f in _GHOST_DIR.glob("ghosts-*.json"):
         try:
             pid = int(f.stem.split("-", 1)[1])
@@ -3254,7 +3271,14 @@ OPENER = """<!doctype html><meta charset="utf-8"><title>%(mark)s</title>
 <script>b.onclick = () => { const s = document.createElement("script"); s.src = "%(name)s.js?" + Date.now();
 s.onload = () => { s.remove(); const a = document.createElement("a"); a.href = self.next; a.target = "_blank";
 a.rel = "noopener noreferrer"; a.click(); }; document.head.append(s); };</script>"""
-_UNTITLED = ("", "sin título", "untitled", "about:blank", "nueva pestaña", "new tab")
+# "Untitled - Brave", and in Edge "Untitled and 1 more page - Personal: Microsoft Edge"
+_UNTITLED = re.compile(r"(|sin título|untitled|about:blank|nueva pestaña|new tab)(\s+\S+ \d+ .*)?", re.I)
+
+
+def _no_page_yet(title):
+    title = re.sub(r" - (?:(?! - ).)*: (Microsoft\u200b? Edge)$", r" - \1", title)
+    return bool(_UNTITLED.fullmatch(title.rsplit(" - ", 1)[0].strip()))
+
 
 
 def _browser_command(h):
@@ -5351,7 +5375,10 @@ class Desk:
                 "done; it can be used once that window is not in front")
 
         def again():
-            why = stale_reason(rec, self._live(rec))
+            now = self._live(rec)
+            why = stale_reason(rec, now)
+            if not why and any(abs(a - b) > 4 for a, b in zip(now["rect"], live["rect"])):
+                why = "moved"  # act() clicks where it was
             if why:
                 raise StaleTarget(f"id {i} {why}; observe again")
         return inputs.in_user_pause(f"click {rec['name']!r}", act, again)
@@ -5861,9 +5888,9 @@ class Desk:
                 try:
                     seen = [t for t in ours if t != sentinel]
                     known = seen or ([shown] if shown and inputs.user_idle() < 3 else [])
-                    if unsure and known and not any((unsure[0] or "") in t or shows_part_of(t, unsure[0] or "")
-                                                    for t in known):
-                        prev = unsure[1]  # not a text of the page (or it is an image): the user copied it
+                    if unsure and (unsure[0] is None or known and not any(
+                            unsure[0] in t or shows_part_of(t, unsure[0]) for t in known)):
+                        prev = unsure[1]  # an image or files, or not a text of the page: the user copied it
                     _clip_give_back(prev, ours, h)
                 except Exception:
                     pass
@@ -7046,7 +7073,7 @@ class Desk:
         title = _title(h)
         if title.startswith(mark):
             raise TimeoutError("no page was left open: the address was probably a download, and the browser closed its tab")
-        if not loaded and title.rsplit(" - ", 1)[0].strip().lower() in _UNTITLED:  # a title that keeps changing has loaded
+        if not loaded and _no_page_yet(title):  # a title that keeps changing has loaded
             raise TimeoutError(f"the page has not loaded after {timeout:g} s: its window shows {title!r}. It may be slow, or "
                                "a download. wait_for() what you need there")
         return title
@@ -7071,7 +7098,7 @@ class Desk:
             t, now = _title(h), time.monotonic()
             if t != last:
                 last, since = t, now
-            elif t.rsplit(" - ", 1)[0].strip().lower() not in _UNTITLED and now - since >= 0.6:
+            elif not _no_page_yet(t) and now - since >= 0.6:
                 return not t.startswith(mark)
             time.sleep(0.03)
         return False
