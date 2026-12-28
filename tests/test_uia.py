@@ -2266,6 +2266,12 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
         d.flat = {9: [strip, other]}
         assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
         assert d._focus_edit(strip, moved, 9) is True
+    d.flat = {9: [strip, {**below, "rect": (900, 265, 1000, 290)}]}
+    assert d._focus_edit(strip, {"rect": (476, 260, 1397, 262)}, 9) is True  # narrower now: its middle is over it
+    reads = iter([True, False])  # the first read was the old focus: nothing may be typed
+    d._ctl = lambda rec: SimpleNamespace(HasKeyboardFocus=next(reads))
+    d.flat = {9: [strip, below]}
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is False
     assert len(clicks) == 2
 
 

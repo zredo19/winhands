@@ -5597,8 +5597,9 @@ class Desk:
         """Did the last snapshot show another control at height y, under the middle of this thin field? One that
         holds the whole field is its wrapper, not a neighbour."""
         x0, y0, x1, y1 = rec["rect"]
-        y -= live["rect"][1] - y0  # the window or the page moved since the snapshot
-        cx = (x0 + x1) // 2
+        lx0, ly0, lx1, _ = live["rect"]
+        y -= ly0 - y0  # the window or the page moved since the snapshot
+        cx = (lx0 + lx1) // 2 - (lx0 - x0)
         for n in self.__dict__.get("flat", {}).get(rec["hwnd"], ()):
             a, b, c, e = n["rect"]
             wraps = a <= x0 and b <= y0 and c >= x1 and e >= y1
@@ -5625,7 +5626,13 @@ class Desk:
             # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
             # Without the focus it may be a plain field almost out of view, with a button below: its centre is clicked.
             if self._control_below(rec, live, y0 + 14):
-                return True  # it has the keyboard, and keys wake the page themselves: no click, so nothing is pressed
+                # It has the keyboard, and keys wake the page themselves: no click, so nothing is pressed. Read the
+                # focus again first: the one above can be older than the last action.
+                time.sleep(0.10)
+                try:
+                    return bool(self._ctl(rec).HasKeyboardFocus)
+                except Exception:
+                    return False
             cy = y0 + 14
         inputs.vclick_at(cx, cy, hwnd=h)
         if self._wait_focus(rec):
