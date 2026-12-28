@@ -144,3 +144,25 @@ def test_a_click_on_an_option_goes_to_the_window_of_the_list(monkeypatch):
     shown.clear()                                                        # a list the page draws itself
     d.click(2)
     assert sent[1:] == [(45, 50, {"hwnd": 9})] * 2
+
+
+def test_a_list_enabled_after_the_last_look_can_be_changed(monkeypatch):
+    d, box, _ = _list(monkeypatch, ["a", "b"], "a", enabled=False)
+    d._checked(10)[0]["el"] = SimpleNamespace(CurrentIsEnabled=1, CurrentHasKeyboardFocus=0)
+    d.set_value(10, "b")
+    assert box["v"] == "b"
+
+
+@pytest.mark.parametrize("before, after, ok", [("+54", "+56", True), ("", "", True), ("+54", "+54", False)])
+def test_a_list_drawn_by_the_page_may_show_a_short_label_or_nothing(monkeypatch, before, after, ok):
+    d, box, _ = _list(monkeypatch, [], before)
+    opt = {"role": "list item", "name": "Chile (+56)", "id": 7}
+    d.reg = SimpleNamespace(id_of=lambda n: n["id"])
+    d._snap = lambda w: (None, [opt] if box["open"] else [])
+    d.click = lambda i: box.update(open=i == 10, v=after if i == 7 else box["v"])
+    if ok:
+        d.set_value(10, "Chile (+56)")
+        assert box["v"] == after and not box["open"]
+    else:
+        with pytest.raises(RuntimeError, match="after picking"):
+            d.set_value(10, "Chile (+56)")

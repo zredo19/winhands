@@ -113,3 +113,31 @@ def test_a_late_answer_of_the_page_is_not_a_copy_of_the_user(clip, monkeypatch):
     monkeypatch.setattr(uia, "_clip_give_back", give_back)
     _desk().copy()
     assert late and clip.data == "de antes"
+
+
+@pytest.mark.parametrize("late, kept", [("texto de la página", "de antes"), ("algo mío", "algo mío")])
+def test_a_text_from_the_users_own_browser_is_told_by_what_the_page_answers(clip, monkeypatch, late, kept):
+    """The user is in another window of the same browser: its copies and the page's have the same owner."""
+    pressed = []
+
+    def key(k, **kw):
+        if k == "ctrl+c":
+            pressed.append(k)
+            if len(pressed) == 2:
+                clip.data, clip.owner = "texto de la página", 9
+
+    def keep(*a, _real=uia._clip_keep):
+        if len(pressed) == 1:
+            clip.data, clip.owner = late, 9                  # between the first try and the second
+        return _real(*a)
+    monkeypatch.setattr(uia, "_clip_keep", keep)
+    monkeypatch.setattr(uia.inputs, "vkey", key)
+    d = _desk()
+    rec = {"hwnd": 9, "role": "edit", "name": "Nota", "value": "", "rect": (0, 0, 9, 9)}
+    d._id, d._checked = lambda *a: 1, lambda i: (rec, {"rect": rec["rect"]})
+    d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=True, NativeWindowHandle=0)
+    d._read_value = lambda r: "texto de la página"
+    d._require_focus = lambda *a: None
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 9, GetWindowRect=lambda *a: 0))
+    assert d.copy(id=1) == "texto de la página"
+    assert len(pressed) == 2 and clip.data == kept

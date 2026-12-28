@@ -6030,6 +6030,21 @@ def test_other_sessions_do_not_take_back_a_window_the_user_just_picked(monkeypat
     assert gave == [77]                                                  # nobody picked it: self-activation
 
 
+def test_the_picked_mark_ends_when_the_user_leaves_that_window(monkeypatch):
+    from winhands import uia
+    told, idle = {9}, [0.05]
+    monkeypatch.setattr(uia, "_told_picked", lambda h, secs=5.0: h in told)
+    monkeypatch.setattr(uia, "_forget_picked", told.discard)
+    g, gave = _guard(monkeypatch, idle=3.0)
+    monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle[0])
+    g.prev = 9
+    g.check(77)                                                          # back to their editor
+    assert not told
+    idle[0] = 3.0
+    g.check(9)
+    assert gave == [77] and g.user == 77                                 # it came up by itself: not their choice
+
+
 def test_picked_mark_is_read_by_other_sessions_and_expires(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia

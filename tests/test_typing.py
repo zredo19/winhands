@@ -13,7 +13,7 @@ def _set(value):
     return lambda box, text: box.__setitem__("v", value(text) if callable(value) else value)
 
 
-def _typing(monkeypatch, name, value, paste=None, vtext=None, on_key=None):
+def _typing(monkeypatch, name, value, paste=None, vtext=None, on_key=None, rect=(100, 40, 600, 68), **more):
     """A Chromium field with a live value: paste(box, text), vtext(box, text) and on_key(box, key) change box["v"]."""
     box, events, now = {"v": value}, [], [0.0]
 
@@ -24,7 +24,7 @@ def _typing(monkeypatch, name, value, paste=None, vtext=None, on_key=None):
     d.stop = lambda: None
     d._reset_wake = lambda h=None: None
     d._chat_guard = lambda *a, **k: None
-    rec = {"hwnd": 9, "role": "edit", "name": name, "settable": True, "rect": (100, 40, 600, 68)}
+    rec = {"hwnd": 9, "role": "edit", "name": name, "settable": True, "rect": rect, **more}
     d._id = lambda i, n, r: 10
     d._checked = lambda i: (rec, {"rect": rec["rect"], "role": "edit"})
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
@@ -107,9 +107,39 @@ def test_type_accepts_a_page_that_formats_or_shows_no_value(monkeypatch):
     d, box, events = _typing(monkeypatch, "Monto", "260", vtext=_set("260"))  # it selects its text on focus
     d.type("260", id=10, enter=True)
     assert events == ["vtext", "enter"]
-    d, box, events = _typing(monkeypatch, "Mensaje", "", vtext=lambda b, t: None)  # it never shows one: cannot tell
+    # the 1 px field where a terminal or code editor catches the keys never shows one: cannot tell
+    d, box, events = _typing(monkeypatch, "Terminal input", "", vtext=lambda b, t: None, rect=(100, 40, 101, 58))
     d.type("hola", id=10, enter=True)
     assert events == ["vtext", "enter"]
+
+
+def test_type_tells_when_an_empty_field_stays_empty_and_waits_for_a_slow_page(monkeypatch):
+    d, box, events = _typing(monkeypatch, "Nombre", "", vtext=lambda b, t: None)
+    with pytest.raises(RuntimeError, match="was not written"):
+        d.type("Juan Perez", id=10, enter=True)
+    assert "enter" not in events
+    d, box, events = _typing(monkeypatch, "Nombre", "", vtext=lambda b, t: None)
+    slow, naps = uia.time.sleep, []
+
+    def sleep(s):
+        naps.append(s)
+        slow(s)
+        if len(naps) == 8:
+            box["v"] = "Juan Perez"
+    monkeypatch.setattr(uia.time, "sleep", sleep)
+    d.type("Juan Perez", id=10, enter=True)
+    assert events == ["vtext", "enter"]
+
+
+def test_a_field_of_the_page_called_address_is_not_the_address_bar(monkeypatch):
+    d, box, events = _typing(monkeypatch, "Email address", "", frame=False)
+    d._beside_user = lambda h: True                         # the user is in another window of the browser
+    d.type("ana@x.com", id=10)
+    assert box["v"] == "ana@x.com" and events == ["vtext"]
+    d, box, events = _typing(monkeypatch, "Email address", "", frame=True)
+    d._beside_user = lambda h: True
+    with pytest.raises(uia.inputs.UserInFront):
+        d.type("ana@x.com", id=10)
 
 
 def test_type_never_checks_or_shows_a_password(monkeypatch):
@@ -143,6 +173,13 @@ def test_find_names_the_same_element_under_another_role():
     assert d.find(role="edit", name="Otra cosa") == "(none)"
     with pytest.raises(LookupError, match='group "Buscar"'):
         d._id(None, "Buscar", "edit")
+
+
+def test_info_tells_whether_it_is_enabled_and_focused_now(monkeypatch):
+    d, _, _ = _typing(monkeypatch, "Guardar", "", enabled=False, focused=False)
+    d._checked(10)[0]["el"] = SimpleNamespace(CurrentIsEnabled=1, CurrentHasKeyboardFocus=1)
+    got = d.info(10)
+    assert got["enabled"] is True and got["focused"] is True
 
 
 def test_info_reads_one_element_whole(monkeypatch):

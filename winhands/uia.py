@@ -985,6 +985,13 @@ def _clip_foreign(ours, h=0):
     return True
 
 
+def _clip_same_app(h):
+    """Was the clipboard written by the program of window h? With the user in another window of that browser it can be
+    their copy or a late answer of the page: only what the page answers next tells."""
+    owner = _mu.GetClipboardOwner()
+    return bool(owner and _pid(owner) == _pid(h))
+
+
 def _clip_keep(prev, ours, h=0):
     """What to give back at the end: a newer copy of the user's when there is one, else `prev`."""
     if _clip_foreign(ours, h):
@@ -2387,6 +2394,10 @@ def _tell_picked(h):
     _mu.SetPropW(h, _PICKED, int(time.monotonic() * 1000) & 0x7FFFFFFF | 1)
 
 
+def _forget_picked(h):
+    _mu.RemovePropW(h, _PICKED)
+
+
 def _told_picked(h, secs=5.0):
     """Did a guard, of this or another session, just see the user pick window `h`?"""
     t = _mu.GetPropW(h, _PICKED) or 0
@@ -2897,6 +2908,11 @@ class FocusGuard:
     def check(self, h):
         prev, self.prev = self.prev, h
         u = self.user
+        if prev and h and h != prev:
+            left = _u32.GetAncestor(prev, 3) or prev
+            if (_told_picked(left) and (_u32.GetAncestor(h, 3) or h) != left and inputs.user_idle() < PICK_IDLE
+                    and _user_window(h) and not _is_switcher(h)):
+                _forget_picked(left)  # the user went on to another window: if that one comes up now, nobody picked it
         root = self._picked_parked(h, prev)
         if root:
             self._notify_visibility(h)
@@ -5711,7 +5727,7 @@ class Desk:
             prev = _clip_save()
             sentinel = f"__WINHANDS_COPY_{time.monotonic_ns()}__"
             ours = {sentinel}  # any other text found at the end was copied by the user
-            used = False
+            used, unsure = False, None  # unsure: (text, snapshot) that may be the user's copy or the page's late answer
             min_len = 0 if is_doc else (len((rec.get("value") or "").rstrip("…").strip()) if rec else 0)
             doc_url = (rec.get("value") or "").strip() if (is_doc and rec) else ""
             bare_url = re.sub(r"^https?://", "", doc_url, flags=re.I).rstrip("/") if doc_url else ""
@@ -5725,9 +5741,13 @@ class Desk:
                 return bool(bare_url) and re.sub(r"^https?://", "", t, flags=re.I).rstrip("/") == bare_url
 
             def _grab_once(wait=_wait, tries=2):
-                nonlocal prev, used
+                nonlocal prev, used, unsure
                 if used:
-                    prev = _clip_keep(prev, ours, h)
+                    new = _clip_keep(prev, ours, h)
+                    if new is not prev and _clip_same_app(h):
+                        unsure = (_clip_get(), new)
+                    else:
+                        prev = new
                 used = True
                 _clip_set_transient(sentinel)
                 if inputs.virtual:
@@ -5792,6 +5812,9 @@ class Desk:
                 return "" if is_doc else (shown or rec.get("value", "")) if rec else ""
             finally:
                 try:
+                    seen = [t for t in ours if t != sentinel]
+                    if unsure and seen and not any((unsure[0] or "") in t for t in seen):
+                        prev = unsure[1]  # not a text of the page (or it is an image): the user copied it
                     _clip_give_back(prev, ours, h)
                 except Exception:
                     pass
@@ -5919,7 +5942,8 @@ class Desk:
 
     @staticmethod
     def _is_address_bar(rec):
-        return rec.get("role") == "edit" and any(
+        # "frame": it belongs to the browser, not to the page ("Email address")
+        return rec.get("role") == "edit" and rec.get("frame", True) and any(
             k in (rec.get("name") or "").lower() for k in ("direcciones", "address", "search bar", "url"))
 
     def _bar_holds(self, rec, want, h, timeout=0.8):
@@ -5945,14 +5969,16 @@ class Desk:
             time.sleep(0.05)
 
     def _check_typed(self, rec, text, before, enter):
-        """type() adds text to a field: raise when the value did not change or holds only the start of the text. No
+        """type() adds text to a field: raise when the value did not change, or stays empty, or holds only the start of the text. No
         second try (it could write twice). A page may write it its own way (3/5/2026 -> 03/05/2026) or take it out of
-        the field (tags). A field that shows nothing before and after (some rich editors) cannot be checked."""
+        the field (tags). The tiny field where a terminal or code editor catches the keys never shows a value."""
+        x0, y0, x1, y1 = rec["rect"]
+        tiny = x1 - x0 < 40 or y1 - y0 < 12
         plain = lambda t: "".join(c for c in t if c.isalnum()).casefold()
         want, end = plain(text), time.monotonic() + 1.2
         while want:
             got = self._read_value(rec)
-            if not got and not before or got is None:
+            if got is None or (tiny and not got and not before):
                 return
             now = plain(got)
             if (want in now and (got != before or now == want)) or len(got) >= UIA_VALUE_CAP or "\u2026" in got:
@@ -5962,7 +5988,7 @@ class Desk:
                 if all(c in rest for c in want):
                     return  # all there, in order, with characters the page added
             if time.monotonic() >= end:
-                if "\n" in text:
+                if "\n" in text and (got or before):
                     return  # code editors show only some of the lines: cannot tell
                 if got != before:
                     old = plain(before)
@@ -5977,6 +6003,14 @@ class Desk:
             self.stop()
             time.sleep(0.05)
 
+    @staticmethod
+    def _state_now(rec, prop, key):
+        """A yes/no property read live; what the last snapshot said when it cannot be read."""
+        try:
+            return bool(getattr(rec["el"], prop))
+        except Exception:
+            return rec.get(key)
+
     def info(self, id=None, name=None, role=None):
         """One element read live and whole -> dict(id, role, name, value, rect, enabled, focused). observe() and find()
         cut long names and values."""
@@ -5987,8 +6021,8 @@ class Desk:
         except Exception:
             full = None
         return {"id": i, "role": rec.get("role"), "name": full or rec.get("name") or "", "value": self._read_value(rec),
-                "rect": tuple(live["rect"]), "enabled": live.get("enabled", rec.get("enabled")),
-                "focused": live.get("focused", rec.get("focused"))}
+                "rect": tuple(live["rect"]), "enabled": self._state_now(rec, "CurrentIsEnabled", "enabled"),
+                "focused": self._state_now(rec, "CurrentHasKeyboardFocus", "focused")}
 
     def _drop_list(self, rec):
         """The drop-down list (combo box) that holds this option, else None."""
@@ -6049,10 +6083,11 @@ class Desk:
         want = _squash(value).casefold()
         shows = lambda: _squash(self._read_value(rec) or "").casefold()
         same = lambda name: _squash(name).casefold() == want
-        if shows() == want:
+        first, drawn = shows(), False
+        if first == want:
             return
         label = f"{rec.get('role')} {_clip(rec.get('name') or '')!r}"
-        if rec.get("enabled") is False:
+        if self._state_now(rec, "CurrentIsEnabled", "enabled") is False:
             raise ValueError(f"{label} is disabled: it cannot be changed now")
         old = set()  # list items of the page that were there before the list opened
         if not self._expanded(rec):
@@ -6082,6 +6117,7 @@ class Desk:
                 hit = next((n for n in opts if same(n["name"])), None)
                 if hit:
                     self.click(self.reg.id_of(hit))
+                    drawn = True
                     break
             if time.monotonic() >= end:
                 break
@@ -6089,11 +6125,15 @@ class Desk:
             self._close_list(rec)
             raise LookupError(f"{label} has no option {_clip(value)!r} to pick: nothing was changed. Options: "
                               + (", ".join(repr(_clip(n)) for n in names[:60]) or "(none could be read)"))
+        def done():
+            now = shows()
+            # one drawn by the page may show a shorter label ("+56" for "Chile (+56)") or tell no value at all
+            return now == want or drawn and not self._expanded(rec) and (now != first or not now)
         end = time.monotonic() + 2
-        while shows() != want and time.monotonic() < end:
+        while not (ok := done()) and time.monotonic() < end:
             self.stop()
             time.sleep(0.05)
-        if shows() != want:
+        if not ok:
             self._close_list(rec)
             raise RuntimeError(f"{label} shows {_clip(self._read_value(rec) or '')!r} after picking {_clip(value)!r}: "
                                "check it before saving")
