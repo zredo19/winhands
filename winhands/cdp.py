@@ -16,7 +16,7 @@ import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess,
 
 from . import vision
 from .uia import (GuardBlocked, INTERACTIVE, NON_RISKY_CLICK_ROLES, Registry, StaleTarget, _clip, collapse_lists,
-                  diff, flatten, is_chat, node_line, render, risky)
+                  all_nodes, diff, flatten, is_chat, node_line, render, risky)
 
 KINDS = ("brave", "chrome", "edge")
 BROWSER_EXES = {
@@ -824,12 +824,15 @@ class OwnBrowser:
         urls = [u for u in urls if u][:1]
         self.dir.mkdir(parents=True, exist_ok=True)
         with _Lock(self.dir / "winhands.lock"):
-            ep = self.endpoint()
+            ep = self.endpoint(cache_neg=False)
             if ep:
                 return ep
             end = time.monotonic() + 8
-            while _profile_in_use(self.dir) and time.monotonic() < end:  # a closing instance still holds it
-                time.sleep(0.2)
+            while _profile_in_use(self.dir) and time.monotonic() < end:  # a closing instance still holds it, or
+                time.sleep(0.2)                                          # it runs and is slow to answer
+                ep = self.endpoint(cache_neg=False)
+                if ep:
+                    return ep
             if _profile_in_use(self.dir):
                 raise RuntimeError(f"{self.dir} is in use by a {self.kind} without a debugging port (opened by hand?):"
                                    f" close that window first")
@@ -850,7 +853,7 @@ class OwnBrowser:
 
     def quit(self, cli=None, timeout=12.0):
         """Close it: Browser.close (graceful, saves cookies), then kill what is left. True if it was running."""
-        ep = self.endpoint()
+        ep = self.endpoint(cache_neg=False)
         if not ep:
             return False
         try:
@@ -1621,7 +1624,7 @@ class CDPDesk:
         if tree is None:
             tree = _doc_node(("cdp", sid, "root", "doc"), a["title"], [], sid, "")
         tree = collapse_lists(tree)
-        flat = flatten(tree)
+        flat = all_nodes(tree)
         self.reg.assign(a["target_id"], flat)
         self.flat[a["target_id"]] = flat
         return tree, flat
@@ -1653,7 +1656,7 @@ class CDPDesk:
                     "target_id": self.active["target_id"]}
         a = self.active
         tid = a["target_id"]
-        lines = self.reg.lines(flat)
+        lines = self.reg.lines([n for n in flat if not n.get("offlist")])
         head = self._tab_line()
         if mode == "diff" and tid in self.last and self.last_url.get(tid) == a["url"]:
             body = diff(self.last[tid], lines, cap=cap)

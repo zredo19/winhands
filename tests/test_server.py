@@ -268,8 +268,10 @@ def test_exec_and_observe_always_release_window_locks(monkeypatch):
     server._exec("done()", confirm=False)
     assert unlocks == [False, False, True]
 
+    for code in ("import sys; sys.exit()", "raise KeyboardInterrupt"):  # must never reach the server
+        assert "ERROR: " in server._exec(code, confirm=False)[0]
     server._exec("raise RuntimeError('boom')", confirm=False)
-    assert unlocks == [False, False, True, False]
+    assert unlocks == [False, False, True, False, False, False]
 
 
 def test_run_ocr_and_find_text_default_to_target_window_hwnd(monkeypatch):
@@ -714,3 +716,18 @@ def test_an_idle_browser_object_does_not_allow_starting_one_unasked(monkeypatch)
         server._namespace(d, c)["browser"]("https://x")
     c.running = lambda: True
     assert server._namespace(d, c)["browser"]("https://x") == "started"
+
+
+def test_new_tab_never_starts_a_browser_unasked_even_with_an_idle_browser_object(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from winhands import server, uia
+    d = object.__new__(uia.Desk)
+    d.confirmed = False
+    c = SimpleNamespace(active=None, running=lambda: False, new_tab=lambda *a: "started")
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+    ns = server._namespace(d, c)
+    with pytest.raises(uia.GuardBlocked):
+        ns["new_tab"]("https://x")
+    d.confirmed = True
+    assert ns["new_tab"]("https://x") == "started"

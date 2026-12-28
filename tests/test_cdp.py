@@ -869,3 +869,37 @@ def test_coming_back_to_a_tab_never_diffs_against_ids_already_forgotten():
     c.last["T1"], c.last_url["T1"], c.goals["T1"] = c.reg.lines(nodes), "https://a.test", "https://goal.test"
     c._prune_tab("T1", still_open=True)
     assert "T1" not in c.last and "T1" not in c.last_url and c.goals["T1"] == "https://goal.test"
+
+
+def test_observe_shows_and_finds_the_controls_inside_list_items():
+    link = _node(4, "hyperlink", "Home")
+    item = {**_node(3, "list item", "Home page"), "children": [link]}
+    more = [{**_node(100 + i, "list item", f"Row {i}"), "children": [_node(200 + i, "button", f"Go {i}")]} for i in range(30)]
+    tree = {**_node(1, "document", "Studio"), "children": [{**_node(2, "list", "Menu"), "children": [item, *more]}]}
+    c, _ = _desk({}, [])
+    c._act = lambda **kw: (c.cli, "S1")
+    c._refresh_meta = lambda: None
+    c._session_tree = lambda sid, budget: tree
+    text = c.observe()["text"]                          # every page with a menu raised KeyError here
+    assert 'hyperlink "Home"' in text and 'Go 29' not in text
+    assert c.find(name="Home", role="hyperlink", raw=True) and c.find(name="Go 29", raw=True)
+    assert "Go 29" not in "\n".join(c.last["T1"].values())
+
+
+def test_launch_and_quit_ask_a_slow_browser_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(cdp, "HOME", tmp_path)
+    monkeypatch.setattr(cdp, "find_exe", lambda kind: "C:/fake/brave.exe")
+    monkeypatch.setattr(cdp, "_DEAD_PORTS", {})
+    monkeypatch.setattr(cdp, "_profile_in_use", lambda d: True)
+    monkeypatch.setattr(cdp.time, "sleep", lambda s: None)
+    ws, answers = ("127.0.0.1", 9222, "/devtools/browser/x"), [None, None, True]
+    monkeypatch.setattr(cdp, "_http_ws_url", lambda port, timeout=0.5: ws if answers.pop(0) else None)
+    ob = cdp.OwnBrowser("brave")
+    ob.dir.mkdir()
+    ob.port_file.write_text("9222\n/devtools/browser/x", encoding="utf-8")
+    assert ob.endpoint() is None
+    assert ob.launch() == ws                            # slow twice, then it answers: never "opened by hand"
+    ob_calls = []
+    cdp._DEAD_PORTS[str(ob.port_file)] = ((ob.port_file.stat().st_mtime_ns, ob.port_file.stat().st_size), float("inf"))
+    monkeypatch.setattr(ob, "endpoint", lambda cache_neg=True: ob_calls.append(cache_neg))
+    assert ob.quit() is False and ob_calls == [False]

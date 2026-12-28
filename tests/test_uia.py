@@ -5716,3 +5716,58 @@ def test_settled_accepts_a_forced_case_and_the_default_of_an_emptied_field(monke
     assert ok("ABC", "abc", "ABC") is False                     # nothing was written: the old text is still there
     assert ok("$0.00", "", "$15.00") is True and ok("__/__/____", "", "01/02/2026") is True
     assert ok("$15.00", "", "$15.00") is False and ok("old", "", "old") is False
+
+
+def test_a_dialog_parked_with_its_owner_is_not_taken_for_a_window_of_another_session(monkeypatch, tmp_path):
+    from winhands import uia
+    d, st = _far_window(monkeypatch, tmp_path)
+    d.parked = {9: (4, 100, 100)}
+    assert d.ensure_ghost(9) is False and 9 not in d.ghosts
+    d.parked = {}                                                # parked by another session: it has an owner
+    uia._u32.GetAncestor = lambda h, flag: 4
+    assert d.ensure_ghost(9) is False and 9 not in d.ghosts
+
+
+def _win32_edit(monkeypatch, answer):
+    import ctypes
+    from types import SimpleNamespace
+    from winhands import uia
+    log = []
+
+    def send(h, m, w, l, *a):
+        if m == 0x00C2:
+            log.append(ctypes.wstring_at(l))
+            return answer
+        return 1
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "_u32", SimpleNamespace(SendMessageTimeoutW=send, IsWindow=lambda h: 1))
+    monkeypatch.setattr(uia.inputs, "vtext", lambda s, hwnd=None: log.append(("vtext", s)))
+    d = object.__new__(uia.Desk)
+    d._ctl = lambda rec: SimpleNamespace(NativeWindowHandle=5)
+    return d, log
+
+
+def test_win32_edit_keeps_line_breaks_and_a_slow_one_is_never_written_twice(monkeypatch):
+    import pytest
+    from winhands import uia
+    d, log = _win32_edit(monkeypatch, 1)
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Edit")
+    d._set_text({}, "a\nb\r\nc")
+    assert log == ["a\r\nb\r\nc"]                               # a classic Edit joins lines split by a lone \n
+    d, log = _win32_edit(monkeypatch, 0)                         # did not answer in time: it may still apply it
+    with pytest.raises(uia.inputs.InputNotDelivered):
+        d._set_text({}, "invoice")
+    assert log == ["invoice"]
+
+
+def test_paste_without_replace_never_sends_ctrl_v_twice(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from winhands import uia
+    d, log = _paste_desk(monkeypatch, lambda log: SimpleNamespace(wait=lambda s: False))
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    clock = [0.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: clock.__setitem__(0, clock[0] + 0.3) or clock[0])
+    with pytest.raises(RuntimeError, match="paste timed out"):
+        d.paste("formula", hwnd=9)
+    assert log.count(("key", "ctrl+v")) == 1

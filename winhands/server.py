@@ -750,7 +750,7 @@ def _namespace(d, c=None):
         save_skill=memory.save_skill, skills=memory.skills, done=done, overlay=overlay, browser=browser,
     )
     for meth in ("tabs", "tab", "new_tab", "close_tab", "navigate", "reload", "back", "forward", "js", "hover", "dialog"):
-        ns[meth] = getattr(c_explicit, meth) if c_explicit is not None else _cdp_call(meth)
+        ns[meth] = _cdp_call(meth)
     loaded = memory.load_skills(ns)
     state["skills_loaded"] = loaded
     return ns
@@ -985,8 +985,7 @@ def _exec(code, confirm):
         if last is not None:
             _echo_last(eval(compile(ast.Expression(last.value), "<run>", "eval"), ns), _print)
     except BaseException as e:
-        if isinstance(e, (KeyboardInterrupt, SystemExit)):
-            raise
+        # (exit() in the agent's code is an error like any other: raised from here it would stop the whole server)
         aborted = isinstance(e, (Killed, RunTimeout))
         inputs.release_all()
         tb = traceback.format_exception(type(e), e, e.__traceback__)

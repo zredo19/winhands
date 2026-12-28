@@ -3091,6 +3091,9 @@ class Desk:
                     occ.poke()
                 return True
             iconic = bool(_u32.IsIconic(h))
+            if not iconic and _parked_far(h) and (h in (self.__dict__.get("parked") or ())
+                                                  or getattr(_u32, "GetAncestor", lambda x, f: x)(h, 3) not in (0, h)):
+                return False  # a dialog moved off-screen along with its owner (GA_ROOTOWNER): it goes back with it
             if not iconic and _parked_far(h):
                 # Another session parked it: share it, keeping its real position (that session may leave first)
                 wp0 = _journal_placement(h)
@@ -5260,9 +5263,10 @@ class Desk:
                     # keep the text on the clipboard until the app really read it (a background page can take
                     # seconds); restoring earlier makes it paste the user's old clipboard. If the first Ctrl+V
                     # goes unread (cold Monaco focus or dropped WA_ACTIVE), re-arm WA_ACTIVE, re-focus, and retry once.
-                    can_retry = inputs.virtual and (rec is not None or is_chr)
-                    # (without replace, a first Ctrl+V that was only late would paste the text twice: wait longer)
-                    first_budget = min(1.2 if replace else 4.0, PASTE_READ_TIMEOUT) if can_retry else PASTE_READ_TIMEOUT
+                    # Without replace there is no second one: a first Ctrl+V that was only late would paste twice.
+                    can_retry = replace and inputs.virtual and (rec is not None or is_chr)
+                    first_budget = min(1.2, PASTE_READ_TIMEOUT) if can_retry else (
+                        PASTE_READ_TIMEOUT if replace or not is_chr else max(PASTE_READ_TIMEOUT, 8.0))
                     end1 = sent + first_budget
                     while True:
                         if read.wait(0.05):
@@ -5304,7 +5308,8 @@ class Desk:
                             and "\n" not in text and len(text) <= 500):
                         self._set_text(rec, text)
                         return
-                    raise RuntimeError("paste timed out: target window did not read clipboard")
+                    raise RuntimeError("paste timed out: target window did not read clipboard. It may be busy: check the "
+                                       "field before pasting again")
                 # never less than 0.12 s after Ctrl+V (or 0.75 s if a foreign clipboard monitor consumed the offer)
                 floor = 0.75 if getattr(read, "foreign_read", False) else 0.12
                 time.sleep(max(0.03, floor - (time.monotonic() - sent)))
@@ -5356,9 +5361,15 @@ class Desk:
         if eh and cls in inputs.EDIT_CLASSES:
             inputs._u32.SendMessageTimeoutW(eh, 0x00B1, 0, -1, 0x0002, 300, None)  # EM_SETSEL all, SMTO_ABORTIFHUNG
             if cls != "Scintilla":
+                if "rich" not in cls.lower():  # a classic Edit does not break the line at a lone \n
+                    text = re.sub(r"\r\n|\r|\n", "\r\n", text)
                 buf = ctypes.create_unicode_buffer(text)
-                if inputs._u32.SendMessageTimeoutW(eh, 0x00C2, 1, ctypes.addressof(buf), 0x0002, 500, None):
-                    return  # EM_REPLACESEL: synchronous, atomic, preserves undo, handles full Unicode/multiline
+                # EM_REPLACESEL: synchronous, atomic, preserves undo, handles full Unicode/multiline
+                if inputs._u32.SendMessageTimeoutW(eh, 0x00C2, 1, ctypes.addressof(buf), 0x0002, 3000, None):
+                    return
+                # a message that timed out is still applied later: typing the text as well would write it twice
+                raise inputs.InputNotDelivered("the app is too busy: the field did not confirm the new text in 3 s and "
+                                               "may still take it; observe() and check the field before trying again")
             inputs.vtext(text, hwnd=eh)
             return
         fg0 = _u32.GetForegroundWindow()

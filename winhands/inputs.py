@@ -763,7 +763,9 @@ def _vkey_at(h, spec, times):
         kb_saved = False
         kb_orig = (ctypes.c_ubyte * 256)()
         pre_async = None
-        any_mod_down = bool(not mod_vks and get_async and any(get_async(mvk) & 0x8000 for mvk in _MOD_RESTORE_VKS))
+        # (other apps get plain keys posted: sent ones skip their message loop, where Tab and accelerators are handled)
+        any_mod_down = bool(is_chr and not mod_vks and get_async
+                            and any(get_async(mvk) & 0x8000 for mvk in _MOD_RESTORE_VKS))
         need_kb = bool(mod_vks or any_mod_down)
         try:
             if need_kb:

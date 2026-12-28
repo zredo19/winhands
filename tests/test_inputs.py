@@ -683,3 +683,10 @@ def test_keys_and_text_never_overtake_earlier_keys_or_clicks_on_a_busy_chromium(
         assert log == [(0x100, 0x41), (0x102, ord("a")), (0x101, 0x41)]
     finally:
         close()
+
+
+def test_a_plain_key_for_a_win32_app_goes_through_its_message_loop_while_the_user_holds_shift(monkeypatch):
+    log = _fake_keys(monkeypatch, "Edit")
+    inputs._u32.GetAsyncKeyState = lambda vk: 0x8000 if vk in (0x10, 0xA0) else 0
+    inputs.vkey("tab", hwnd=42)                 # sent straight to the control it neither moves the focus nor...
+    assert log == [("posted", 0x100, 9), ("posted", 0x101, 9)]

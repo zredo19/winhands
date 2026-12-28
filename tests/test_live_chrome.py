@@ -58,3 +58,23 @@ def test_keys_clicks_and_text_arrive_once_and_in_order_in_real_chrome(tmp_path, 
     finally:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
         time.sleep(1)
+
+
+def test_own_invisible_browser_reads_a_page_with_a_menu(tmp_path, monkeypatch):
+    from winhands import cdp
+    monkeypatch.setattr(cdp, "HOME", tmp_path / "browser")
+    monkeypatch.setattr(cdp, "_DEAD_PORTS", {})
+    page = tmp_path / "menu.html"
+    page.write_text("<title>Menu page</title><ul><li><a href='#'>Home</a></li><li><button>Send it</button></li></ul>"
+                    "<input id=i aria-label=Field value='typed text'>", encoding="utf-8")
+    c = cdp.CDPDesk()
+    c.confirmed = True
+    try:
+        c.browser(page.as_uri(), kind="chrome")
+        text = c.observe()["text"]
+        assert "Home" in text and "Send it" in text, text
+        assert c.find(role="button", name="Send it", raw=True)
+        c.js("document.getElementById('i').focus()")
+        assert c.copy() == "typed text"
+    finally:
+        c.browser(close=True)
