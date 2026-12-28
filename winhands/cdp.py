@@ -147,7 +147,7 @@ _JS_COPY_ACTIVE = ("(()=>{let d=document,a=d.activeElement;for(let i=0;a&&i<20;i
                    "if(cd&&cd.activeElement){d=cd;a=cd.activeElement;continue}break}break}"
                    "const sel=(d.defaultView||window).getSelection?.()?.toString()||'';if(sel)return sel;"
                    "if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'))return String(a.value??'');"
-                   "if(a&&a.isContentEditable)return String(a.innerText??a.textContent??'');return ''})")
+                   "if(a&&a.isContentEditable)return String(a.innerText??a.textContent??'');return ''})()")
 
 
 class CDPError(RuntimeError):
@@ -758,7 +758,8 @@ def _spawn_detached(cmd, show=None):
     Desk._spawn(cmd, show=show)
 
 
-_DEAD_PORTS = {}  # str(port_file) -> (mtime_ns, size) of stale/dead DevToolsActivePort
+_DEAD_PORTS = {}  # str(port_file) -> ((mtime_ns, size) of a DevToolsActivePort that did not answer, until when)
+_SLOW_PORT_S = 3.0  # a browser that is running but did not answer (a heavy page) is asked again after this
 
 
 class OwnBrowser:
@@ -787,10 +788,11 @@ class OwnBrowser:
         except OSError:
             return None
         key, sig = str(pf), (st.st_mtime_ns, st.st_size)
-        if cache_neg and _DEAD_PORTS.get(key) == sig:
+        dead = _DEAD_PORTS.get(key)
+        if cache_neg and dead and dead[0] == sig and time.monotonic() < dead[1]:
             return None
         if cache_neg and not _profile_in_use(self.dir):
-            _DEAD_PORTS[key] = sig
+            _DEAD_PORTS[key] = (sig, float("inf"))
             try:
                 pf.unlink(missing_ok=True)
             except OSError:
@@ -807,7 +809,7 @@ class OwnBrowser:
             _DEAD_PORTS.pop(key, None)
             return ws
         if cache_neg:
-            _DEAD_PORTS[key] = sig
+            _DEAD_PORTS[key] = (sig, time.monotonic() + _SLOW_PORT_S)
         return None
 
     def state(self):
@@ -920,14 +922,14 @@ class CDPDesk:
         self.__dict__["_acted"] = bool(val)
         self.__dict__["_fresh_obs"] = None
 
-    def _prune_tab(self, tid, keep_diff=False):
+    def _prune_tab(self, tid, still_open=False):
         if not tid:
             return
         self.reg.drop(tid)
         self.flat.pop(tid, None)
-        if not keep_diff:
-            self.last.pop(tid, None)
-            self.last_url.pop(tid, None)
+        self.last.pop(tid, None)  # its lines carry the ids just dropped: a diff would show the whole page as changed
+        self.last_url.pop(tid, None)
+        if not still_open:
             self.goals.pop(tid, None)
 
     # --- connection & browser lifecycle ---
@@ -1169,12 +1171,12 @@ class CDPDesk:
         prev_tid = self.active["target_id"] if self.active else None
         self.detach_active()
         if prev_tid and prev_tid != info["targetId"]:
-            self._prune_tab(prev_tid, keep_diff=True)
+            self._prune_tab(prev_tid, still_open=True)
         sid = cli.call("Target.attachToTarget", {"targetId": info["targetId"], "flatten": True})["sessionId"]
         tid = info["targetId"]
         self.active = {"target_id": tid, "session_id": sid, "title": title, "url": url}
         self.frames, self.dlg, self.chooser, self._dpr = {}, None, None, None
-        self._prune_tab(tid, keep_diff=True)  # ids of an older session's snapshot are no longer actionable
+        self._prune_tab(tid, still_open=True)  # ids of an older session's snapshot are no longer actionable
         for step in (lambda: cli.call("Page.enable", session_id=sid, timeout=5),
                      lambda: cli.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid,
                                       timeout=5),

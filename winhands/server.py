@@ -83,6 +83,7 @@ def _get_cdp(create=False):
     from . import cdp
     c = cdp.CDPDesk(DENY, spawn=Desk._spawn)
     c.stop = _check
+    c.confirmed = bool(getattr(state.get("desk"), "confirmed", False))  # created halfway through a confirmed run
     atexit.register(c.close)
     state["cdp"] = c
     return c
@@ -713,7 +714,7 @@ def _namespace(d, c=None):
     def _own_browser_only_if_asked(what):
         """The user works with their own Brave/Chrome and its profiles: never start another browser unasked."""
         cc = _cdp()
-        if c_explicit is not None or d.confirmed or (cc and (cc.active or cc.running())):
+        if d.confirmed or (cc and (cc.active or cc.running())):
             return
         raise GuardBlocked(f"{what} would start a separate browser with an empty profile. Use the user's own Brave/Chrome "
                            "in the background instead: observe('Brave'), key('ctrl+t'), then type(url, id=<address bar>, "

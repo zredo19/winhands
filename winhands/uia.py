@@ -120,6 +120,15 @@ def completed(got, want, before):
     return bool(before is not None and rest and g.startswith(w) and any(c.isalpha() for c in w) and rest not in old)
 
 
+def reformatted(got, want, before):
+    """Did the page keep what was written in its own way: another letter case (abc -> ABC), or the mask or default of an
+    emptied field ($0.00, __/__/____)? Not when the field still shows what it held before."""
+    g, w = _squash(got), _squash(want)
+    if not w:
+        return not any(c.isalnum() and c != "0" for c in g)
+    return g.casefold() == w.casefold() and before is not None and g != _squash(before)
+
+
 def role_name(control_type_name):
     """'MenuItemControl' -> 'menu item'."""
     return re.sub(r"(?<!^)(?=[A-Z])", " ", control_type_name.replace("Control", "")).lower()
@@ -4857,10 +4866,14 @@ class Desk:
         except Exception:
             time.sleep(0.08)
             return None
-        end = time.monotonic() + timeout
+        # a wrapper around the real field; give the click time to land, its inside may hold an older focus
+        role, start = rec.get("role"), time.monotonic()
+        inside_from = start + (0.0 if role == "combo box" else 0.1) if role in ("combo box", "group", "custom") else None
+        end = start + timeout
         while time.monotonic() < end:
             try:
-                if ctl.HasKeyboardFocus or (rec.get("role") == "combo box" and self._focus_inside(ctl)):
+                if ctl.HasKeyboardFocus or (inside_from is not None and time.monotonic() >= inside_from
+                                            and self._focus_inside(ctl)):
                     return True
             except Exception:
                 return None
@@ -4934,7 +4947,7 @@ class Desk:
             if got is None:
                 return None, None
             ok = len(got) == len(text) if secret else field_holds(got, text)  # a password only shows its length
-            if ok is False and not secret and completed(got, text, before):
+            if ok is False and not secret and (completed(got, text, before) or reformatted(got, text, before)):
                 ok = True
             if secret and not ok and time.monotonic() - t0 > 3.0:
                 raise RuntimeError(f"the password field shows {len(got)} characters instead of {len(text)}")
@@ -5268,13 +5281,11 @@ class Desk:
                             else:
                                 inputs.vclick_at(cx, cy, hwnd=h)
                                 time.sleep(0.04)
-                        if replace:
-                            self._clear_field(rec, h, is_chr)
-                        read2 = _make_offer()
-                        if read2 is not None:
-                            read = read2
-                        else:
+                        read2 = read = _make_offer()
+                        if read2 is None:  # nobody tells when it is read: like a first paste without an offer
                             _clip_set_transient(text)
+                        if replace:  # after the offer, as above
+                            self._clear_field(rec, h, is_chr)
                         inputs.vkey("ctrl+v", hwnd=h)
                         sent = time.monotonic()
                         if read2 is not None:

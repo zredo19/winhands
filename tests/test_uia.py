@@ -5652,3 +5652,67 @@ def test_combo_box_focus_counts_when_its_inner_field_has_it():
     d._ctl = lambda rec: rec["el"]
     assert d._wait_focus({"role": "combo box", "el": el(False, el(False, el(True)))}, timeout=0.05) is True
     assert d._wait_focus({"role": "combo box", "el": el(False, el(False))}, timeout=0.05) is False
+
+
+def test_paste_retry_keeps_the_field_until_the_text_is_on_the_clipboard_again(monkeypatch):
+    import contextlib
+    import types
+    from winhands import uia
+    log, offers = [], []
+
+    def offer(*a, **kw):
+        log.append("offer")
+        offers.append(1)
+        return types.SimpleNamespace(wait=lambda s: False) if len(offers) == 1 else None
+    clock = [0.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: clock.__setitem__(0, clock[0] + 0.3) or clock[0])
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    monkeypatch.setattr(uia, "_clip_lock", lambda **kw: contextlib.nullcontext())
+    monkeypatch.setattr(uia, "_clip_save", lambda: None)
+    monkeypatch.setattr(uia, "_clip_restore", lambda *a: log.append("restore"))
+    monkeypatch.setattr(uia, "_clip_offer", offer)
+    monkeypatch.setattr(uia, "_clip_set_transient", lambda t: log.append("set"))
+    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: log.append(k))
+    d = object.__new__(uia.Desk)
+    d.stop = lambda: None
+    d.lock_window = d._reset_wake = lambda h: None
+    d._clear_field = lambda *a, **kw: log.append("clear")
+    d.paste("nueva", hwnd=9, replace=True)      # the second try, without an offer, worked: it is not a timeout
+    assert log == ["offer", "clear", "ctrl+v", "offer", "set", "clear", "ctrl+v", "restore"]
+
+
+def test_wait_focus_accepts_the_field_inside_a_wrapper_group():
+    from types import SimpleNamespace
+    from winhands import uia
+
+    def el(focused, *children):
+        return SimpleNamespace(HasKeyboardFocus=focused, GetChildren=lambda: children)
+    d = object.__new__(uia.Desk)
+    d._ctl = lambda rec: rec["el"]
+    inner = el(False, el(False, el(True)))
+    assert d._wait_focus({"role": "group", "el": inner}, timeout=0.3) is True
+    assert d._wait_focus({"role": "custom", "el": inner}, timeout=0.3) is True
+    assert d._wait_focus({"role": "group", "el": el(False, el(False))}, timeout=0.2) is False
+    assert d._wait_focus({"role": "document", "el": inner}, timeout=0.2) is False   # any field of the page would do
+
+
+def test_settled_accepts_a_forced_case_and_the_default_of_an_emptied_field(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    d = object.__new__(uia.Desk)
+    d.stop = lambda: None
+    d._ctl = lambda rec: SimpleNamespace(IsPassword=False)
+    clock = [0.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: clock.__setitem__(0, clock[0] + 0.5) or clock[0])
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+
+    def ok(got, text, before):
+        d._read_value = lambda rec: got
+        return d._settled({}, text, before)[0]
+    assert ok("ABC", "abc", "old") is True
+    assert ok("ABC", "abc", "ABC") is False                     # nothing was written: the old text is still there
+    assert ok("$0.00", "", "$15.00") is True and ok("__/__/____", "", "01/02/2026") is True
+    assert ok("$15.00", "", "$15.00") is False and ok("old", "", "old") is False

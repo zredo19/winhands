@@ -106,6 +106,7 @@ last = [0.0]        # monotonic time of our latest real input or focus steal
 last_at = [None]    # screen point of our latest mouse input; None after keys (they land in the foreground window)
 vpos = [None]       # agent's own virtual cursor position (x, y) on screen
 last_v = [0.0]      # monotonic time of our latest virtual input
+_pointer_queue = {}  # window -> pointer messages posted to it since its last key (see _flush_posted)
 last_v_hwnd = [0]   # top-level HWND of our latest virtual pointer action
 virtual = False     # set True by server (WINHANDS_VIRTUAL=1): own virtual cursor + background messages
 target_hwnd = None  # set by server: () -> int hwnd of the current target window
@@ -567,6 +568,7 @@ def _click_at(h, x, y, btn, count, hold):
         _u32.PostMessageW(ch, up_m, 0, lp)
         if i < count - 1:
             sleep(0.03)
+    _posted(ch, 1 + 2 * count)
 
 
 def vwheel(clicks, x=None, y=None, hwnd=None):
@@ -629,6 +631,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
         ex, ey = pts[-1]
         if ch:
             _u32.PostMessageW(ch, up_m, 0, _client_lp(ch, ex, ey))
+            _posted(ch, len(pts) + 1)
 
 
 def _vk_of(k):
@@ -672,6 +675,31 @@ def _deliver(ch, msg, wp, lp, what):
     if r is not None and r == 0 and _u32.IsWindow(ch):  # a window closed by the key itself (ctrl+w) also returns 0
         raise InputNotDelivered(f"the window is too busy: {what} was not processed in {SYNC_WAIT_MS / 1000:g} s and "
                                 "may still arrive late; observe() and check the field before going on")
+
+
+def _posted(ch, n):
+    """Remember `n` pointer messages just posted to window `ch` (see _flush_posted)."""
+    if _class_name(ch).startswith("Chrome_WidgetWin_"):
+        _pointer_queue[ch] = min(60, _pointer_queue.get(ch, 0) + n)
+
+
+def _flush_posted(ch, what):
+    """Let a Chromium window handle the clicks posted to it before keys are sent: Windows hands over sent messages
+    ahead of posted ones, so text typed right after a click went to the field that had the focus before it.
+    A sent message is only answered when the thread comes back for the next posted one: one per posted message."""
+    n = _pointer_queue.pop(ch, 0)
+    for _ in range(n + 1 if n else 0):
+        _deliver(ch, 0, 0, 0, what)  # WM_NULL
+        time.sleep(0.001)
+
+
+def _char_of(main_k, vk):
+    """Character code a plain key types (what TranslateMessage would add to a posted key), 0 when it types none."""
+    if vk in (0x0D, 0x08, 0x09, 0x20, 0x1B):
+        return vk
+    if isinstance(main_k, str) and len(main_k) == 1:
+        return ord(main_k.lower())
+    return 0
 
 
 def vkey(spec, times=1, hwnd=None):
@@ -720,12 +748,15 @@ def _vkey_at(h, spec, times):
     get_async = getattr(_u32, "GetAsyncKeyState", None)
     get_anc = getattr(_u32, "GetAncestor", None)
     is_chr = _class_name(ch).startswith("Chrome_WidgetWin_")
+    char = 0 if mod_vks else _char_of(main_k, vk)
+    if is_chr:
+        _flush_posted(ch, repr(spec))
 
-    def _sync(msg, lp):
+    def _sync(msg, lp, wp=vk):
         if is_chr:
-            _deliver(ch, msg, vk, lp, repr(spec))
+            _deliver(ch, msg, wp, lp, repr(spec))
         else:  # a Win32/Qt app may run a modal dialog inside the key handler: never wait long nor treat it as an error
-            _u32.SendMessageTimeoutW(ch, msg, vk, lp, 0x0002, 500, None)
+            _u32.SendMessageTimeoutW(ch, msg, wp, lp, 0x0002, 500, None)
 
     for _ in range(times):
         attached = False
@@ -768,14 +799,15 @@ def _vkey_at(h, spec, times):
                 # Synchronous delivery keeps the modifier state exact while WindowProc handles the key
                 # (prevents async PostMessage races where Ctrl+A/V/S leaks as plain 'a'/'v'/'s' in busy apps).
                 _sync(down_msg, lp_down)
-                if not mod_vks and vk in (0x0D, 0x08, 0x09, 0x20):
-                    _sync(0x0102, lp_down)
+                if char:
+                    _sync(0x0102, lp_down, char)
                 _sync(up_msg, lp_up)
-            elif is_chr and vk in (0x0D, 0x08, 0x09, 0x20):
-                # Sent, like vtext's characters: those overtake posted keys, so text typed after a posted Tab or
-                # Backspace landed before it. Nothing translates a sent key, so its WM_CHAR goes along.
+            elif is_chr:
+                # Every key is sent, like vtext's characters: those overtake posted keys, so an Enter arrived before
+                # the arrow pressed just before it. Nothing translates a sent key, so its WM_CHAR goes along.
                 _sync(down_msg, lp_down)
-                _sync(0x0102, lp_down)
+                if char:
+                    _sync(0x0102, lp_down, char)
                 _sync(up_msg, lp_up)
             else:
                 # The app's own message loop turns a posted key into its WM_CHAR: posting one too typed Enter,
@@ -812,6 +844,8 @@ def _vtext_at(h, s):
     cls = _class_name(ch_hwnd).lower()
     plain_edit = "edit" in cls and "rich" not in cls  # Edit and its WinForms/VCL subclasses
     sync = is_chr and getattr(_u32, "SendMessageTimeoutW", None) is not None
+    if sync:
+        _flush_posted(ch_hwnd, "the click before the text")
     for n, ch in enumerate(s):
         if check:
             check()

@@ -690,3 +690,27 @@ def test_type_inside_isinstance_is_pythons_own():
     ns = {"type": typed.append, "__builtin_type__": type}
     exec(compile(server._BuiltinType().visit(ast.parse('ok = isinstance("b", type("a"))')), "<t>", "exec"), ns)
     assert ns["ok"] is True and typed == []
+
+
+def test_browser_opened_in_a_confirmed_run_is_confirmed_too(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import cdp, server
+    monkeypatch.setattr(server, "state", {"desk": SimpleNamespace(confirmed=True)})
+    monkeypatch.setattr(server.atexit, "register", lambda f: None)
+    monkeypatch.setattr(cdp, "CDPDesk", lambda *a, **kw: SimpleNamespace(confirmed=False, close=None))
+    assert server._get_cdp(create=True).confirmed is True
+
+
+def test_an_idle_browser_object_does_not_allow_starting_one_unasked(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from winhands import server, uia
+    d = object.__new__(uia.Desk)
+    d.confirmed = False
+    c = SimpleNamespace(active=None, running=lambda: False, browser=lambda *a: "started", **dict.fromkeys(
+        ("tabs", "tab", "new_tab", "close_tab", "navigate", "reload", "back", "forward", "js", "hover", "dialog")))
+    monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
+    with pytest.raises(uia.GuardBlocked):
+        server._namespace(d, c)["browser"]("https://x")
+    c.running = lambda: True
+    assert server._namespace(d, c)["browser"]("https://x") == "started"

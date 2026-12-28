@@ -607,3 +607,79 @@ def test_typing_does_not_take_the_focus_again_for_every_letter_next_to_the_users
     lost[0] = True
     inputs._keep_page_focus(9)
     assert sent == [9] and idle[0] >= 0.4                                   # gone: back once they stop typing
+
+
+def _slow_window():
+    """A real, never shown window of a Chromium-like class whose thread stalls on WM_APP -> (hwnd, messages, close)."""
+    import ctypes
+    import threading
+    from ctypes import wintypes as W
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    proc_t = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+
+    class WNDCLASS(ctypes.Structure):
+        _fields_ = [("style", W.UINT), ("proc", proc_t), ("a", ctypes.c_int), ("b", ctypes.c_int), ("inst", W.HINSTANCE),
+                    ("icon", W.HANDLE), ("cur", W.HANDLE), ("br", W.HANDLE), ("menu", W.LPCWSTR), ("name", W.LPCWSTR)]
+    u.DefWindowProcW.argtypes, u.DefWindowProcW.restype = (W.HWND, W.UINT, W.WPARAM, W.LPARAM), ctypes.c_ssize_t
+    u.CreateWindowExW.argtypes = (W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, *[ctypes.c_int] * 4, W.HWND, W.HMENU,
+                                  W.HINSTANCE, W.LPVOID)
+    u.CreateWindowExW.restype = W.HWND
+    u.PostMessageW.argtypes = (W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+    log, box, ready = [], {}, threading.Event()
+
+    def proc(h, m, wp, lp):
+        if m == 0x8000:
+            inputs.time.sleep(0.15)
+            return 0
+        if m == 0x0010:
+            u.PostQuitMessage(0)
+            return 0
+        if 0x0100 <= m <= 0x0109 or 0x0201 <= m <= 0x0209:
+            log.append((m, wp))
+            return 0
+        return u.DefWindowProcW(h, m, wp, lp)
+
+    def pump():
+        name = f"Chrome_WidgetWin_test{threading.get_ident()}"
+        cls = WNDCLASS(proc=proc_t(proc), name=name)
+        u.RegisterClassW(ctypes.byref(cls))
+        box["h"], box["cls"] = u.CreateWindowExW(0, name, None, 0x80000000, 0, 0, 10, 10, None, None, None, None), cls
+        ready.set()
+        msg = W.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u.TranslateMessage(ctypes.byref(msg))
+            u.DispatchMessageW(ctypes.byref(msg))
+        u.DestroyWindow(W.HWND(box["h"]))
+    t = threading.Thread(target=pump, daemon=True)
+    t.start()
+    assert ready.wait(5) and box["h"]
+
+    def close():
+        u.PostMessageW(box["h"], 0x0010, 0, 0)
+        t.join(5)
+    return box["h"], log, lambda: u.PostMessageW(box["h"], 0x8000, 0, 0), close
+
+
+def test_keys_and_text_never_overtake_earlier_keys_or_clicks_on_a_busy_chromium(monkeypatch):
+    monkeypatch.setattr(inputs, "_page_focus", lambda h, force=False: None)
+    monkeypatch.setattr(inputs, "_keep_page_focus", lambda h: None)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, x=None, y=None: h)
+    monkeypatch.setattr(inputs, "notify_click", lambda *a: None)
+    monkeypatch.setattr(inputs, "check", None)
+    h, log, stall, close = _slow_window()
+    try:
+        stall()
+        inputs.vkey("down", hwnd=h)
+        inputs.vkey("enter", hwnd=h)
+        assert log == [(0x100, 0x28), (0x101, 0x28), (0x100, 0x0D), (0x102, 0x0D), (0x101, 0x0D)]
+        log.clear()
+        stall()
+        with inputs._ui_turn(h):
+            inputs._click_at(h, 5, 5, "left", 1, 0)
+        inputs.vtext("a", hwnd=h)
+        assert [m for m, _ in log] == [0x201, 0x202, 0x102]     # the click moves the focus before the text arrives
+        log.clear()
+        inputs.vkey("a", hwnd=h)                                # a sent letter still types, once
+        assert log == [(0x100, 0x41), (0x102, ord("a")), (0x101, 0x41)]
+    finally:
+        close()

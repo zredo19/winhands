@@ -839,3 +839,33 @@ def test_cdp_prunes_registry_on_tab_switch_and_close():
     id2 = c.reg.id_of(nodes2[0])
     c.close_tab("T2")
     assert id2 not in c.reg.rec and "T2" not in c.flat and "T2" not in c.last
+
+
+def test_copy_of_the_active_field_runs_the_function_it_defines():
+    assert cdp._JS_COPY_ACTIVE.endswith(")()")      # a function that is never called reads as "{}"
+
+
+def test_a_slow_answer_does_not_leave_our_running_browser_for_dead(tmp_path, monkeypatch):
+    monkeypatch.setattr(cdp, "HOME", tmp_path)
+    monkeypatch.setattr(cdp, "find_exe", lambda kind: "C:/fake/brave.exe")
+    monkeypatch.setattr(cdp, "_DEAD_PORTS", {})
+    monkeypatch.setattr(cdp, "_profile_in_use", lambda d: True)
+    now, alive = [100.0], [False]
+    monkeypatch.setattr(cdp.time, "monotonic", lambda: now[0])
+    ws = ("127.0.0.1", 9222, "/devtools/browser/x")
+    monkeypatch.setattr(cdp, "_http_ws_url", lambda port, timeout=0.5: ws if alive[0] else None)
+    ob = cdp.OwnBrowser("brave")
+    ob.dir.mkdir()
+    ob.port_file.write_text("9222\n/devtools/browser/x", encoding="utf-8")
+    assert ob.endpoint() is None
+    alive[0] = True
+    now[0] += 5
+    assert ob.endpoint() == ws
+
+
+def test_coming_back_to_a_tab_never_diffs_against_ids_already_forgotten():
+    nodes = [_node(7, "button", "Save")]
+    c, _ = _desk({}, nodes)
+    c.last["T1"], c.last_url["T1"], c.goals["T1"] = c.reg.lines(nodes), "https://a.test", "https://goal.test"
+    c._prune_tab("T1", still_open=True)
+    assert "T1" not in c.last and "T1" not in c.last_url and c.goals["T1"] == "https://goal.test"
