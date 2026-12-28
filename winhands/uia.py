@@ -4537,6 +4537,8 @@ class Desk:
             if _needs_wake(main):
                 # Still blank (e.g. OAuth popup / slow SPA still loading over network): allow future wake after cooldown
                 self.__dict__.get("woken", {}).pop((h, _title(h)), None)
+            else:
+                self.__dict__.setdefault("_refilled", set()).update(k for k in self.__dict__.get("woken", ()) if k[0] == h)
         else:
             dirty = self.__dict__.get("_occ_dirty")
             if dirty and h in dirty and _class_name(h) == "Chrome_WidgetWin_1":
@@ -5591,6 +5593,19 @@ class Desk:
             time.sleep(0.03)
         return False
 
+    def _control_below(self, rec, live, y):
+        """Did the last snapshot show another control at height y, under the middle of this thin field? One that
+        also holds the field itself is its wrapper, not a neighbour."""
+        x0, y0, x1, y1 = live["rect"]
+        ro, lo = rec.get("win_origin"), live.get("win_origin")
+        dx, dy = (lo[0] - ro[0], lo[1] - ro[1]) if (ro and lo) else (0, 0)  # the window moved since the snapshot
+        cx, cy, y = (x0 + x1) // 2 - dx, (y0 + y1) // 2 - dy, y - dy
+        for n in self.__dict__.get("flat", {}).get(rec["hwnd"], ()):
+            a, b, c, e = n["rect"]
+            if n["role"] in ROW_CONTROLS and a <= cx < c and b <= y < e and not b <= cy < e:
+                return True
+        return False
+
     def _focus_edit(self, rec, live, h):
         """Focus a Chromium edit/Monaco/Lexical field in background: auto-scrolls clipped edits into view first;
         if an occluded renderer or sticky footer blocks the first click, scrolls via ScrollIntoView + flushes
@@ -5605,7 +5620,8 @@ class Desk:
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         seen = rec.get("rect") or live["rect"]
-        if was_focused and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
+        if (was_focused and rec.get("role") == "edit" and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40
+                and not self._control_below(rec, live, y0 + 14)):
             # A code editor (Power Apps formula bar) shows a 2 px strip on the edge of its bar: a click on the strip
             # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
             # Without the focus it may be a plain field almost out of view, with a button below: its centre is clicked.

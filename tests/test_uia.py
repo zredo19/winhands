@@ -2252,6 +2252,16 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
     focused[0] = False  # maybe a plain field with 2 px in view: below it there can be a button
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
     assert clicks == [(1136, 261)]
+    clicks.clear()
+    focused[0] = True
+    slider = {**strip, "role": "slider"}  # thin by design, not a text field
+    assert d._focus_edit(slider, {"rect": strip["rect"]}, 9) is True
+    wrap, below = {"role": "combo box", "rect": (470, 255, 1800, 290)}, {"role": "button", "rect": (1000, 265, 1200, 290)}
+    d.flat = {9: [strip, wrap]}  # what holds the strip itself is not below it
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    d.flat = {9: [strip, below]}  # a button right there: the click must not press it
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    assert clicks == [(1136, 261), (1136, 274), (1136, 261)]
 
 
 def test_a_page_that_goes_blank_again_with_the_same_title_is_woken_again(monkeypatch):
@@ -2276,6 +2286,31 @@ def test_a_page_that_goes_blank_again_with_the_same_title_is_woken_again(monkeyp
         assert d._wake_page(-9, "blank") is False
     now[0] = 135.0
     assert d._wake_page(-9, "blank") is True
+
+
+def test_snap_remembers_that_the_pulse_filled_the_page_so_it_can_be_woken_again(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    now, pulses = [100.0], []
+    page = {"rid": 1, "role": "window", "name": "", "rect": (0, 0, 100, 100), "children": []}
+    trees = iter(["blank", page, "blank", page])
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(uia, "_needs_wake", lambda tree: tree == "blank")
+    monkeypatch.setattr(uia, "_top_docs", lambda tree: [])
+    monkeypatch.setattr(uia, "flatten", lambda tree: [])
+    monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    d = object.__new__(uia.Desk)
+    d.reg, d.flat = uia.Registry(), {}
+    d.ensure_ghost = d._is_ghost = lambda h: False
+    d._popups = lambda w: []
+    d._tree = lambda w, g: next(trees)
+    d._pulse_wake = lambda h, **kw: pulses.append(now[0])
+    d._snap(SimpleNamespace(NativeWindowHandle=-9))
+    now[0] = 120.0  # blank again, and no snapshot in between saw the page filled
+    d._snap(SimpleNamespace(NativeWindowHandle=-9))
+    assert pulses == [100.0, 120.0]
 
 
 def test_focus_edit_wakes_occluded_chromium_and_rearms_active_on_retry(monkeypatch):
