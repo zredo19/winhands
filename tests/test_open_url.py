@@ -397,3 +397,20 @@ def test_its_window_is_a_normal_one_while_the_page_loads(desk):
     d._until_titled = loading
     d.open_url(URL)
     assert s.marked == [True] and seen == [False]
+
+
+def test_a_failed_launch_after_a_page_on_the_denylist_can_be_tried_again(desk):
+    d, s = desk
+    _with_denylist(d)
+    d.open_url("https://a.example/1")
+    s.tabs[-1] = "Banco Central - Brave"
+    app = d.app
+
+    def busy(*a, **k):
+        raise TimeoutError("no new window after launching")
+    d.app = busy
+    with pytest.raises(TimeoutError):
+        d.open_url("https://a.example/2")
+    d.app = app
+    d._lost_openers.clear()
+    assert d.open_url("https://a.example/3") == "Page 2 - Brave"

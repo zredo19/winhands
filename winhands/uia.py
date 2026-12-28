@@ -6091,7 +6091,7 @@ class Desk:
         """type() adds text to a field: raise when the value did not change, or stays empty, or holds only the start of the text. No
         second try (it could write twice). A page may write it its own way (3/5/2026 -> 03/05/2026) or take it out of
         the field (tags). The tiny field where a terminal or code editor catches the keys never shows a value.
-        seen: the field held the text before its last character."""
+        seen: the field held the text before its last character. -> True when the page took it and emptied the field."""
         x0, y0, x1, y1 = rec["rect"]
         tiny = x1 - x0 < 40 or y1 - y0 < 12
         if rec.get("role") == "document":
@@ -6103,7 +6103,7 @@ class Desk:
             if got is None or (tiny and not got and not before):
                 return
             if seen and not got:
-                return  # the page took it and emptied the field
+                return True
             now = plain(got)
             if (want in now and (got != before or now == want)) or len(got) >= UIA_VALUE_CAP or "\u2026" in got:
                 return  # (a long value is cut: the text may be in the part that is not shown)
@@ -6267,14 +6267,20 @@ class Desk:
         old = set()  # list items of the page that were there before the list opened
         items = lambda: {self.reg.id_of(n) for n in self._snap(self._top_of(rec))[1] if n["role"] == "list item"}
         if self._expanded(rec) and not self._own_options(self._ctl(rec)):
-            # drawn by the page: which items are its options is only known by looking before and after it opens
-            self._close_list(rec)
-            if not self._until(lambda: not self._expanded(rec), 1):
-                raise RuntimeError(f"{label} is open and does not close, so its options cannot be told from the rest of the "
-                                   "page: nothing was changed. Click the option itself")
-            old, end = None, time.monotonic() + 1  # a list that fades out is still there for a moment
-            while old != (old := items()) and time.monotonic() < end:
+            # drawn by the page: which items are its options is only known by looking before and after it opens. Closed
+            # with a click on its box: Escape can reach the dialog around a list that does not listen to it
+            opened, last = items(), None
+            self.click(i)
+            end = time.monotonic() + 1.5
+            while True:  # a list that fades out is still there for a moment: wait for its options to go
                 time.sleep(0.15)
+                last, old = old, items()
+                if not self._expanded(rec) and opened - old and old == last:
+                    break
+                if time.monotonic() >= end:
+                    raise RuntimeError(f"{label} was open and its options cannot be told from the rest of the page: "
+                                       "nothing was changed. Click the option itself")
+                self.stop()
             self.click(i)
         elif not self._expanded(rec):
             old = items()
@@ -6629,9 +6635,8 @@ class Desk:
                     inputs.vclick_at(cx, cy, hwnd=h)
                     time.sleep(0.04)
                     inputs.vtext(text, hwnd=h)
-                if before is not None:
-                    self._check_typed(rec, text, before, enter, seen)
-                if enter:
+                taken = before is not None and self._check_typed(rec, text, before, enter, seen)
+                if enter and not taken:  # sent already: Enter would go to what the page shows next
                     time.sleep(0.04)
                     inputs.vkey("enter", hwnd=h)
                 return
@@ -7254,8 +7259,7 @@ class Desk:
             try:
                 self.resolve()
             except PermissionError:  # it shows a page of the denylist: that window is not touched again
-                del openers[cmd]
-                got = None
+                got = None  # its entry stays until the new one: it says whose window that is
             if got and (_title(got[0]).startswith(got[1]) or self._opener_tab(got[0], got[1])):
                 return got
         folder = _GHOST_DIR / "open"
