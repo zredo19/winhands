@@ -16,6 +16,7 @@ def desk(monkeypatch):
     d.__dict__.update(_win=win(GONE), _win_hwnd=GONE, ghosts={})
     d.stop, d._chat_guard, d.lock_window = (lambda: None), (lambda *a, **k: None), (lambda h: None)
     d.resolve = lambda *a: win(USER)
+    d.front = SimpleNamespace(NativeWindowHandle=USER, Name="w", ProcessId=1)
     d._reset_wake = d._browser_key = lambda *a: sent.append(a) and False
     u = SimpleNamespace(IsWindow=lambda h: h in (USER, OWNER), GetForegroundWindow=lambda: USER)
     monkeypatch.setattr(uia, "_u32", u)
@@ -54,7 +55,7 @@ def test_without_a_target_yet_the_window_in_front_is_used_as_before(desk):
 def test_raw_keys_do_not_fall_back_to_the_front_window(desk, monkeypatch):
     d, _ = desk
     monkeypatch.setattr(inputs, "target_hwnd", lambda: 0)
-    monkeypatch.setattr(inputs, "target_closed", d.target_closed, raising=False)
+    monkeypatch.setattr(inputs, "target_closed", d.input_lost, raising=False)
     with pytest.raises(inputs.TargetClosed):
         inputs._resolve_hwnd_at()
     with pytest.raises(inputs.TargetClosed):
@@ -68,7 +69,7 @@ def _page(d, monkeypatch, new=()):
     """Every window shows a field called Note; new: windows opened by this action."""
     d.auto = SimpleNamespace(ControlFromHandle=lambda h: SimpleNamespace(NativeWindowHandle=h))
     d.__dict__.update(flat={}, before={USER}, hidden=set(),
-                      reg=SimpleNamespace(id_of=lambda n: n["id"], rec={}, current={}))
+                      reg=SimpleNamespace(id_of=lambda n: n["id"], rec={}, current={}, snap={}, drop=lambda h: None))
     d._snap = lambda w: (None, [{"id": w.NativeWindowHandle, "role": "edit", "name": "Note", "value": "", "focused": False}])
     d._wins = lambda: {h: SimpleNamespace(NativeWindowHandle=h) for h in (USER, *new)}
     d._claimed = lambda h: False
@@ -135,3 +136,65 @@ def test_a_shot_of_a_closed_window_is_not_clicked(desk, monkeypatch):
     with pytest.raises(inputs.TargetClosed):
         server._namespace(d, None)["click_xy"](1, 2)
     assert clicked == []
+
+
+def _real_resolve(d, monkeypatch):
+    """resolve() itself, with every window enabled."""
+    del d.resolve
+    d._guard = d.ensure_ghost = lambda *a: None
+    d.auto = SimpleNamespace(ControlFromHandle=lambda h: SimpleNamespace(NativeWindowHandle=h, Name="w", ProcessId=1),
+                             GetForegroundControl=lambda: SimpleNamespace(GetTopLevelControl=lambda: d.front))
+    uia._u32.IsWindowEnabled = lambda h: True
+    d._dialog_owners = {GONE: OWNER}
+
+
+def test_every_action_after_a_dialog_closes_goes_to_its_owner(desk, monkeypatch):
+    d, sent = desk
+    _real_resolve(d, monkeypatch)
+    d._chat_guard = lambda *a, **k: d.resolve()             # Enter looks the window up once more
+    d.key("enter")
+    d.type("abc")
+    d.key("tab")
+    assert [x["hwnd"] for x in sent if isinstance(x, dict)] == [OWNER] * 3 and d._win_hwnd == OWNER
+
+
+def test_names_are_looked_up_in_the_owner_as_many_times_as_needed(desk, monkeypatch):
+    d, _ = desk
+    _page(d, monkeypatch)
+    _real_resolve(d, monkeypatch)
+    assert d.find(name="Other").startswith("(none)")
+    assert d.find(name="Note", raw=True) == d.find(name="Note", raw=True, fresh=True) == [OWNER]
+
+
+def test_raw_input_goes_on_in_the_owner_of_a_closed_dialog(desk, monkeypatch):
+    d, _ = desk
+    assert d.live_hwnd() == 0 and d.input_lost()
+    d._dialog_owners = {GONE: OWNER}
+    assert d.live_hwnd() == OWNER and not d.input_lost()
+
+
+def test_the_front_window_is_shown_but_never_becomes_the_target(desk, monkeypatch):
+    d, sent = desk
+    _real_resolve(d, monkeypatch)
+    d._dialog_owners = {}
+    d.__dict__.update(hidden=set(), before={USER}, canvas={}, last={}, flat={}, _acted=True)
+    d.reg = SimpleNamespace(lines=lambda f: [], id_of=lambda n: 1)
+    d.check_ghosts = lambda: None
+    tree = {"rect": (0, 0, 9, 9)}
+    d._snap = lambda w: ([tree], [])
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [USER, 88])
+    monkeypatch.setattr(uia, "_title", lambda h: "w")
+    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")   # 88: one more browser window, maybe the user's
+    monkeypatch.setattr(uia, "canvas_like", lambda *a: False)
+    monkeypatch.setattr(uia, "render", lambda *a: "")
+    monkeypatch.setattr(uia, "trim_browser_chrome", lambda t: t)
+    d._claimed = lambda h: False
+    assert f"hwnd={USER}" in d._after_action()
+    for act in (lambda: d.key("ctrl+s"), lambda: d.type("abc"), lambda: d.focus()):
+        with pytest.raises(inputs.TargetClosed):
+            act()
+    assert sent == []
+    d.observe(USER)                                             # chosen by the agent
+    d.key("ctrl+s")
+    assert sent[-1]["hwnd"] == USER

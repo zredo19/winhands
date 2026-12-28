@@ -964,14 +964,18 @@ def _clip_restore(snap):
         _mu.CloseClipboard()
 
 
-def _clip_foreign(ours):
+def _clip_foreign(ours, h=0):
     """Does the clipboard hold something that winhands did not put there? `ours`: the texts it wrote or asked the page
-    to copy. It means the user copied something in the meantime: that is what they expect to paste next."""
+    to copy. It means the user copied something in the meantime: that is what they expect to paste next. What the
+    program of window h (the one winhands works in) wrote is a late answer to winhands, unless the user is in it."""
     for _ in range(5):
         if _PASTE_OFFER is not None and _PASTE_OFFER.hwnd and _mu.GetClipboardOwner() == _PASTE_OFFER.hwnd:
             return False
         if not _mu.CountClipboardFormats():
             return False  # empty: nothing of theirs to lose
+        owner = _mu.GetClipboardOwner() if h else 0
+        if owner and _pid(owner) == _pid(h) != _pid(_u32.GetForegroundWindow() or 0):
+            return False
         text = _clip_get()
         if text is not None:
             return text not in ours
@@ -981,17 +985,17 @@ def _clip_foreign(ours):
     return True
 
 
-def _clip_keep(prev, ours):
+def _clip_keep(prev, ours, h=0):
     """What to give back at the end: a newer copy of the user's when there is one, else `prev`."""
-    if _clip_foreign(ours):
+    if _clip_foreign(ours, h):
         new = _clip_save()
         return prev if new is None else new
     return prev
 
 
-def _clip_give_back(prev, ours):
+def _clip_give_back(prev, ours, h=0):
     """Put the user's clipboard back, unless they copied something else while winhands used it."""
-    if not _clip_foreign(ours):
+    if not _clip_foreign(ours, h):
         _clip_restore(prev)
 
 
@@ -4110,10 +4114,11 @@ class Desk:
         elif self._alive(self.win):
             w = self.win
         else:
-            dead_h = self.__dict__.get("_win_hwnd", 0)
-            owner = self.__dict__.get("_dialog_owners", {}).pop(dead_h, 0) if dead_h else 0
-            w = self.auto.ControlFromHandle(owner) if (owner and getattr(_u32, "IsWindow", lambda _: 0)(owner)) else None
-            if not w:
+            owner = self._live_owner()
+            w = self.auto.ControlFromHandle(owner) if owner else None
+            if w:
+                self.win = w  # from now on the owner is the target: the next step must not look for the dialog again
+            else:
                 fg_ctl = self.auto.GetForegroundControl()
                 w = fg_ctl.GetTopLevelControl() if fg_ctl else None
                 if not w:
@@ -4149,10 +4154,22 @@ class Desk:
 
     def _target_lost(self):
         """In the background, the target window was closed and it was not a dialog, which goes on in its owner."""
-        if not (inputs.virtual and self.target_closed()):
-            return False
-        owner = self.__dict__.get("_dialog_owners", {}).get(self._win_hwnd, 0)
-        return not (owner and _u32.IsWindow(owner))
+        return bool(inputs.virtual and self.input_lost())
+
+    def _live_owner(self):
+        """The open window that a closed target dialog belonged to, else 0."""
+        owner = self.__dict__.get("_dialog_owners", {}).get(self.__dict__.get("_win_hwnd", 0), 0)
+        return owner if owner and _u32.IsWindow(owner) else 0
+
+    def live_hwnd(self):
+        """inputs.target_hwnd: the window that raw input goes to. A closed dialog goes on in its owner."""
+        if self._alive(self.win):
+            return self.win.NativeWindowHandle
+        return self._live_owner() if self.target_closed() else 0
+
+    def input_lost(self):
+        """inputs.target_closed: the target was closed and there is no owner to go on in."""
+        return self.target_closed() and not self._live_owner()
 
     def _target_there(self):
         """Before an action that names no window: never in the user's window because ours was closed."""
@@ -4639,8 +4656,10 @@ class Desk:
 
     def observe(self, target=None, mode="tree"):
         """-> dict(text, canvas, hwnd, rect, exe)."""
+        lost = target is None and self._target_lost()
         w = self.resolve(target)
-        self.win = w
+        if not lost:  # with the target closed the window in front is shown, but only observe(target=...) works in it
+            self.win = w
         h = w.NativeWindowHandle
         trees, flat = self._snap(w)
         lines = self.reg.lines([n for n in flat if not n.get("offlist")])
@@ -4762,6 +4781,10 @@ class Desk:
                         self.before.add(nh)
                 new_hwnds = related
             new_hwnds = [h for h in new_hwnds if not self._claimed(h)]  # another session is working there
+            lost = self._target_lost()
+            if lost:  # as in find(): one more browser window may be the user's. Later runs did not lose the target
+                told = self.__dict__.get("_lost_told") == self._win_hwnd
+                new_hwnds = [h for h in new_hwnds if not told and _exe(_pid(h)).lower() not in BROWSERS]
             new = [w for h in new_hwnds if (w := self.auto.ControlFromHandle(h))]
             if new and alive:
                 owned = [w for w in new if _u32.GetAncestor(w.NativeWindowHandle, 3) == self.win.NativeWindowHandle
@@ -4774,13 +4797,16 @@ class Desk:
                 self.win = new[-1]
                 return cap_lines(self.observe()["text"])
             if not alive:
-                dead_h = self.__dict__.get("_win_hwnd", 0)
-                owner = self.__dict__.get("_dialog_owners", {}).pop(dead_h, 0) if dead_h else 0
-                if owner and getattr(_u32, "IsWindow", lambda _: 0)(owner):
+                owner = self._live_owner()
+                if owner:
                     ow = self.auto.ControlFromHandle(owner)
                     if ow is not None:
                         self.win = ow
                         return "target window closed\n" + cap_lines(self.observe()["text"])
+                if lost:
+                    self._lost_told = self._win_hwnd
+                    return ("target window closed: observe(target=...) before the next action. This is the window in "
+                            "front, maybe the user's\n" + cap_lines(self.observe()["text"]))
                 self.win = None
                 return "target window closed\n" + cap_lines(self.observe()["text"])
             if fast:  # a canvas has no useful tree: skip the ~300 ms UIA diff
@@ -5701,7 +5727,7 @@ class Desk:
             def _grab_once(wait=_wait, tries=2):
                 nonlocal prev, used
                 if used:
-                    prev = _clip_keep(prev, ours)
+                    prev = _clip_keep(prev, ours, h)
                 used = True
                 _clip_set_transient(sentinel)
                 if inputs.virtual:
@@ -5766,7 +5792,7 @@ class Desk:
                 return "" if is_doc else (shown or rec.get("value", "")) if rec else ""
             finally:
                 try:
-                    _clip_give_back(prev, ours)
+                    _clip_give_back(prev, ours, h)
                 except Exception:
                     pass
 
@@ -5856,7 +5882,7 @@ class Desk:
                             else:
                                 inputs.vclick_at(cx, cy, hwnd=h)
                                 time.sleep(0.04)
-                        prev = _clip_keep(prev, {str(text)})
+                        prev = _clip_keep(prev, {str(text)}, h)
                         read2 = read = _make_offer()
                         if read2 is None:  # nobody tells when it is read: like a first paste without an offer
                             _clip_set_transient(text)
@@ -5887,7 +5913,7 @@ class Desk:
                 time.sleep(max(0.03, floor - (time.monotonic() - sent)))
             finally:
                 try:
-                    _clip_give_back(prev, {str(text)})
+                    _clip_give_back(prev, {str(text)}, h)
                 except Exception:
                     pass
 
@@ -5919,8 +5945,9 @@ class Desk:
             time.sleep(0.05)
 
     def _check_typed(self, rec, text, before, enter):
-        """type() adds text to a field: raise when the field shows a value and the text is not in it. No second try
-        (it could write twice). A field that shows nothing before and after (some rich editors) cannot be checked."""
+        """type() adds text to a field: raise when the value did not change or holds only the start of the text. No
+        second try (it could write twice). A page may write it its own way (3/5/2026 -> 03/05/2026) or take it out of
+        the field (tags). A field that shows nothing before and after (some rich editors) cannot be checked."""
         plain = lambda t: "".join(c for c in t if c.isalnum()).casefold()
         want, end = plain(text), time.monotonic() + 1.2
         while want:
@@ -5930,7 +5957,20 @@ class Desk:
             now = plain(got)
             if (want in now and (got != before or now == want)) or len(got) >= UIA_VALUE_CAP or "\u2026" in got:
                 return  # (a long value is cut: the text may be in the part that is not shown)
+            if got != before:
+                rest = iter(now)
+                if all(c in rest for c in want):
+                    return  # all there, in order, with characters the page added
             if time.monotonic() >= end:
+                if "\n" in text:
+                    return  # code editors show only some of the lines: cannot tell
+                if got != before:
+                    old = plain(before)
+                    new = now[len(old):] if now.startswith(old) else now
+                    left = want[len(new):] if new and want.startswith(new) else ""
+                    # 260.00 -> 260 is a format; 260 -> 26 or half a word is a text that was cut
+                    if not left or not (text.strip().isalnum() or any(c.isalpha() for c in left)):
+                        return
                 raise RuntimeError(f"{_clip(text)!r} was not written in {rec.get('role')} {_clip(rec.get('name') or '')!r}: "
                                    f"it shows {_clip(got)!r}." + (" Enter was not pressed." if enter else "")
                                    + " Use set_value(id, text) to replace the whole text")
@@ -6752,7 +6792,10 @@ class Desk:
     def focus(self, target=None, hwnd=None, title=None):
         """Bring a window to front and target it: focus(hwnd=...), focus(title=...) or positional."""
         self.acted = True
-        w = self.resolve(hwnd if hwnd is not None else title if title is not None else target)
+        what = hwnd if hwnd is not None else title if title is not None else target
+        if what is None:
+            self._target_there()
+        w = self.resolve(what)
         if not _in_front(w.NativeWindowHandle):
             _may_take_front()  # before un-minimizing: refused means the window stays where it was
         self.unghost(w.NativeWindowHandle, minimize=False)

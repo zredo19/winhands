@@ -173,3 +173,18 @@ def test_a_long_drag_does_not_read_the_tabs_at_every_step():
     assert w.reads == 0
     t.step(2.0)
     assert w.reads == 1 and t.shown(9)
+
+
+def test_the_badge_is_drawn_beforehand_once_when_the_first_task_starts(monkeypatch):
+    from winhands import overlay
+    ov, posted = overlay.Overlay.__new__(overlay.Overlay), []
+    ov.warmed, ov._post = False, lambda m, *a: posted.append(m)
+    monkeypatch.setattr(server, "state", {**server.state, "overlay": ov, "overlay_off": False, "overlay_quiet": False})
+    server._overlay_warm()
+    server._overlay_warm()
+    assert posted == [overlay.WM_APP + 5]
+    ov.cursor_only, ov.scale, ov.text, ov._st, ov._prov, ov.cache = False, 1.0, None, "acting", "claude", {}
+    ov._warm()
+    ready = dict(ov.cache)
+    ov._dot_sprites(1.0, "acting", ov._banner_base(1.0, False)[1][2])
+    assert len(ready) == 2 and ov.cache == ready

@@ -628,6 +628,7 @@ def test_the_page_hears_it_is_active_beside_the_users_window_without_taking_the_
 def test_a_click_beside_the_users_window_is_handled_while_it_cannot_take_the_front(monkeypatch):
     style, log, front = _beside(monkeypatch)
     inputs._click_at(9, 5, 5, "left", 1, 0)
+    log[:] = [x for x in log if x[2]]                                    # without the waits for the queue (WM_NULL)
     assert log == [("send", 9, 0x0006, True), ("post", 9, 0x0200, False), ("send", 9, 0x0201, True),
                    ("post", 9, 0x0202, False)]                           # the button up needs a normal owner window
     assert style[9] == 0x16CF0000
@@ -643,6 +644,24 @@ def test_a_double_click_beside_the_users_window_keeps_its_order(monkeypatch):
     presses = [(how, m) for how, _, m, _ in log if m in (0x0201, 0x0202, 0x0203)]
     # a sent message overtakes a posted one: the first button up has to be sent too
     assert presses == [("send", 0x0201), ("send", 0x0202), ("send", 0x0203), ("post", 0x0202)]
+
+
+def test_two_clicks_beside_the_users_window_keep_their_order_on_a_busy_page(monkeypatch):
+    _beside(monkeypatch)
+    queue, done = [], []
+
+    def send(h, m, *a):  # Windows hands over sent messages first; each answer lets the thread take one posted message
+        if m:
+            done.append(m)
+        elif queue:
+            done.append(queue.pop(0))
+        return 1
+    monkeypatch.setattr(inputs, "_pointer_queue", {})
+    monkeypatch.setattr(inputs._u32, "PostMessageW", lambda h, m, *a: queue.append(m) or 1)
+    monkeypatch.setattr(inputs._u32, "SendMessageTimeoutW", send)
+    inputs._click_at(9, 5, 5, "left", 1, 0)
+    inputs._click_at(9, 50, 5, "left", 1, 0)
+    assert [m for m in done + queue if m != 6] == [0x200, 0x201, 0x202] * 2
 
 
 def test_an_open_list_is_clicked_without_telling_it_that_it_is_active(monkeypatch):

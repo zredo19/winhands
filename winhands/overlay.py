@@ -879,6 +879,7 @@ class Overlay:
         self.gate = None                        # gate(pos) -> may cursor show there (set by server)
         self.window_gate = None                 # window_gate(hwnd) -> may border/pill show on hwnd (set by server)
         self._timer_ms = 0
+        self.warmed = False
         self.ready = threading.Event()
         threading.Thread(target=self._run, daemon=True, name="winhands-overlay").start()
 
@@ -919,6 +920,13 @@ class Overlay:
     def notify_visibility(self):
         """Wake overlay thread immediately when target window is summoned, revealed, minimized, or closed."""
         self._post(WM_APP + 4)
+
+    def warm(self):
+        """Get the drawing ready in the overlay thread before the first task needs it. Loading numpy and Pillow takes
+        0.3 s, and several seconds on a busy disk: a short first task ended before its badge could show (~17 MB)."""
+        if not self.warmed:
+            self.warmed = True
+            self._post(WM_APP + 5)
 
     def close(self):
         """Stop the overlay thread and release all HWNDs and GDI DIBSections cleanly."""
@@ -1046,6 +1054,12 @@ class Overlay:
                              animated=self._st in ANIM_DOT, compact=compact)
             self.cache[key] = (img.width, img.height, m, img.tobytes("raw", "BGRa"))
         return key, self.cache[key]
+
+    def _warm(self):
+        if not self.cursor_only:
+            _, (_, _, m, _) = self._banner_base(self.scale, False)
+            if self._st in ANIM_DOT:
+                self._dot_sprites(self.scale, self._st, m)
 
     def _dot_sprites(self, scale, state, m):
         key = ("dot_sprites", round(scale, 3), state, self._prov)
@@ -1325,6 +1339,8 @@ class Overlay:
                 elif m == WM_APP + 3:
                     if self.active:
                         self._tick()
+                elif m == WM_APP + 5:
+                    self._warm()
                 elif m == WM_APP + 4:
                     self._occ_cache = (0, 0.0, False)
                     if self.active:

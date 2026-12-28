@@ -150,3 +150,25 @@ def test_info_reads_one_element_whole(monkeypatch):
     got = d.info(10)
     assert got["name"] == "x" * 900 and got["value"] == "250"
     assert got["rect"] == (100, 40, 600, 68) and got["role"] == "edit"
+
+
+LINES = "Set(a, 1);\nSet(b, 2);\nSet(c, 3)"
+
+
+@pytest.mark.parametrize("text, before, after", [
+    ("3/5/2026", "", "03/05/2026"),                         # the page writes the zeros
+    ("260.00", "", "260"),
+    (", d", "abc", ""),                                     # a tag field that turns the text into a chip
+    (LINES, "x", "Set(c, 3)"), (LINES, "x", "x")])          # a code editor shows only some lines
+def test_type_accepts_a_field_that_changes_what_it_shows(monkeypatch, text, before, after):
+    d, box, events = _typing(monkeypatch, "Campo", before, vtext=_set(after), paste=_set(after))
+    d.type(text, id=10, enter=True)
+    assert events[-1] == "enter"
+
+
+@pytest.mark.parametrize("text, before, after", [("260", "", "26"), ("hola mundo", "a ", "a hola m")])
+def test_type_tells_when_a_field_took_only_the_start(monkeypatch, text, before, after):
+    d, box, events = _typing(monkeypatch, "Campo", before, vtext=_set(after))
+    with pytest.raises(RuntimeError, match="was not written"):
+        d.type(text, id=10, enter=True)
+    assert "enter" not in events

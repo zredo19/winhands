@@ -132,8 +132,8 @@ def _init():
     d.stop = inputs.check = vision.check = _check
     d.on_first_ghost = _ensure_watchdog
     inputs.virtual = VIRTUAL
-    inputs.target_hwnd = lambda: (d.win.NativeWindowHandle if d._alive(d.win) else 0)
-    inputs.target_closed = d.target_closed
+    inputs.target_hwnd = d.live_hwnd
+    inputs.target_closed = d.input_lost
 
     def _on_input_action():
         d.acted = True
@@ -1007,6 +1007,7 @@ def _wants_screen(tree):
 
 
 def _exec(code, confirm):
+    _overlay_warm()
     d, c = state["desk"], state.get("cdp")
     first = state["ns"] is None
     if first:
@@ -1216,6 +1217,16 @@ def _ov_raw():
     return None if state.get("overlay_off") else state["overlay"]
 
 
+WARM_AFTER = 3  # s after the server starts, so it does not slow the client's connection down
+
+
+def _overlay_warm():
+    """A task that starts before WARM_AFTER does not wait for it."""
+    ov = _ov()
+    if ov and hasattr(ov, "warm"):
+        ov.warm()
+
+
 def _overlay_state(ov, s):
     if ov:
         try:
@@ -1259,6 +1270,7 @@ def _overlay_on(d):
 
 def _observe(target, mode, region, grid, marks, frames, interval, scale):
     state["done"] = False
+    _overlay_warm()
     FOCUS.arm()
     try:
         return _observe_body(target, mode, region, grid, marks, frames, interval, scale)
@@ -1309,12 +1321,16 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
     reg = tuple(region) if region else None
     if _cdp_route(d, c, target):
         return _observe_cdp(state.get("cdp") or c, mode, reg, grid, marks, scale)
-    info = None
+    info, lost = None, target is None and getattr(d, "_target_lost", lambda: False)()
     if mode in ("tree", "auto", "both", "diff") or marks:
         info = d.observe(target, "diff" if mode == "diff" else "tree")
     elif target is not None or reg is None:
-        d.win = d.resolve(target)
-    if info or target is not None or reg is None:
+        w = d.resolve(target)
+        if not lost:  # as in Desk.observe(): the window in front is shown, not made the target
+            d.win = w
+    if lost:
+        state["cursor_hwnd"] = 0  # the user's window: winhands does not work there
+    elif info or target is not None or reg is None:
         _overlay_on(d)  # a region of the screen alone says nothing about the target, maybe the last task's
     head = ""
     if info:
@@ -1336,7 +1352,7 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
     if mode in ("shot", "both") or (mode == "auto" and info and info["canvas"]):
         items = None
         if marks:
-            wh = d.win.NativeWindowHandle
+            wh = info["hwnd"]
             recs = [(i, d.reg.rec[i]) for i in sorted(d.reg.current.get(wh, ()))]
             items = [(i, r["rect"]) for i, r in recs
                      if r["role"] in INTERACTIVE and r["rect"][2] > r["rect"][0]][:60]
@@ -1399,6 +1415,9 @@ def main():
             inputs.on_move = lambda x, y: _cursor_move(ov, x, y)
             inputs.on_click = lambda btn: None if state.get("overlay_off") else ov.click()
             EXEC.submit(lambda: state["desk"].hidden.update(ov.windows))
+            warm = threading.Timer(WARM_AFTER, ov.warm)
+            warm.daemon = True
+            warm.start()
     FOCUS.watch()  # from the start: a window left almost off-screen by an earlier session can be picked too
     mcp.run()
 

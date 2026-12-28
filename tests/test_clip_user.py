@@ -100,3 +100,16 @@ def test_our_own_offer_is_never_the_users(clip, monkeypatch):
     monkeypatch.setattr(uia, "_PASTE_OFFER", SimpleNamespace(hwnd=5))
     clip.data, clip.owner = "lo que sea", 5
     assert uia._clip_foreign(set()) is False
+
+
+def test_a_late_answer_of_the_page_is_not_a_copy_of_the_user(clip, monkeypatch):
+    late = []
+
+    def give_back(prev, ours, h=0, real=uia._clip_give_back):
+        clip.data, clip.owner = "texto de la página", 9      # after copy() stopped waiting
+        late.append(1)
+        real(prev, ours, h)
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: None)
+    monkeypatch.setattr(uia, "_clip_give_back", give_back)
+    _desk().copy()
+    assert late and clip.data == "de antes"

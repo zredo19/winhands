@@ -582,13 +582,16 @@ def _beside_root(ch):
 
 def _press(ch, msg, mk, lp):
     """Post a mouse button down. Beside the user's window of the same browser: sent, so the window handles it while it
-    cannot take the front. Only the button down: what the button up opens needs its real owner window."""
+    cannot take the front. Only the button down: what the button up opens needs its real owner window. A sent message
+    overtakes the posted ones, so the window first handles the mouse move and the previous click."""
     root = _beside_root(ch)
     if root and not getattr(_u32, "IsHungAppWindow", lambda _: 0)(root):
+        _flush_posted(ch, "the previous click")
         with _as_child(root):
             _u32.SendMessageTimeoutW(ch, msg, mk, lp, 0x0002, 300, None)
         return
     _u32.PostMessageW(ch, msg, mk, lp)
+    _posted(ch, 1)
 
 
 def _page_focus(h, force=False):
@@ -747,6 +750,7 @@ def _click_at(h, x, y, btn, count, hold, activate=True):
     lp = _client_lp(ch, x, y)
     down_m, up_m, dbl_m, mk = VBTN[btn]
     _u32.PostMessageW(ch, 0x0200, 0, lp)
+    _posted(ch, 1)
     for i in range(count):
         notify_click(x, y, btn)
         _press(ch, dbl_m if (i == 1 and count == 2) else down_m, mk, lp)
@@ -756,9 +760,9 @@ def _click_at(h, x, y, btn, count, hold, activate=True):
             _u32.SendMessageTimeoutW(ch, up_m, 0, lp, 0x0002, 300, None)  # the next, sent, would overtake a posted one
         else:
             _u32.PostMessageW(ch, up_m, 0, lp)
+            _posted(ch, 1)
         if i < count - 1:
             sleep(0.03)
-    _posted(ch, 1 + 2 * count)
 
 
 def vwheel(clicks, x=None, y=None, hwnd=None):
@@ -805,6 +809,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     vmove(x0, y0, hwnd=h)
     notify_click(x0, y0, btn)
     if ch:
+        _posted(ch, 1)  # the move above
         _press(ch, down_m, mk, _client_lp(ch, x0, y0))
     try:
         dt = duration / max(1, len(pts) - 1)
@@ -821,7 +826,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
         ex, ey = pts[-1]
         if ch:
             _u32.PostMessageW(ch, up_m, 0, _client_lp(ch, ex, ey))
-            _posted(ch, len(pts) + 1)
+            _posted(ch, len(pts))
 
 
 def _vk_of(k):
