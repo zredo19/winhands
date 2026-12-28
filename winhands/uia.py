@@ -605,7 +605,7 @@ for _f, _a, _r in (
     (_mu.SetClipboardData, (_W.UINT, ctypes.c_void_p), ctypes.c_void_p),
     (_mu.EnumClipboardFormats, (_W.UINT,), _W.UINT),
     (_mu.GetClipboardFormatNameW, (_W.UINT, _W.LPWSTR, ctypes.c_int), ctypes.c_int),
-    (_mu.GetClipboardOwner, (), _W.HWND),
+    (_mu.GetClipboardOwner, (), _W.HWND), (_mu.CountClipboardFormats, (), ctypes.c_int),
     (_mu.GetOpenClipboardWindow, (), _W.HWND),
     (_mu.RegisterClipboardFormatW, (_W.LPCWSTR,), _W.UINT),
     (_mu.DefWindowProcW, (_W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM), ctypes.c_ssize_t),
@@ -962,6 +962,44 @@ def _clip_restore(snap):
             _clip_put_bytes(fmt, raw)
     finally:
         _mu.CloseClipboard()
+
+
+def _clip_foreign(ours):
+    """Does the clipboard hold something that winhands did not put there? `ours`: the texts it wrote or asked the page
+    to copy. It means the user copied something in the meantime: that is what they expect to paste next."""
+    for _ in range(5):
+        if _PASTE_OFFER is not None and _PASTE_OFFER.hwnd and _mu.GetClipboardOwner() == _PASTE_OFFER.hwnd:
+            return False
+        if not _mu.CountClipboardFormats():
+            return False  # empty: nothing of theirs to lose
+        text = _clip_get()
+        if text is not None:
+            return text not in ours
+        if not _mu.IsClipboardFormatAvailable(13):
+            return True   # an image, files...
+        time.sleep(0.03)  # an app is writing it right now
+    return True
+
+
+def _clip_keep(prev, ours):
+    """What to give back at the end: a newer copy of the user's when there is one, else `prev`."""
+    if _clip_foreign(ours):
+        new = _clip_save()
+        return prev if new is None else new
+    return prev
+
+
+def _clip_give_back(prev, ours):
+    """Put the user's clipboard back, unless they copied something else while winhands used it."""
+    if not _clip_foreign(ours):
+        _clip_restore(prev)
+
+
+def _clip_by_user(h):
+    """Was the clipboard just written by the program the user is in, and not by the one window h belongs to?"""
+    owner, fg = _mu.GetClipboardOwner(), _u32.GetForegroundWindow()
+    pid = _pid(owner) if owner else 0
+    return bool(pid and fg and pid == _pid(fg) and pid != _pid(h))
 
 
 _WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, _W.HWND, _W.UINT, _W.WPARAM, _W.LPARAM)
@@ -3304,12 +3342,17 @@ class Desk:
             lock = self._ghost_lock = threading.RLock()
         return lock
 
-    def lock_window(self, h, timeout=None):
-        """Acquire cross-process execution lock for hwnd when WindowLocks is configured on this Desk."""
+    def lock_window(self, h, timeout=None, show=True):
+        """Acquire cross-process execution lock for hwnd when WindowLocks is configured on this Desk. Every action
+        comes through here with the window it is about to use: on_target tells the overlay (show=False: not this time)."""
         locks = self.__dict__.get("locks")
         if locks is None or not h:
             return None
-        return locks.acquire(h, stop=getattr(self, "stop", None), timeout=timeout)
+        got = locks.acquire(h, stop=getattr(self, "stop", None), timeout=timeout)
+        cb = self.__dict__.get("on_target")
+        if cb and show:
+            cb(h)
+        return got
 
     def unlock_windows(self, clear_claims=False):
         """Release all execution mutexes held by this Desk; clear_claims=True drops soft leases on done()/idle."""
@@ -3429,6 +3472,9 @@ class Desk:
                     return False
             else:
                 self.__dict__.get("_awake_bg", set()).discard(h)
+                shared = self.ghosts.get(h)
+                if isinstance(shared, _WP) and h not in self.__dict__.get("_occluded_ghosts", ()):
+                    shared.showCmd = 2  # the user minimized it since: that is how it goes back
             self.last_ghost_use = time.monotonic()
             occ_above = None
             if occluded_browser:
@@ -3556,9 +3602,12 @@ class Desk:
         with self._glock():
             self.__dict__.get("_awake_bg", set()).discard(h)
             wp0 = self.ghosts.pop(h, None)
-            was_occ = h in self.__dict__.get("_occluded_ghosts", ())
+            # parked by another session that found it open behind other windows: this one, the last to leave, puts it
+            # back there. It was minimized instead, and the user found their window gone.
+            shared_open = minimize and isinstance(wp0, _WP) and wp0.showCmd in (1, 3)
+            was_occ = h in self.__dict__.get("_occluded_ghosts", ()) or shared_open
             if was_occ:
-                self._occluded_ghosts.discard(h)
+                self.__dict__.get("_occluded_ghosts", set()).discard(h)
             orig_rect = self.__dict__.get("_occluded_rects", {}).pop(h, None)
             self.__dict__.get("_occluded_above", {}).pop(h, None)
             self._unpark(h)
@@ -5635,6 +5684,8 @@ class Desk:
         with _clip_lock(stop=self.stop):
             prev = _clip_save()
             sentinel = f"__WINHANDS_COPY_{time.monotonic_ns()}__"
+            ours = {sentinel}  # any other text found at the end was copied by the user
+            used = False
             min_len = 0 if is_doc else (len((rec.get("value") or "").rstrip("…").strip()) if rec else 0)
             doc_url = (rec.get("value") or "").strip() if (is_doc and rec) else ""
             bare_url = re.sub(r"^https?://", "", doc_url, flags=re.I).rstrip("/") if doc_url else ""
@@ -5647,7 +5698,11 @@ class Desk:
                     return True
                 return bool(bare_url) and re.sub(r"^https?://", "", t, flags=re.I).rstrip("/") == bare_url
 
-            def _grab_once(wait=_wait):
+            def _grab_once(wait=_wait, tries=2):
+                nonlocal prev, used
+                if used:
+                    prev = _clip_keep(prev, ours)
+                used = True
                 _clip_set_transient(sentinel)
                 if inputs.virtual:
                     inputs.vkey("ctrl+a", hwnd=h)
@@ -5662,6 +5717,9 @@ class Desk:
                     time.sleep(0.04)
                     got = _clip_get()
                     if got is not None and got != sentinel:
+                        if inputs.virtual and _clip_by_user(h):  # their Ctrl+C, not the answer of the page
+                            return _grab_once(wait, tries - 1) if tries > 1 else None
+                        ours.add(got)
                         return got
                 return None
 
@@ -5695,6 +5753,8 @@ class Desk:
                     shown = self._read_value(rec)
                 if got is not None:
                     if shown and not shows_part_of(shown, got):
+                        if inputs.virtual and self._beside_user(h) and inputs.user_idle() < 2:
+                            ours.discard(got)  # the user is in another window of this browser: it may be their copy
                         raise RuntimeError(f"copy read text that is not in {rec['role']} {_clip(rec.get('name') or '')!r} "
                                            f"(it shows {_clip(shown)!r}): click the field and try again")
                     return got
@@ -5706,7 +5766,7 @@ class Desk:
                 return "" if is_doc else (shown or rec.get("value", "")) if rec else ""
             finally:
                 try:
-                    _clip_restore(prev)
+                    _clip_give_back(prev, ours)
                 except Exception:
                     pass
 
@@ -5796,6 +5856,7 @@ class Desk:
                             else:
                                 inputs.vclick_at(cx, cy, hwnd=h)
                                 time.sleep(0.04)
+                        prev = _clip_keep(prev, {str(text)})
                         read2 = read = _make_offer()
                         if read2 is None:  # nobody tells when it is read: like a first paste without an offer
                             _clip_set_transient(text)
@@ -5826,7 +5887,7 @@ class Desk:
                 time.sleep(max(0.03, floor - (time.monotonic() - sent)))
             finally:
                 try:
-                    _clip_restore(prev)
+                    _clip_give_back(prev, {str(text)})
                 except Exception:
                     pass
 

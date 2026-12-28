@@ -1,0 +1,102 @@
+"""What the user copies while winhands copies or pastes is never lost."""
+import contextlib
+from types import SimpleNamespace
+
+import pytest
+
+from winhands import uia
+
+FOREIGN, BY_USER = uia._clip_foreign, uia._clip_by_user
+
+
+class _Clip:
+    """Clipboard with an owner: `data` is a text, bytes for an image, or None when empty."""
+
+    def __init__(self, data):
+        self.data, self.owner = data, 0
+
+
+@pytest.fixture
+def clip(monkeypatch):
+    c = _Clip("de antes")
+    pids = {9: 1, 77: 2, 0: 0}                     # 9: the browser winhands works in; 77: the program the user is in
+    text = lambda: c.data if isinstance(c.data, str) else None
+
+    def put(t):
+        c.data, c.owner = t, 0
+    monkeypatch.setattr(uia, "_clip_foreign", FOREIGN)
+    monkeypatch.setattr(uia, "_clip_by_user", BY_USER)
+    monkeypatch.setattr(uia, "_PASTE_OFFER", None)
+    monkeypatch.setattr(uia, "_mu", SimpleNamespace(
+        GetClipboardOwner=lambda: c.owner, CountClipboardFormats=lambda: c.data is not None,
+        IsClipboardFormatAvailable=lambda f: isinstance(c.data, str)))
+    monkeypatch.setattr(uia, "_clip_get", text)
+    monkeypatch.setattr(uia, "_clip_save", lambda: ("snap", c.data))
+    monkeypatch.setattr(uia, "_clip_restore", lambda s: put(s[1]))
+    monkeypatch.setattr(uia, "_clip_set_transient", put)
+    monkeypatch.setattr(uia, "_clip_offer", lambda *a, **k: None)
+    monkeypatch.setattr(uia, "_clip_lock", lambda **k: contextlib.nullcontext())
+    monkeypatch.setattr(uia, "_pid", lambda h: pids[h])
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    return c
+
+
+def _desk():
+    d = object.__new__(uia.Desk)
+    d.stop = d._target_there = lambda: None
+    d.lock_window = d._reset_wake = lambda h: None
+    d.resolve = lambda t=None: SimpleNamespace(NativeWindowHandle=9)
+    return d
+
+
+@pytest.mark.parametrize("theirs", ["algo mío", b"una captura"])
+def test_paste_keeps_what_the_user_copied_meanwhile(clip, monkeypatch, theirs):
+    def key(k, **kw):
+        clip.data, clip.owner = theirs, 77
+    monkeypatch.setattr(uia.inputs, "vkey", key)
+    _desk().paste("formula", hwnd=9)
+    assert clip.data == theirs
+
+
+def test_paste_gives_back_the_old_clipboard_when_nobody_touched_it(clip, monkeypatch):
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: None)
+    _desk().paste("formula", hwnd=9)
+    assert clip.data == "de antes"
+
+
+def test_copy_does_not_take_the_users_copy_for_the_text_of_the_page_nor_lose_it(clip, monkeypatch):
+    pressed = []
+
+    def key(k, **kw):
+        if k == "ctrl+c":
+            pressed.append(k)
+            clip.data, clip.owner = ("algo mío", 77) if len(pressed) == 1 else ("texto de la página", 9)
+    monkeypatch.setattr(uia.inputs, "vkey", key)
+    assert _desk().copy() == "texto de la página"
+    assert len(pressed) == 2 and clip.data == "algo mío"
+
+
+def test_copy_keeps_what_the_user_copied_after_the_page_answered(clip, monkeypatch):
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: k == "ctrl+c" and clip.__dict__.update(data="página", owner=9))
+    real = uia._clip_get
+    seen = []
+
+    def get():
+        t = real()
+        if t == "página" and not seen:
+            seen.append(1)
+            clip.data, clip.owner = "algo mío", 77
+            return t
+        return t
+    monkeypatch.setattr(uia, "_clip_get", get)
+    monkeypatch.setattr(uia, "_clip_by_user", lambda h: False)
+    assert _desk().copy() == "página" and clip.data == "algo mío"
+
+
+def test_our_own_offer_is_never_the_users(clip, monkeypatch):
+    monkeypatch.setattr(uia, "_PASTE_OFFER", SimpleNamespace(hwnd=5))
+    clip.data, clip.owner = "lo que sea", 5
+    assert uia._clip_foreign(set()) is False

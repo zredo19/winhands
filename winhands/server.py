@@ -12,10 +12,12 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import inputs, memory, vision
-from .uia import INTERACTIVE, Desk, FocusGuard, GuardBlocked, recover_ghosts
+from .tabwatch import TabWatch
+from .uia import (BROWSERS, INTERACTIVE, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
+                  _popup_owner, _title, recover_ghosts)
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
-LINGER = float(os.environ.get("WINHANDS_LINGER", "15"))           # s overlay stays in "thinking" between steps
+LINGER = float(os.environ.get("WINHANDS_LINGER", "90"))           # s overlay stays in "thinking" between steps
 SHARED = os.environ.get("WINHANDS_SHARED", "1") != "0"            # 0 = strict: any user input aborts a run
 VIRTUAL = os.environ.get("WINHANDS_VIRTUAL", "1") != "0"          # 1 = own virtual mouse + background input
 DENY = ["bitwarden", "1password", "keepass", "lastpass", "banco", "bank"]
@@ -137,10 +139,11 @@ def _init():
         d.acted = True
         if d.win and d._alive(d.win):
             h = d.win.NativeWindowHandle
-            d.lock_window(h)
+            d.lock_window(h, show=False)  # the action may be on another window: that one was shown already
             d._reset_wake(h)
 
     inputs.on_action = _on_input_action
+    d.on_target = _target_used
     vision.cover = lambda region: _covered_target(d, region)
     vision.ensure_window = d.ensure_ready
     if SHARED:
@@ -536,7 +539,10 @@ def _namespace(d, c=None):
             cc = _cdp()
             if cc and cc.active:
                 cc.detach_active()
+            was = getattr(d, "_win_hwnd", 0)
             res = fn(*a, **k)
+            if getattr(d, "_win_hwnd", 0) != was:
+                _overlay_on(d)  # the program just opened, or the window it waited for, is where the work goes on
             _notify_overlay()
             return res
         return wrap
@@ -777,10 +783,13 @@ def _window_visible_gate(hwnd):
     c = state.get("cdp")
     if c and c.active:
         return False
-    d = state.get("desk")
-    if d and hwnd in getattr(d, "ghosts", ()):
-        return False
-    return True
+    return not _parked_now(state.get("desk"), hwnd) and TABS.shown(hwnd)
+
+
+def _parked_now(d, h):
+    """Is h one of the windows parked off-screen? The book may be late: the user, or another session that shares the
+    window, can have brought it back. What counts is whether it is on the screen."""
+    return bool(d and h in getattr(d, "ghosts", ()) and not getattr(d, "_seen", lambda _: False)(h))
 
 
 def _cursor_visible(pos):
@@ -791,7 +800,7 @@ def _cursor_visible(pos):
         return True
     h = state.get("cursor_hwnd") or 0
     d = state.get("desk")
-    if not h or not _u32.IsWindow(h) or _u32.IsIconic(h) or (d and h in getattr(d, "ghosts", ())):
+    if not h or not _u32.IsWindow(h) or _u32.IsIconic(h) or _parked_now(d, h) or not TABS.shown(h):
         return False
     at = _u32.WindowFromPoint(wt.POINT(int(pos[0]), int(pos[1])))
     root = _u32.GetAncestor(at, 2) if at else None
@@ -805,15 +814,61 @@ def _cursor_move(ov, x, y):
     if state.get("overlay_off"):
         return
     try:
-        vh = getattr(inputs, "last_v_hwnd", [0])[0]
-        if vh and _u32.IsWindow(vh):
-            state["cursor_hwnd"] = vh
-        else:
-            d = state["desk"]
-            state["cursor_hwnd"] = d.win.NativeWindowHandle if d.win else 0
+        # last_v_hwnd is from the last background click: real input goes to the target instead
+        vh = getattr(inputs, "last_v_hwnd", [0])[0] if inputs.virtual and not inputs.consent else 0
+        h = vh if vh and _u32.IsWindow(vh) else getattr(state["desk"], "_win_hwnd", 0)
     except Exception:
+        h = 0
+    if h:
+        _show_on(h)  # before point(): it would come up where the previous task ended
+    else:
         state["cursor_hwnd"] = 0
     ov.point(x, y)
+
+
+TABS = TabWatch(title=_title, front=lambda: _u32.GetForegroundWindow(), idle=lambda: inputs.user_idle(),
+                working=lambda: bool(state.get("busy")) or time.monotonic() - state.get("run_end", -9.0) < 2.0,
+                active=lambda: bool(getattr(state.get("overlay"), "active", False)), on_change=_notify_overlay)
+
+
+def _show_on(h):
+    """winhands works in window h now: border, pill and cursor go there. A menu counts as the window it belongs to."""
+    h = _popup_owner(h) or h
+    state["cursor_hwnd"] = h
+    state["target_old"] = False
+    ov = _ov()
+    if not ov:
+        return
+    try:
+        TABS.mark(h if _is_browser(h) else 0)
+        ov.locate = lambda: state.get("cursor_hwnd") or 0
+        _overlay_state(ov, "acting")
+        ov.show(h)
+    except Exception:
+        pass
+
+
+def _is_browser(h):
+    return _class_name(h) == "Chrome_WidgetWin_1" and _exe_name(_pid(h)).lower() in BROWSERS
+
+
+def _target_used(h):
+    """Desk.on_target: a step of the running code is about to use window h."""
+    if state.get("acting"):
+        _show_on(h)
+
+
+def _follow_target(d, was, lost):
+    """A run ended and the target may have changed by itself: a dialog opened or closed, or the window is gone."""
+    h = getattr(d, "_win_hwnd", 0)
+    if lost:  # what observe() answers now is the window in front, the user's: not a place where winhands works
+        state["cursor_hwnd"], state["target_old"] = 0, True
+        ov = _ov_raw()
+        if ov:
+            ov.hide(0)
+    elif h and h != was:
+        state["cursor_hwnd"] = _popup_owner(h) or h
+        TABS.mark(h if _is_browser(h) else 0)
 
 
 FOCUS = FocusGuard(lambda: state.get("desk"))
@@ -965,6 +1020,8 @@ def _exec(code, confirm):
         print(*a, file=out, **k)
     ns["print"] = _print
     ns["observe"] = _echoing_observe(d, _print, c)
+    # after done(), or a long silence, the target is the last task's: the overlay waits for the first window used
+    going_on = not state.get("target_old") and time.monotonic() - state.get("run_end", -LINGER) < LINGER
     state.update(killed=False, timed_out=False, user=False, mouse0=None, done=False, task_active=True)
     t0 = time.monotonic()
     tree, parse_err = None, None
@@ -980,6 +1037,7 @@ def _exec(code, confirm):
     vision.pending.clear()
     inputs.fake_active.clear()
     d.mark()
+    inputs.last_v_hwnd[0] = 0
     err = ""
     aborted = False
     focus_armed = False
@@ -987,7 +1045,7 @@ def _exec(code, confirm):
         if not inputs.consent:
             FOCUS.arm()
             focus_armed = True
-        if not (c and c.active):
+        if going_on and not (c and c.active):
             _overlay_on(d)
         HOOKS.start(full_hooks=bool(inputs.consent))
         state["acting"] = True
@@ -1014,8 +1072,10 @@ def _exec(code, confirm):
         if c:
             c.confirmed = False
         _overlay_end(_ov_raw(), state["killed"] or state["user"] or aborted, state["done"])
+    state["run_end"] = time.monotonic()
     text = _clip_run_output(out.getvalue())
     tabs = ""
+    was, lost = getattr(d, "_win_hwnd", 0), False
     try:
         if d.detached and state["done"] and not aborted:
             try:
@@ -1031,6 +1091,7 @@ def _exec(code, confirm):
             after = "(aborted)"
         else:
             try:
+                lost = bool(getattr(d, "_target_lost", lambda: False)())
                 after = c.after_action() if (c and (c.active or c.acted)) else d.after_action()
             except BaseException as e:
                 if isinstance(e, (KeyboardInterrupt, SystemExit)):
@@ -1043,6 +1104,11 @@ def _exec(code, confirm):
                     after = f"(validate failed: {e})"
     finally:
         state["timed_out"] = False
+        state["run_end"] = time.monotonic()
+        if state["done"]:
+            state["target_old"] = True
+        else:
+            _follow_target(d, was, lost)
         if state["done"]:
             state["task_active"] = False
             if c and c.active:
@@ -1183,24 +1249,12 @@ def _overlay_on(d):
     """Attach the window-scoped AI border + pill + cursor to `d.win`.
     The overlay itself hides automatically whenever the target is ghosted, minimized, off-screen, or 100% covered,
     and reappears instantaneously if the user summons/reveals the window to watch live."""
-    try:
-        h = d.win.NativeWindowHandle if d.win else 0
-    except Exception:
-        h = 0
-    state["cursor_hwnd"] = h
+    h = getattr(d, "_win_hwnd", 0)  # a plain number: asking a busy window through UIA could take seconds
     state["overlay_quiet"] = False
-    ov = _ov()
-    if ov and h:
-        _overlay_state(ov, "acting")
-
-        def target():
-            try:
-                return d.win.NativeWindowHandle if d.win else 0
-            except Exception:
-                return 0
-
-        ov.locate = target
-        ov.show(h)
+    if h:
+        _show_on(h)
+    else:
+        state["cursor_hwnd"] = 0
 
 
 def _observe(target, mode, region, grid, marks, frames, interval, scale):
@@ -1210,6 +1264,7 @@ def _observe(target, mode, region, grid, marks, frames, interval, scale):
         return _observe_body(target, mode, region, grid, marks, frames, interval, scale)
     finally:
         state["timed_out"] = False
+        state["run_end"] = time.monotonic()
         d = state["desk"]
         d.unlock_windows(clear_claims=False)
         if _has_bg(d):
@@ -1259,7 +1314,8 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
         info = d.observe(target, "diff" if mode == "diff" else "tree")
     elif target is not None or reg is None:
         d.win = d.resolve(target)
-    _overlay_on(d)
+    if info or target is not None or reg is None:
+        _overlay_on(d)  # a region of the screen alone says nothing about the target, maybe the last task's
     head = ""
     if info:
         head = info["text"]

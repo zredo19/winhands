@@ -18,3 +18,6 @@ def _no_real_clipboard(request, monkeypatch):
         pytest.fail("this test reached the real clipboard: fake it")
     for name in ("_open_clip", "_PasteOffer"):
         monkeypatch.setattr(uia, name, refuse)
+    # what a test's clipboard holds at the end was put there by winhands, unless the test says otherwise
+    monkeypatch.setattr(uia, "_clip_foreign", lambda ours: False)
+    monkeypatch.setattr(uia, "_clip_by_user", lambda h: False)

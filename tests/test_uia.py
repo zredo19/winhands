@@ -6172,3 +6172,40 @@ def test_focus_guard_tries_again_after_it_gave_up(monkeypatch):
     g.gave = []
     g.check(9)
     assert len(gave) == 7 and g._retry_t == 0.0
+
+
+def test_a_window_shared_by_two_sessions_goes_back_open_when_the_last_one_leaves(monkeypatch, tmp_path):
+    from winhands import uia
+    for cmd, back in ((1, 4), (3, 4), (2, 7)):          # open, maximized: shown behind; minimized: minimized again
+        d, st = _far_window(monkeypatch, tmp_path)
+        st["fg"] = 5
+        d._other_session = lambda h: False
+        d.ghosts = {9: uia._WP(uia.ctypes.sizeof(uia._WP), 0, cmd, rcNorm=uia.ctypes.wintypes.RECT(0, 0, 900, 700))}
+        monkeypatch.setattr(uia, "_slot_behind", lambda *a: None)
+        d.unghost(9, minimize=True)
+        assert st["shown"][-1] == back
+
+
+def test_paste_offer_tells_the_users_copy_from_its_own():
+    """Real clipboard: the offer, a text set for the page and an empty clipboard are ours; anything newer is theirs."""
+    from winhands import uia
+    foreign = uia._clip_foreign
+    with uia._clip_lock():
+        orig = uia._clip_save()
+        try:
+            uia._clip_offer("formula")
+            assert foreign({"formula"}) is False
+            uia._clip_set_transient("formula")
+            assert foreign({"formula"}) is False
+            uia._clip_set("algo mío")
+            assert foreign({"formula"}) is True
+            uia._clip_give_back([], {"formula"})
+            assert uia._clip_get() == "algo mío"
+            assert uia._open_clip()
+            uia._mu.EmptyClipboard(), uia._mu.CloseClipboard()
+            assert foreign({"formula"}) is False
+            assert uia._open_clip()
+            uia._mu.EmptyClipboard(), uia._clip_put_bytes(8, b"\0" * 64), uia._mu.CloseClipboard()
+            assert foreign({"formula"}) is True             # a screenshot
+        finally:
+            uia._clip_restore(orig)
