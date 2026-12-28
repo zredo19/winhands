@@ -4760,14 +4760,19 @@ class Desk:
         if _class_name(h) != "Chrome_WidgetWin_1" or h == _u32.GetForegroundWindow():
             return False
         woken = self.__dict__.setdefault("woken", {})
+        refilled = self.__dict__.setdefault("_refilled", set())
         key = (h, _title(h))
         if not _needs_wake(tree):
-            woken.pop(key, None)  # it can go blank again with the same title: then it is woken again
+            if key in woken:
+                refilled.add(key)  # it can go blank again with the same title: then it is woken again
             return False
         last_w = self.__dict__.setdefault("_wake_ts", {})
         now = time.monotonic()
-        if key in woken or now - last_w.get(h, 0.0) < 1.5:
+        if now - last_w.get(h, 0.0) < 1.5:
             return False
+        if key in woken and (key not in refilled or now - woken[key] < 15):  # 15 s: content that comes and goes
+            return False
+        refilled.discard(key)
         woken[key] = last_w[h] = now
         self.__dict__.get("_occ_dirty", set()).discard(h)
         self._pulse_wake(h, hold=0.30)  # initial wake of blank canvas pane needs ~300ms for heavy SPAs (WhatsApp/Power Apps)
@@ -5600,10 +5605,10 @@ class Desk:
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         seen = rec.get("rect") or live["rect"]
-        if y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
+        if was_focused and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
             # A code editor (Power Apps formula bar) shows a 2 px strip on the edge of its bar: a click on the strip
             # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
-            # A plain field that is almost hidden is thicker, or was when it was read: its own centre is clicked.
+            # Without the focus it may be a plain field almost out of view, with a button below: its centre is clicked.
             cy = y0 + 14
         inputs.vclick_at(cx, cy, hwnd=h)
         if self._wait_focus(rec):
