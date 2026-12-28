@@ -184,3 +184,15 @@ def test_a_late_return_never_moves_the_front_the_user_took(monkeypatch):
     clock[0] += uia.LENT_MAX + 1
     g._check_lent(clock[0])
     assert gave == [] and g._lent == 0
+
+
+def test_a_failed_return_waits_before_the_next_try_also_after_the_task(monkeypatch):
+    g, gave, now, clock = _open_bubble(monkeypatch)
+    tries = []
+    monkeypatch.setattr(uia, "_give_foreground", lambda h: tries.append(h) and False)
+    g.until = clock[0] + 1
+    clock[0] += 2
+    for _ in range(20):  # the loop looks every 50 ms
+        g._check_lent(clock[0])
+        clock[0] += 0.05
+    assert len(tries) == 2

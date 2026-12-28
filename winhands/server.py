@@ -1114,6 +1114,12 @@ def _exec(code, confirm):
             state["task_active"] = False
             if c and c.active:
                 c.done()
+            if getattr(d, "done_flag", False):  # after_action() did not run on the desktop: it does this
+                d.done_flag = False
+                try:
+                    d.close_openers()
+                except (Exception, Killed, RunTimeout):
+                    pass  # the windows below matter more
             away = d.release_ghosts()
             if away:
                 after += ("\nnote: window(s) " + ", ".join(f"hwnd={h}" for h in away) + " could not be put back yet: "

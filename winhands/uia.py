@@ -2054,6 +2054,11 @@ class GhostBook(dict):
         super().__setitem__(h, wp)
         self._save()
 
+    def setdefault(self, h, wp=None):
+        if h not in self:
+            self[h] = wp
+        return self[h]
+
     def __delitem__(self, h):
         super().__delitem__(h)
         self._save()
@@ -2468,6 +2473,7 @@ class FocusGuard:
         self._retry_t = 0.0        # when to try again to give the front back (0: nothing pending)
         self._outside = 0          # last window in front that this session does not drive
         self._lent = 0             # window that had the front when a bubble of a driven window took it
+        self._lent_retry = 0.0     # a failed return is not tried again before this
         self._lent_end = 0.0       # when it goes back even if the bubble is still open
         self._stray = None         # (hwnd, when to look, give up at): browser window that came up maybe out of view
         self.on_stray = None       # on_stray(hwnd): the user picked a window that shows only a sliver
@@ -2900,13 +2906,13 @@ class FocusGuard:
             lent = _u32.GetShellWindow()
         ok = bool(lent) and _give_foreground(lent)
         self._lent = 0 if ok else self._lent
-        self._lent_end = time.monotonic() + 0.7
+        self._lent_end = self._lent_retry = time.monotonic() + 0.7
         self.trace.append((round(time.monotonic(), 3), h, f"{why}: front " + ("returned" if ok else "NOT returned")))
 
     def _check_lent(self, now):
         """Loop: a bubble holds the front. Give it back when it has been open too long, or the task ended, whatever
         happened to the events that should have told that it closed."""
-        if now < self._lent_end and now <= self.until:
+        if now < self._lent_retry or (now < self._lent_end and now <= self.until):
             return
         h = _u32.GetForegroundWindow() or 0
         root = (_u32.GetAncestor(h, 3) or h) if h else 0
@@ -3120,7 +3126,7 @@ class FocusGuard:
                     try:
                         self._check_lent(time.monotonic())
                     except Exception:
-                        self._lent_end = time.monotonic() + 0.7
+                        self._lent_end = self._lent_retry = time.monotonic() + 0.7
                     finally:
                         self._busy = False
                 if parked and not armed and getattr(_u32, "GetAsyncKeyState", lambda _: 0)(0x01) & 0x8000:
@@ -3273,9 +3279,14 @@ def _private_window(ctl):
             for c in level:
                 if (c.ClassName or "").endswith("BrowserRootView"):
                     name = re.sub(r"[\u200b-\u200f]", "", c.Name or "")
-                    last = name.rsplit(" - ", 1)[-1]
-                    return bool(re.match(r"(Google Chrome|Chromium|Brave|Microsoft Edge|Vivaldi|Opera)\b.*\(.+\)$", last)
-                                ) if name else None
+                    *_, before, last = ["", *name.rsplit(" - ", 2)]
+                    brand = r"(Google Chrome|Chromium|Brave|Microsoft Edge|Vivaldi|Opera|Thorium)\b"
+                    if not name:
+                        return None
+                    if re.match(brand + r".*\(.+\)$", last):
+                        return True
+                    # "Google Chrome - Ana (work)" is a profile; after an unknown brand it can be either
+                    return None if last.endswith(")") and not re.match(brand, before) else False
             level = [k for c in level if c.ClassName != "Chrome_RenderWidgetHostHWND" for k in c.GetChildren()]
     except Exception:
         pass
@@ -3524,6 +3535,7 @@ class Desk:
                 shared = self.ghosts.get(h)
                 if isinstance(shared, _WP) and h not in self.__dict__.get("_occluded_ghosts", ()):
                     shared.showCmd = 2  # the user minimized it since: that is how it goes back
+                    self.ghosts[h] = shared  # also in the journal
             self.last_ghost_use = time.monotonic()
             occ_above = None
             if occluded_browser:
@@ -3649,6 +3661,11 @@ class Desk:
           placement behind the foreground window when minimize=True or activate=False (zero focus steal,
           never unexpectedly minimized); activated on screen when minimize=False and activate is not False."""
         with self._glock():
+            self._put_back(h, minimize, activate)
+            self._unpark(h)  # after its window: while that one is off-screen the watchdog sends its bubbles away again
+
+    def _put_back(self, h, minimize, activate):
+        with self._glock():
             self.__dict__.get("_awake_bg", set()).discard(h)
             wp0 = self.ghosts.pop(h, None)
             # parked by another session that found it open behind other windows: this one, the last to leave, puts it
@@ -3659,7 +3676,6 @@ class Desk:
                 self.__dict__.get("_occluded_ghosts", set()).discard(h)
             orig_rect = self.__dict__.get("_occluded_rects", {}).pop(h, None)
             self.__dict__.get("_occluded_above", {}).pop(h, None)
-            self._unpark(h)
             inputs.fake_active.discard(h)
             if not self.ghosts and not self.__dict__.get("_awake_bg"):
                 if getattr(self, "parker", None):
@@ -7004,7 +7020,10 @@ class Desk:
             raise RuntimeError("open_url() opens the address in the normal profile, with its history and accounts, and the "
                                "target is a private window, or it could not be told. Nothing was opened: use the address "
                                "bar of that window")
+        came_from = self.win.NativeWindowHandle if self._alive(self.win) else 0
         h, mark, js = self._opener(cmd)
+        if came_from != h:
+            self._before_opener = came_from
         shows = lambda: _title(h).startswith(mark)
         # Its own window, and nothing that opens here needs an owner: marked as a child window until the page has
         # loaded, it cannot take the keyboard from the user's window of the same browser
@@ -7020,11 +7039,13 @@ class Desk:
                 self._click_center(btn, h)
                 if not self._until(lambda: not shows(), 6):
                     raise RuntimeError("the browser did not open the address: try again")
-                loaded = self._until_titled(h, timeout)
+                loaded = self._until_titled(h, timeout, mark)
             finally:
                 js.unlink(missing_ok=True)
                 self.__dict__.get("flat", {}).pop(h, None)  # find() must not answer with the page before
         title = _title(h)
+        if title.startswith(mark):
+            raise TimeoutError("no page was left open: the address was probably a download, and the browser closed its tab")
         if not loaded and title.rsplit(" - ", 1)[0].strip().lower() in _UNTITLED:  # a title that keeps changing has loaded
             raise TimeoutError(f"the page has not loaded after {timeout:g} s: its window shows {title!r}. It may be slow, or "
                                "a download. wait_for() what you need there")
@@ -7039,8 +7060,9 @@ class Desk:
             time.sleep(0.03)
         return True
 
-    def _until_titled(self, h, timeout):
-        """The page has loaded: its window has a title, and it has not changed for 0.6 s (redirections)."""
+    def _until_titled(self, h, timeout, mark):
+        """The page has loaded: its window has a title, and it has not changed for 0.6 s (redirections). False also when
+        its tab was closed and the page of winhands (mark) is in view again."""
         end, last, since = time.monotonic() + timeout, None, 0.0
         while time.monotonic() < end:
             self.stop()
@@ -7050,7 +7072,7 @@ class Desk:
             if t != last:
                 last, since = t, now
             elif t.rsplit(" - ", 1)[0].strip().lower() not in _UNTITLED and now - since >= 0.6:
-                return True
+                return not t.startswith(mark)
             time.sleep(0.03)
         return False
 
@@ -7131,6 +7153,9 @@ class Desk:
                     if not _title(h).startswith(mark) or len(tabs) != 1:
                         continue
                     _u32.PostMessageW(h, 0x0010, 0, 0)  # WM_CLOSE
+                    if self.__dict__.get("_win_hwnd") == h:  # we closed it: the target is the one from before
+                        was = self.__dict__.get("_before_opener", 0)
+                        self.win = self.auto.ControlFromHandle(was) if was and _u32.IsWindow(was) else None
                 js.with_suffix(".html").unlink(missing_ok=True)
                 self._openers.pop(cmd, None)
             except Exception:

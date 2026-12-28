@@ -118,3 +118,41 @@ def test_a_window_still_away_keeps_its_dialogs_off_screen_and_is_tried_again_lat
     assert s.stopped[-1] == "start" and d.release_idle(30) is False  # not again and again
     now[0], s.bad = 131.0, set()
     assert d.release_idle(30) is True and d.ghosts == {}
+
+
+def test_a_window_that_could_not_go_back_is_still_in_the_journal(tmp_path, monkeypatch):
+    monkeypatch.setattr(uia, "_GHOST_DIR", tmp_path)
+    book = uia.GhostBook()
+    wp = uia._WP(showCmd=1)
+    book[9] = wp
+    book.pop(9)
+    book.setdefault(9, wp)
+    assert uia._ghost_file().exists() and book.setdefault(9, None) is wp
+
+
+def test_done_closes_the_windows_of_open_url_also_after_the_headless_browser(guard, monkeypatch):
+    calls = []
+    d = SimpleNamespace(detached={}, ghosts={}, _awake_bg=set(), mark=lambda: None, after_action=lambda: "after", done_flag=True,
+                        unlock_windows=lambda clear_claims=False: None, route_note=lambda t0: "", last_ghost_use=0,
+                        close_openers=lambda: calls.append("close"), release_ghosts=lambda: calls.append("release"))
+    c = SimpleNamespace(active=False, acted=False, confirmed=False, after_action=lambda: "tab", done=lambda: None)
+    monkeypatch.setattr(server, "FOCUS", guard)
+    monkeypatch.setattr(server, "HOOKS", SimpleNamespace(start=lambda **k: None, stop=lambda: None))
+    monkeypatch.setattr(server, "_overlay_on", lambda d: None)
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": c, "overlay": None, "killed": False, "user": False,
+        "ns": {"done": lambda: (server.state.update(done=True), setattr(c, "acted", True))}})
+    assert "tab" in server._exec("done()", False)[0]
+    assert calls == ["close", "release"] and d.done_flag is False
+
+
+def test_bubbles_go_back_after_their_window(monkeypatch):
+    """While it is still off-screen the watchdog sends them away again."""
+    d, log = uia.Desk.__new__(uia.Desk), []
+    d.ghosts, d._ghost_lock = {9: uia._WP(showCmd=2)}, uia.threading.RLock()
+    d._unpark = lambda h: log.append("bubbles")
+    d._other_session = lambda h: None
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
+                                                     SetWindowPlacement=lambda h, p: log.append("window")))
+    monkeypatch.setattr(uia, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    d.unghost(9, minimize=False)
+    assert log == ["window", "bubbles"]

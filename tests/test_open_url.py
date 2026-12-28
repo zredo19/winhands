@@ -241,6 +241,7 @@ def test_an_address_of_a_private_window_never_goes_to_the_normal_profile(desk, p
 @pytest.mark.parametrize("name, private", [
     ("Correo - Google Chrome", False), ("Correo - Google Chrome - Ana (trabajo)", False), ("a (b) - Brave", False),
     ("Correo - Google Chrome (inc\u00f3gnito)", True), ("x - Brave (Privado)", True),
+    ("Page - Thorium (Incognito)", True), ("Page - Other (Incognito)", None),
     ("x - Perfil 1: Microsoft\u200b Edge", False), ("x - Microsoft\u200b Edge (InPrivate)", True), (None, None)])
 def test_a_private_window_is_known_by_the_name_of_its_root_view(name, private):
     view = SimpleNamespace(ClassName="BraveBrowserRootView", Name=name, GetChildren=list)
@@ -275,3 +276,24 @@ def test_a_window_that_opened_too_late_is_used_next_time_or_closed_at_the_end(de
         d.open_url(URL)
     d.close_openers()
     assert s.posted == [(OWN, 0x10)]
+
+
+def test_a_download_is_not_a_page_that_loaded(desk, monkeypatch):
+    d, s = desk
+    until = d._until_titled
+
+    def closes(*a):                                             # the browser closes the empty tab: winhands' page again
+        s.tabs.pop()
+        return until(*a)
+    d._until_titled = closes
+    with pytest.raises(TimeoutError, match="download"):
+        d.open_url("https://a.example/file.zip")
+
+
+def test_closing_its_window_gives_the_target_back(desk):
+    d, s = desk
+    d.open_url(URL)
+    s.tabs.pop()                                                # ctrl+w
+    d.close_openers()
+    s.windows.discard(OWN)
+    assert s.posted == [(OWN, 0x10)] and d.win.NativeWindowHandle == TARGET and not d.target_closed()
