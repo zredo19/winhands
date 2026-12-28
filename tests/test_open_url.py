@@ -1,0 +1,226 @@
+"""open_url(): an address opens in a window of winhands' own, without the keyboard or the clipboard of the user."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from winhands import inputs, uia
+
+TARGET, OWN, FRONT = 5, 9, 77
+CMD = r'"C:\Apps\brave.exe" --profile-directory="Profile 3"'
+CHILD = 0x40000000
+
+
+@pytest.fixture
+def desk(monkeypatch, tmp_path):
+    """A browser: `tabs` of the own window (the last one is selected) and what each click did."""
+    d = uia.Desk.__new__(uia.Desk)
+    s = SimpleNamespace(tabs=[], launched=[], opened=[], style={OWN: 0}, marked=[], posted=[], front=0, windows={TARGET},
+                        answers=True)
+    d.stop, d.ghosts, d.win = (lambda: None), {}, SimpleNamespace(NativeWindowHandle=TARGET)
+    d.auto = SimpleNamespace(ControlFromHandle=lambda h: SimpleNamespace(NativeWindowHandle=h))
+
+    def app(cmd, title=None, timeout=0, background=False):
+        s.launched.append((cmd, background))
+        s.windows.add(OWN)
+        s.tabs[:] = [title]
+        d.win = SimpleNamespace(NativeWindowHandle=OWN)
+
+    def nodes(h):
+        return ([{"role": "button", "name": "Open address", "rect": (0, 100, 10, 110)}]
+                + [{"role": "tab item", "name": t, "rect": (100 * i, 0, 100 * i + 10, 10)} for i, t in enumerate(s.tabs)])
+
+    def click(x, y, hwnd=None):
+        inputs._look()
+        s.marked.append(bool(s.style[OWN] & CHILD))
+        if y > 50 and s.answers:
+            js = next((tmp_path / "open").glob("*.js")).read_text(encoding="utf-8")
+            s.opened.append(json.loads(js.split("=", 1)[1]))
+            s.tabs.append(f"Page {len(s.opened)} - Brave")
+        elif y <= 50:
+            s.tabs.append(s.tabs.pop(x // 100))
+    for n, f in {"app": app, "_opener_nodes": nodes, "resolve": lambda *a: d.win, "_is_strip_tab": lambda h, y: True}.items():
+        setattr(d, n, f)
+    t = [0.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: t[0])
+    monkeypatch.setattr(uia.time, "sleep", lambda x: t.__setitem__(0, t[0] + x))
+    monkeypatch.setattr(uia, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(uia, "_browser_command", lambda h: CMD if h in (TARGET, OWN) else "")
+    monkeypatch.setattr(uia, "_title", lambda h: s.tabs[-1])
+    monkeypatch.setattr(uia, "_user_window", lambda h: True)
+    monkeypatch.setattr(uia, "_pid", lambda h: h)
+    monkeypatch.setattr(uia, "_exe", lambda p: "brave.exe")
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        IsWindow=lambda h: h in s.windows, GetForegroundWindow=lambda: s.front, GetAncestor=lambda h, f: h,
+        PostMessageW=lambda h, m, w, l: s.posted.append((h, m))))
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
+        GetWindowLongW=lambda h, i: s.style[h], SetWindowLongW=lambda h, i, v: s.style.__setitem__(h, v)))
+    monkeypatch.setattr(inputs, "vclick_at", click)
+    monkeypatch.setattr(inputs, "check", None)
+    return d, s
+
+
+URL = "https://a.example/_api/items?$filter=Title eq 'Obra \"Ñu\" & <b>' and x</script>" + "y" * 2000
+
+
+def test_the_address_arrives_whole_in_the_same_profile(desk, tmp_path):
+    d, s = desk
+    assert d.open_url(URL) == "Page 1 - Brave"
+    assert s.opened == [URL] and d.win.NativeWindowHandle == OWN
+    (cmd, background), = s.launched
+    assert cmd.startswith(CMD + " --new-window \"file:///") and background
+    assert not list((tmp_path / "open").glob("*.js"))  # an address can carry a token: it does not stay on disk
+
+
+def test_its_window_cannot_take_the_keyboard_while_the_page_loads(desk):
+    d, s = desk
+    d.open_url(URL)
+    assert s.marked == [True] and s.style[OWN] == 0
+
+
+def test_the_next_address_uses_the_same_window(desk):
+    d, s = desk
+    d.open_url("https://a.example/1")
+    d.win = SimpleNamespace(NativeWindowHandle=TARGET)
+    d.open_url("https://a.example/2")  # the first page is still open: back to the tab of winhands first
+    assert len(s.launched) == 1 and s.opened == ["https://a.example/1", "https://a.example/2"]
+    assert s.marked == [True] * 3 and d.win.NativeWindowHandle == OWN
+
+
+def test_a_window_the_user_closed_is_made_again(desk):
+    d, s = desk
+    d.open_url("https://a.example/1")
+    s.windows.discard(OWN)
+    d.win = SimpleNamespace(NativeWindowHandle=TARGET)
+    d.open_url("https://a.example/2")
+    assert len(s.launched) == 2 and s.opened[-1] == "https://a.example/2"
+
+
+def test_when_nothing_opens_it_says_so_and_leaves_no_mark(desk, tmp_path):
+    d, s = desk
+    s.answers = False
+    with pytest.raises(RuntimeError, match="did not open the address"):
+        d.open_url(URL)
+    assert s.style[OWN] == 0 and not list((tmp_path / "open").glob("*.js"))
+
+
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "file:///C:/x", "a.example", "", "https://", "--flag"])
+def test_only_whole_web_addresses(desk, url):
+    d, s = desk
+    with pytest.raises(ValueError):
+        d.open_url(url)
+    assert s.launched == []
+
+
+def test_it_needs_a_browser_as_target(desk, monkeypatch):
+    d, s = desk
+    monkeypatch.setattr(uia, "_browser_command", lambda h: "")
+    with pytest.raises(RuntimeError, match="observe\\(target='Brave'\\)"):
+        d.open_url(URL)
+    assert s.launched == []
+
+
+def test_its_window_is_made_in_a_pause_of_the_user(desk, monkeypatch):
+    d, s = desk
+    s.front = FRONT
+    monkeypatch.setattr(inputs.RealInput, "idle", lambda self: 0.1)
+    with pytest.raises(inputs.UserInFront, match="Nothing was done"):
+        d.open_url(URL)
+    assert s.launched == []
+    monkeypatch.setattr(inputs.RealInput, "idle", lambda self: 9)
+    d.open_url(URL)
+    monkeypatch.setattr(inputs.RealInput, "idle", lambda self: 0.1)
+    d.open_url(URL)  # from then on it takes nothing from them: no wait
+    assert len(s.launched) == 1 and len(s.opened) == 2
+
+
+def test_done_closes_its_window_only_when_no_page_is_left(desk, tmp_path):
+    d, s = desk
+    d.open_url(URL)
+    d.close_openers()
+    assert s.posted == []  # a page the agent opened may hold unsaved work
+    s.tabs.pop()
+    d.close_openers()
+    assert s.posted == [(OWN, 0x10)] and not list((tmp_path / "open").iterdir()) and d._openers == {}
+
+
+def test_a_window_closed_while_the_page_loads_is_an_error(desk, monkeypatch):
+    d, s = desk
+    click = inputs.vclick_at
+
+    def closes(x, y, hwnd=None):
+        click(x, y, hwnd)
+        s.windows.discard(OWN)
+        s.tabs[:] = [""]
+    monkeypatch.setattr(inputs, "vclick_at", closes)
+    with pytest.raises(inputs.TargetClosed, match="closed"):
+        d.open_url(URL)
+
+
+def test_the_page_before_is_forgotten(desk):
+    d, s = desk
+    d.flat = {OWN: ["what find() saw in the page before"], TARGET: ["kept"]}
+    d.open_url(URL)
+    assert d.flat == {TARGET: ["kept"]}
+
+
+def late(d, s, monkeypatch, reads, rect=(0, 100, 10, 110)):
+    """The browser gives the page of winhands without its button for the first `reads` looks."""
+    nodes, n = d._opener_nodes, [0]
+
+    def look(h):
+        n[0] += 1
+        out = nodes(h)
+        if n[0] <= reads:
+            return [x for x in out if x["name"] != "Open address"]
+        return [dict(x, rect=rect) if x["name"] == "Open address" else x for x in out]
+    d._opener_nodes = look
+    return n
+
+
+def test_it_waits_for_its_page_to_be_ready(desk, monkeypatch):
+    d, s = desk
+    late(d, s, monkeypatch, 5)
+    assert d.open_url(URL) == "Page 1 - Brave" and s.opened == [URL]
+
+
+def test_a_page_that_is_never_ready_ends_in_an_error_with_nothing_pressed(desk, monkeypatch):
+    d, s = desk
+    late(d, s, monkeypatch, 10 ** 9)
+    t = uia.time.monotonic()
+    with pytest.raises(RuntimeError, match="does not answer. Nothing was opened"):
+        d.open_url(URL)
+    assert uia.time.monotonic() - t < 6 and s.marked == [] and s.opened == [] and s.style[OWN] == 0
+
+
+def test_a_button_without_a_place_yet_is_not_pressed(desk, monkeypatch):
+    d, s = desk
+    late(d, s, monkeypatch, 0, rect=(0, 0, 0, 0))
+    with pytest.raises(RuntimeError, match="does not answer. Nothing was opened"):
+        d.open_url(URL)
+    assert s.marked == []
+
+
+def test_its_window_closed_while_waiting_ends_at_once(desk, monkeypatch):
+    d, s = desk
+    n = late(d, s, monkeypatch, 10 ** 9)
+    look = d._opener_nodes
+
+    def closes(h):
+        s.windows.discard(OWN)
+        return look(h)
+    d._opener_nodes = closes
+    with pytest.raises(inputs.TargetClosed):
+        d.open_url(URL)
+    assert n[0] <= 2 and s.marked == []
+
+
+def test_its_tab_is_found_when_the_browser_adds_its_memory_to_the_name(desk):
+    d, s = desk
+    d.open_url("https://a.example/1")
+    nodes = d._opener_nodes
+    d._opener_nodes = lambda h: [dict(x, name=f"Uso de memoria de {x['name']}: 18,8 MB") if x["role"] == "tab item" else x
+                                 for x in nodes(h)]
+    d.win = SimpleNamespace(NativeWindowHandle=TARGET)
+    d.open_url("https://a.example/2")
+    assert len(s.launched) == 1 and s.opened[-1] == "https://a.example/2"

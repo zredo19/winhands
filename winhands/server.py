@@ -131,6 +131,7 @@ def _init():
     d.on_first_ghost = _ensure_watchdog
     inputs.virtual = VIRTUAL
     inputs.target_hwnd = lambda: (d.win.NativeWindowHandle if d._alive(d.win) else 0)
+    inputs.target_closed = d.target_closed
 
     def _on_input_action():
         d.acted = True
@@ -416,8 +417,8 @@ HOOKS = Hooks()
 
 # ---------- REPL ----------
 
-DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find",
-                "wait_for", "wait_window", "focus", "minimize", "app", "windows", "sh", "reattach_tabs")
+DESK_HELPERS = ("click", "dclick", "rclick", "set_value", "action", "type", "key", "menu", "scroll", "find", "info",
+                "wait_for", "wait_window", "focus", "minimize", "app", "open_url", "windows", "sh", "reattach_tabs")
 INPUT_HELPERS = ("key_down", "key_up", "press", "hold", "type_keys", "move", "move_rel", "mouse_down",
                  "mouse_up", "click_at", "drag", "wheel", "vclick_at", "vmove", "vdrag", "vwheel",
                  "vkey", "vtext", "release_all", "cursor", "sleep")
@@ -669,6 +670,8 @@ def _namespace(d, c=None):
                     sx += r.left - s.box[0]
                     sy += r.top - s.box[1]
             inputs.vclick_at(sx, sy, button, count, hwnd=s.hwnd)
+        elif s.hwnd and not real and inputs.virtual:
+            raise inputs.TargetClosed(f"the window of shot {s.id} was closed: nothing was clicked")
         else:
             inputs.click_at(sx, sy, button, count, real=real)
         return sx, sy
@@ -680,6 +683,8 @@ def _namespace(d, c=None):
                 raise LookupError(f"text {text!r} not found in tab")
             _cdp().click_at(*p, button, count)
             return p
+        if not region:
+            d._target_there()
         target_h = None if region else d.resolve().NativeWindowHandle
         p = vision.find_text(text, region, hwnd=target_h)
         if p is None:
@@ -717,8 +722,8 @@ def _namespace(d, c=None):
         if d.confirmed or (cc and (cc.active or cc.running())):
             return
         raise GuardBlocked(f"{what} would start a separate browser with an empty profile. Use the user's own Brave/Chrome "
-                           "in the background instead: observe('Brave'), key('ctrl+t'), then type(url, id=<address bar>, "
-                           "enter=True). Only if the user asked for a separate browser: run(..., confirm=True)")
+                           "in the background instead: observe('Brave'), then open_url('https://...'). Only if the user "
+                           "asked for a separate browser: run(..., confirm=True)")
 
     def browser(url=None, kind=None, show=None, close=False):
         if not close:
@@ -819,6 +824,13 @@ def _has_bg(d):
     return bool(d and getattr(d, "has_bg_state", lambda: bool(getattr(d, "ghosts", None)))())
 
 
+def _show_stray(h):
+    """The user picked a browser window that showed only a sliver at the side of the screen."""
+    d = state.get("desk")
+    if d and h not in d.ghosts:
+        d.show_on_screen(h)
+
+
 def _unpark_picked(h):
     """The user picked a parked or background-driven window (taskbar / Alt+Tab / exposed click):
     restore on screen, unpark its dialogs, and never fight or rip its tab back."""
@@ -890,6 +902,7 @@ def _ghost_minimized(h):
 
 GHOST_EXEC = ThreadPoolExecutor(1, thread_name_prefix="winhands-ghost")
 FOCUS.on_summon = lambda h: GHOST_EXEC.submit(_unpark_picked, h)
+FOCUS.on_stray = lambda h: GHOST_EXEC.submit(_show_stray, h)
 FOCUS.on_minimize = lambda h: GHOST_EXEC.submit(_ghost_minimized, h)
 FOCUS.on_reveal = lambda h: GHOST_EXEC.submit(_reveal_unoccluded, h)
 FOCUS.on_background = lambda h: GHOST_EXEC.submit(_keep_bg_awake, h)
@@ -1034,7 +1047,11 @@ def _exec(code, confirm):
             state["task_active"] = False
             if c and c.active:
                 c.done()
-            d.release_ghosts()
+            away = d.release_ghosts()
+            if away:
+                after += ("\nnote: window(s) " + ", ".join(f"hwnd={h}" for h in away) + " could not be put back yet: "
+                          f"winhands tries again within {GHOST_IDLE:g} s")
+                _ghost_wake.set()
         elif _has_bg(d):
             _ghost_wake.set()
         d.unlock_windows(clear_claims=bool(state["done"]))
@@ -1301,7 +1318,8 @@ def run(code: str, timeout: int = 30, confirm: bool = False, ctx: Context | None
     UIA/Bg: click(id|name=,role=) dclick rclick set_value(id,val) copy(id|name=,role=) paste(text,id=,replace=)
       action(id,'expand'|'collapse'|'toggle'|'select'|'scroll_into_view') type(text,id=|name=|role=,enter=)
       upload(path,id=|name=,role=) key('ctrl+s') menu('Archivo','Abrir...') scroll(id,dir,n)
-      find(role=,name=,raw=,fresh=) wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
+      find(role=,name=,raw=,fresh=) info(id)->dict wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
+      open_url('https://...') [background tab, same profile, no address bar; becomes the target]
       windows() observe(target,mode='tree'|'diff'|'tabs',quiet=False) done() overlay(on) sh(cmd)
       [windows()/find() return str (raw=True -> list[int]); sh, risky clicks (Send/Buy/Delete/Publish) & chat Enter need confirm=True]
     Separate headless browser (only if the user asks for one, confirm=True): browser(url,kind=,show=,close=) tabs/tab/new_tab/close_tab/navigate/reload/back/js/hover/dialog.
@@ -1325,6 +1343,7 @@ def main():
             inputs.on_move = lambda x, y: _cursor_move(ov, x, y)
             inputs.on_click = lambda btn: None if state.get("overlay_off") else ov.click()
             EXEC.submit(lambda: state["desk"].hidden.update(ov.windows))
+    FOCUS.watch()  # from the start: a window left almost off-screen by an earlier session can be picked too
     mcp.run()
 
 
