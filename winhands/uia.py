@@ -6102,8 +6102,10 @@ class Desk:
             got = self._read_value(rec)
             if got is None or (tiny and not got and not before):
                 return
-            if seen and not got:
-                return True
+            if seen and not got and text.rstrip(" ")[-1:] not in (",", ";"):  # (a separator makes a tag: not sent yet)
+                time.sleep(0.15)  # not just blank for a moment while the page draws it again
+                if not self._read_value(rec):
+                    return True
             now = plain(got)
             if (want in now and (got != before or now == want)) or len(got) >= UIA_VALUE_CAP or "\u2026" in got:
                 return  # (a long value is cut: the text may be in the part that is not shown)
@@ -6265,25 +6267,9 @@ class Desk:
         if self._state_now(rec, "CurrentIsEnabled", "enabled") is False:
             raise ValueError(f"{label} is disabled: it cannot be changed now")
         old = set()  # list items of the page that were there before the list opened
-        items = lambda: {self.reg.id_of(n) for n in self._snap(self._top_of(rec))[1] if n["role"] == "list item"}
-        if self._expanded(rec) and not self._own_options(self._ctl(rec)):
-            # drawn by the page: which items are its options is only known by looking before and after it opens. Closed
-            # with a click on its box: Escape can reach the dialog around a list that does not listen to it
-            opened, last = items(), None
-            self.click(i)
-            end = time.monotonic() + 1.5
-            while True:  # a list that fades out is still there for a moment: wait for its options to go
-                time.sleep(0.15)
-                last, old = old, items()
-                if not self._expanded(rec) and opened - old and old == last:
-                    break
-                if time.monotonic() >= end:
-                    raise RuntimeError(f"{label} was open and its options cannot be told from the rest of the page: "
-                                       "nothing was changed. Click the option itself")
-                self.stop()
-            self.click(i)
-        elif not self._expanded(rec):
-            old = items()
+        was_open = self._expanded(rec)
+        if not was_open:
+            old = {self.reg.id_of(n) for n in self._snap(self._top_of(rec))[1] if n["role"] == "list item"}
             self.click(i)
         names, end = [], time.monotonic() + 3
         while True:
@@ -6310,6 +6296,11 @@ class Desk:
                 opts = [n for n in flat if n["role"] == "list item" and self.reg.id_of(n) not in old]
                 names = [n["name"] for n in opts]
                 hit = choice(opts, lambda n: n["name"])
+                if hit and was_open and sum(loose(n["name"]) == want for n in opts) > 1:
+                    # which one is of the list is not known. It is not closed to find out: a click on its box can land on
+                    # an option drawn over it, and Escape can close the dialog around it
+                    raise LookupError(f"{label} was already open and the page has several items called {_clip(value)!r}: "
+                                      "nothing was changed. Click the option itself")
                 if hit and first == want and len(alike) == 1:
                     self._close_list(rec)
                     return
@@ -6636,7 +6627,9 @@ class Desk:
                     time.sleep(0.04)
                     inputs.vtext(text, hwnd=h)
                 taken = before is not None and self._check_typed(rec, text, before, enter, seen)
-                if enter and not taken:  # sent already: Enter would go to what the page shows next
+                if enter and taken:  # Enter would go to what the page shows next
+                    return "The page took the text by itself and emptied the field: Enter was not pressed"
+                if enter:
                     time.sleep(0.04)
                     inputs.vkey("enter", hwnd=h)
                 return

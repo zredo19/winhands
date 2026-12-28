@@ -237,7 +237,7 @@ def _page_that_takes_it(n):
 
 def test_type_accepts_a_field_that_submits_by_itself_and_empties(monkeypatch):
     d, box, events = _typing(monkeypatch, "Codigo", "", vtext=_page_that_takes_it(6))
-    d.type("123456", id=10, enter=True)
+    assert "Enter was not pressed" in d.type("123456", id=10, enter=True)
     assert box["n"] == 6 and box["v"] == ""                              # written once
     assert "enter" not in events                                         # it would go to what the page shows next
 
@@ -247,3 +247,9 @@ def test_an_empty_field_that_shows_nothing_is_not_told_to_be_written_again(monke
     with pytest.raises(RuntimeError, match="was not written.*may have taken it") as e:
         d.type("123456", id=10)
     assert "set_value" not in str(e.value)
+
+
+def test_enter_is_pressed_after_a_text_that_became_a_tag(monkeypatch):
+    d, box, events = _typing(monkeypatch, "Para", "", vtext=_page_that_takes_it(10))
+    d.type("ana@x.com,", id=10, enter=True)
+    assert box["v"] == "" and events[-1] == "enter"
