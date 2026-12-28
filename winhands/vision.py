@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 
 def _np():
-    import numpy as np
+    from ._np import np
     return np
 
 

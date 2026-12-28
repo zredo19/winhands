@@ -335,7 +335,7 @@ def _font(weight, size):
 
 
 def _grad(size, box, c0, c1, diag=False):
-    import numpy as np
+    from ._np import np
     from PIL import Image
     x0, y0, x1, y1 = box
     ya, yb = max(int(y0) - 2, 0), min(int(y1) + 3, size[1])
@@ -374,7 +374,7 @@ def _paint(img, mask, fill, a=1.0):
 
 def _sdf_dist(w, h, x0, y0, x1, y1, r):
     """Exact inward signed distance field (C1-smooth rounded corners, zero 45deg miter creases) for [x0:x1, y0:y1]."""
-    import numpy as np
+    from ._np import np
     xs = np.arange(x0, x1, dtype=np.float32)[None, :] + 0.5
     ys = np.arange(y0, y1, dtype=np.float32)[:, None] + 0.5
     hx, hy = w * 0.5, h * 0.5
@@ -390,7 +390,7 @@ def _sdf_dist(w, h, x0, y0, x1, y1, r):
 
 def _sdf_edge_patch(w, h, x0, y0, x1, y1, scale, palette, radius):
     """Premultiplied BGRA bytes for sub-rect [x0, y0, x1, y1) of a WxH rounded gradient border + inner glow."""
-    import numpy as np
+    from ._np import np
     pw, ph = x1 - x0, y1 - y0
     if pw <= 0 or ph <= 0:
         return b""
@@ -438,7 +438,7 @@ def edge_strips(w, h, scale=1.0, palette=None, radius=None):
 
 
 def _perimeter_frame(w, h, scale, palette, radius, band, layer_fn):
-    import numpy as np
+    from ._np import np
     A, B = (np.array(c, np.float32) for c in (palette or PALETTES["claude"]))
     out = np.zeros((h, w, 4), np.uint8)
     r = float(max(0.0, min(radius, w * 0.5, h * 0.5)))
@@ -461,7 +461,7 @@ def _perimeter_frame(w, h, scale, palette, radius, band, layer_fn):
 
 def bloom_frame(w, h, scale=1.0, palette=None, radius=0):
     """Premultiplied BGRA of the inner ambient glow alone at full intensity."""
-    import numpy as np
+    from ._np import np
     def _glow(dist, t, A, B, sc):
         out_aa = np.clip(dist + 0.5, 0.0, 1.0)
         dm = np.maximum(dist, 0.0) / max(sc, 0.25)
@@ -472,7 +472,7 @@ def bloom_frame(w, h, scale=1.0, palette=None, radius=0):
 
 def line_frame(w, h, scale=1.0, palette=None, radius=0):
     """Premultiplied BGRA of the luminous gradient edge line alone at full intensity."""
-    import numpy as np
+    from ._np import np
     def _line(dist, t, A, B, sc):
         out_aa = np.clip(dist + 0.5, 0.0, 1.0)
         la = 0.94 * out_aa * np.clip(LINE * sc - dist + 0.5, 0.0, 1.0)
@@ -488,7 +488,7 @@ def _banner(scale, status, state, palette, animated=False, compact=False):
     """(RGBA image, margin, (dot_cx, dot_cy)): sleek frosted obsidian pill with subtle AI-tinted rim.
     animated=True leaves the acting/thinking dot out so the separate tiny dot window animates it at ~0% CPU.
     compact=True omits the Ctrl+Alt+Q chip group (for narrow windows)."""
-    import numpy as np
+    from ._np import np
     from PIL import Image, ImageChops, ImageFilter
     A, B = palette
     u = SS * scale
@@ -593,7 +593,7 @@ def _dot_layer(scale, state, palette, t, m):
 
 def frame(w, h, scale=1.0, text="", palette=None, state="acting", radius=None):
     """Single-bitmap premultiplied BGRA preview of the window border + optional floating status pill."""
-    import numpy as np
+    from ._np import np
     A, B = palette or PALETTES["claude"]
     k = STATES[state]
     r = round(CORNER_R * scale) if radius is None else max(0, radius)
@@ -623,7 +623,7 @@ def frame(w, h, scale=1.0, text="", palette=None, state="acting", radius=None):
 
 
 def _arrow(u, s=1.0):
-    import numpy as np
+    from ._np import np
     raw = []
     for cmd, *v in ARROW:
         if cmd == "C":
@@ -703,7 +703,7 @@ def moving(now, last_move):
 
 
 def cursor_frame(scale=1.0, palette=None, motion=None, click=None, halo=1.0, arrow=True):
-    import numpy as np
+    from ._np import np
     from PIL import Image
     A, B = palette or PALETTES["claude"]
     u, n = SS * scale, round(64 * scale)
