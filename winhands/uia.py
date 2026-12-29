@@ -5606,8 +5606,7 @@ class Desk:
             acts = (n["role"] in INTERACTIVE and n["role"] != "document" or n["role"] in ("image", "custom")
                     or any(n.get(k) for k in ("invoke", "toggle_ok", "sel_ok", "expand_ok")))
             wraps = a <= x0 and b <= y0 and c >= x1 and e >= y1
-            top, bottom = n.get("clip_y") or (b, e)  # what is scrolled out of its panel keeps its rect
-            if acts and not wraps and any(max(b, top) <= v < min(e, bottom) for v in ys):
+            if acts and not wraps and any(b <= v < e for v in ys):
                 near.append((a, c))
         for part in (2, 4, 1.34, 8, 1.15):
             x = lx0 + int((lx1 - lx0) / part)
@@ -5675,6 +5674,8 @@ class Desk:
                 cx, retry_y = x, y0 + 14
         inputs.vclick_at(cx, retry_y, hwnd=h)
         got = self._wait_focus(rec, timeout=0.4)
+        if got and confirm:
+            return self._still_focused(rec)
         if got:
             time.sleep(0.10)
             return True
