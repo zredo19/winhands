@@ -6396,3 +6396,31 @@ def test_a_popup_of_a_window_marked_as_a_child_still_belongs_to_it():
                 assert watchdog.root_owner(watchdog._user32(), popup) == main
     finally:
         u.DestroyWindow(main)
+
+
+def test_diff_shows_the_new_page_when_a_big_one_goes_away():
+    before = {i: f'{i} text "old {i}"' for i in range(100)}
+    after = {i: f'{i} text "new {i}"' for i in range(200, 230)}
+    out = diff(before, after).splitlines()
+    assert out[:30] == [f'+ {line}' for line in after.values()]     # nothing new is hidden by what went away
+    gone = [line for line in out if line.startswith("- ")]
+    assert gone[0] == '- 0 text "old 0"' and len(gone) == 9
+    assert gone[-1] == "- ... and 92 more gone"
+
+
+def test_diff_lists_every_removed_line_when_they_are_few():
+    before = {i: f'{i} button "B{i}"' for i in range(12)}
+    assert diff(before, {}).splitlines() == [f"- {line}" for line in before.values()]
+
+
+def test_diff_cap_counts_the_new_lines_it_leaves_out():
+    after = {i: f'{i} text "t{i}"' for i in range(100)}
+    out = diff({500: '500 button "Close"'}, after, cap=80).splitlines()
+    assert len(out) == 82
+    assert out[80] == "... +20 more changes" and out[81] == '- 500 button "Close"'
+
+
+def test_diff_lists_every_removed_line_while_there_is_room():
+    before = {i: f'{i} text "row {i}"' for i in range(30)}
+    out = diff(before, {50: '50 text "Deleted"'}).splitlines()
+    assert out == ['+ 50 text "Deleted"'] + [f"- {line}" for line in before.values()]
