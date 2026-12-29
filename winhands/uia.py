@@ -5606,7 +5606,8 @@ class Desk:
             acts = (n["role"] in INTERACTIVE and n["role"] != "document" or n["role"] in ("image", "custom")
                     or any(n.get(k) for k in ("invoke", "toggle_ok", "sel_ok", "expand_ok")))
             wraps = a <= x0 and b <= y0 and c >= x1 and e >= y1
-            if acts and not wraps and any(b <= v < e for v in ys):
+            top, bottom = n.get("clip_y") or (b, e)  # what is scrolled out of its panel keeps its rect
+            if acts and not wraps and any(max(b, top) <= v < min(e, bottom) for v in ys):
                 near.append((a, c))
         for part in (2, 4, 1.34, 8, 1.15):
             x = lx0 + int((lx1 - lx0) / part)
@@ -5636,22 +5637,22 @@ class Desk:
         live = self._scroll_if_clipped(rec, live, (y0 + y1) // 2)
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-        seen, below = rec.get("rect") or live["rect"], False
+        seen, confirm = rec.get("rect") or live["rect"], False
         if was_focused and rec.get("role") == "edit" and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
             # A code editor (Power Apps formula bar) shows a 2 px strip on the edge of its bar: a click on the strip
             # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
             # Without the focus it may be a plain field almost out of view, with a button below: its centre is clicked.
-            x = self._free_x(rec, live, y0 + 14)
-            if x is not None:
-                cx, cy, below = x, y0 + 14, True
+            confirm, x = True, self._free_x(rec, live, y0 + 14)
+            if x is not None and (click or x == cx):
+                cx, cy = x, y0 + 14
             elif self._still_focused(rec):  # the read above can be older than the last action
                 if click:
                     raise FocusFailed(f"{rec.get('role')} {_clip(rec.get('name') or '')!r} already has the keyboard, but "
                                       "other controls cover the place to click: nothing was clicked. type(), key() and "
                                       "set_value() work in it as it is")
-                return True  # keys wake the page themselves: no click, so nothing is pressed
+                return True  # keys wake the page themselves: no click, so nothing is pressed and the cursor stays
         inputs.vclick_at(cx, cy, hwnd=h)
-        if self._wait_focus(rec) and (not below or self._still_focused(rec)):
+        if self._wait_focus(rec) and (not confirm or self._still_focused(rec)):
             time.sleep(0.03 if was_focused else 0.10)  # let heavy Monaco/Power Fx editors mount keybindings on focus
             return True
         # First click missed (e.g. sticky footer covered the edit or occluded renderer dropped it):

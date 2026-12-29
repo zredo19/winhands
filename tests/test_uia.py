@@ -2276,19 +2276,24 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
         d._require_focus(strip, {"rect": strip["rect"]}, 9, True)
     assert len(clicks) == 2
     d.flat = {9: [strip, {**below, "rect": (1000, 265, 1200, 290)}]}  # only its middle is taken: click beside it
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True  # only to type: a click there moves the cursor
+    assert len(clicks) == 2
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9, True) is True
     d.flat = {9: [strip, {**below, "rect": (900, 265, 1000, 290)}]}
-    assert d._focus_edit(strip, {"rect": (476, 260, 1397, 262)}, 9) is True  # narrower now: its middle is over it
-    assert clicks[2:] == [(806, 274), (706, 274)]
+    narrower = {"rect": (476, 260, 1397, 262)}  # its middle is over the button now
+    assert d._focus_edit(strip, narrower, 9, True) is True
+    d.flat = {9: [strip, {**below, "clip_y": (280, 900)}]}  # scrolled out of its panel, behind the bar
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    assert clicks[2:] == [(806, 274), (706, 274), (1136, 274)]
     clicks[:] = clicks[:2]
-    reads = iter([True, False])  # the first read was the old focus: it is focused like any field without it
+    reads = iter([True, False, True])  # the first read was the old focus: it is focused like any field without it
     d._ctl = lambda rec: SimpleNamespace(HasKeyboardFocus=next(reads))
     d.flat = {9: [strip, below]}
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
     assert clicks[2:] == [(1136, 261)]
     clicks[:] = clicks[:2]
-    reads = iter([True, False])
-    d._wait_focus = lambda rec, timeout=0.45: False
+    reads = iter([True, False, False])
+    d._wait_focus = lambda rec, timeout=0.45: timeout == 0.45  # the old focus, read right after the first click
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is False
     assert clicks[2:] == [(1136, 261), (1136, 261)]  # the retry does not press the button either
     reads = iter([True, False])  # the click gave the focus to something else, and the read right after it is old
