@@ -2231,6 +2231,7 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
 def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the_focus(monkeypatch):
     """Power Apps Studio: a click on the 2 px strip of the focused formula bar gives the focus to the property box
     beside it, and the focus read right after the click is still the old one: set_value() could not replace it."""
+    import pytest
     from types import SimpleNamespace
     from winhands import uia
     clicks, focused = [], [True]
@@ -2256,25 +2257,40 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
     focused[0] = True
     slider = {**strip, "role": "slider"}  # thin by design, not a text field
     assert d._focus_edit(slider, {"rect": strip["rect"]}, 9) is True
-    wrap, below = {"role": "combo box", "rect": (470, 255, 1800, 290)}, {"role": "button", "rect": (1000, 265, 1200, 290)}
+    wrap, below = {"role": "combo box", "rect": (470, 255, 1800, 290)}, {"role": "button", "rect": (476, 265, 1797, 290)}
     d.flat = {9: [strip, wrap]}  # what holds the strip itself is not below it
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
     assert clicks == [(1136, 261), (1136, 274)]
     # A control right there: no click at all. On it, it would be pressed; on the strip, the focus would be lost
     moved = {"rect": (476, 360, 1797, 362)}  # a banner pushed the page down since the snapshot
-    for other in (below, {**below, "role": "tab item"}, {**below, "rect": (1000, 261, 1200, 290)}):  # 1 px over it
+    for other in (below, {**below, "role": "tab item"}, {**below, "rect": (476, 261, 1797, 290)},  # 1 px over it
+                  {**below, "role": "image"}, {**below, "role": "group", "invoke": True}):
         d.flat = {9: [strip, other]}
         assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
         assert d._focus_edit(strip, moved, 9) is True
+    d.flat = {9: [strip, {**below, "rect": (476, 365, 1797, 390)}]}  # a fixed panel: the page moved, it did not
+    assert d._focus_edit(strip, moved, 9) is True
+    assert len(clicks) == 2
+    d.flat = {9: [strip, below]}
+    with pytest.raises(uia.FocusFailed, match="nothing was clicked"):  # click() must not pass for done
+        d._require_focus(strip, {"rect": strip["rect"]}, 9, True)
+    assert len(clicks) == 2
+    d.flat = {9: [strip, {**below, "rect": (1000, 265, 1200, 290)}]}  # only its middle is taken: click beside it
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9, True) is True
     d.flat = {9: [strip, {**below, "rect": (900, 265, 1000, 290)}]}
     assert d._focus_edit(strip, {"rect": (476, 260, 1397, 262)}, 9) is True  # narrower now: its middle is over it
-    d.flat = {9: [strip, {**below, "rect": (1000, 365, 1200, 390)}]}  # a fixed panel: the page moved, it did not
-    assert d._focus_edit(strip, moved, 9) is True
-    reads = iter([True, False])  # the first read was the old focus: nothing may be typed
+    assert clicks[2:] == [(806, 274), (706, 274)]
+    clicks[:] = clicks[:2]
+    reads = iter([True, False])  # the first read was the old focus: it is focused like any field without it
     d._ctl = lambda rec: SimpleNamespace(HasKeyboardFocus=next(reads))
     d.flat = {9: [strip, below]}
+    assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is True
+    assert clicks[2:] == [(1136, 261)]
+    clicks[:] = clicks[:2]
+    reads = iter([True, False])
+    d._wait_focus = lambda rec, timeout=0.45: False
     assert d._focus_edit(strip, {"rect": strip["rect"]}, 9) is False
-    assert len(clicks) == 2
+    assert clicks[2:] == [(1136, 261), (1136, 261)]  # the retry does not press the button either
     reads = iter([True, False])  # the click gave the focus to something else, and the read right after it is old
     d.flat = {9: [strip]}
     d._wait_focus = lambda rec, timeout=0.45: timeout == 0.45
@@ -2667,7 +2683,7 @@ def test_type_on_chromium_uses_focus_edit_and_paste_for_emojis_and_long_captions
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
     d._chat_guard = lambda w, real=False: None
     d._reset_wake = lambda h=None: None
-    d._focus_edit = lambda r, lv, h: events.append(("focus_edit", h)) or True
+    d._focus_edit = lambda r, lv, h, click=False: events.append(("focus_edit", h)) or True
     d.paste = lambda text, hwnd=None: events.append(("paste", text, hwnd))
 
     # Emoji / rich caption -> _focus_edit + atomic paste (never splits emojis into broken UTF-16 surrogates!)
@@ -3511,7 +3527,7 @@ def test_address_bar_type_retries_paste_and_enter_when_cold_tab_drops_them(monke
     d._checked = lambda i: (rec, live)
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
     d._chat_guard = lambda *a, **k: None
-    d._focus_edit = lambda r, lv, h: True
+    d._focus_edit = lambda r, lv, h, click=False: True
     d._wait_focus = lambda r, timeout=0.4: True
     events = []  # 1st paste dropped -> retry vtext -> 1st enter swallowed -> retry enter
     ctl = SimpleNamespace(
@@ -4499,7 +4515,7 @@ def test_paste_retries_with_rearmed_active_and_refocus_when_first_ctrl_v_times_o
     d._reset_wake = lambda h=None: None
     d._id = lambda i, name, role: i
     d._checked = lambda i: (rec, rec)
-    d._focus_edit = lambda r, lv, h: log.append(("focus", h in uia.inputs.fake_active)) or True
+    d._focus_edit = lambda r, lv, h, click=False: log.append(("focus", h in uia.inputs.fake_active)) or True
     d._holds_all = lambda h, text: True  # reads through the clipboard
 
     payload = "If(varX;\n" + ("    Set(a; 1);\n" * 100) + ")"
@@ -4990,7 +5006,7 @@ def test_set_value_replaces_type_passes_retry_rec_and_paste_handles_double_timeo
     d._id = lambda i, n, r: 10
     d._checked = lambda i: (rec, rec)
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
-    d._focus_edit = lambda r, lv, h: True
+    d._focus_edit = lambda r, lv, h, click=False: True
     d.paste = lambda text, **kw: paste_calls.append((text, kw))
     d._holds_all = lambda h, text: True
     d.resolve = lambda: SimpleNamespace(NativeWindowHandle=9)
@@ -5025,7 +5041,7 @@ def test_set_value_replaces_type_passes_retry_rec_and_paste_handles_double_timeo
     d2.stop = lambda: None
     d2.lock_window = lambda h: None
     d2._reset_wake = lambda h=None: None
-    d2._focus_edit = lambda r, lv, h: True
+    d2._focus_edit = lambda r, lv, h, click=False: True
     d2._set_text = lambda r, t: set_texts.append((r["name"], t))
     d2.paste("H1-K1 antecedentes PMO", hwnd=9, _retry_rec=(rec, rec))
     assert set_texts == [("Formula", "H1-K1 antecedentes PMO")]
@@ -5237,7 +5253,7 @@ def test_paste_runtime_error_preserves_omnibox_vtext_fallback_and_replace_false_
     d2.stop = lambda: None
     d2.lock_window = lambda h: None
     d2._reset_wake = lambda h=None: None
-    d2._focus_edit = lambda r, lv, h: True
+    d2._focus_edit = lambda r, lv, h, click=False: True
     d2._set_text = lambda r, t: set_texts.append((r["name"], t))
 
     with pytest.raises(RuntimeError, match="clipboard"):
