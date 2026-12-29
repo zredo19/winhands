@@ -475,7 +475,8 @@ def render(node, reg, depth=0):
 
 
 def diff(before, after, cap=80):
-    out = [f"- {line}" for i, line in before.items() if i not in after]
+    """What is new or changed first; then what went away, shortened: a page change removes hundreds of lines."""
+    out = []
     for i, line in after.items():
         if i not in before:
             out.append(f"+ {line}")
@@ -483,6 +484,10 @@ def diff(before, after, cap=80):
             out.append(f"~ {line}")
     if len(out) > cap:
         out = out[:cap] + [f"... +{len(out) - cap} more changes"]
+    gone = [f"- {line}" for i, line in before.items() if i not in after]
+    if len(gone) > 12:
+        gone = gone[:8] + [f"- ... and {len(gone) - 8} more gone"]
+    out += gone
     return "\n".join(out) or "(no change)"
 
 
