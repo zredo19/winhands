@@ -5530,7 +5530,7 @@ class Desk:
             if (is_chrome and rec["role"] == "edit" and button == "left" and not double
                     and 0 < live["rect"][3] - live["rect"][1] <= 8):
                 # Code editors (Power Apps formula bar) expose a 2 px strip: a click on its centre misses the editor.
-                self._require_focus(rec, live, rec["hwnd"])
+                self._require_focus(rec, live, rec["hwnd"], True)
                 return
             pop, option = rec.get("popup"), False
             box = self._drop_list(rec) if not pop and is_chrome else None
@@ -5593,20 +5593,26 @@ class Desk:
             time.sleep(0.03)
         return False
 
-    def _control_below(self, rec, live, y):
-        """Did the last snapshot show another control at height y, under the middle of this thin field? One that
-        holds the whole field is its wrapper, not a neighbour."""
-        x0, y0, x1, y1 = rec["rect"]
+    def _free_x(self, rec, live, y):
+        """Where to click at height y, just below this thin field, without pressing another control that the last
+        snapshot showed there: its middle, or a point to the sides; None when all are taken. An element that holds
+        the whole field is its wrapper, not a neighbour."""
         lx0, ly0, lx1, _ = live["rect"]
-        ys = {y, y - (ly0 - y0)}  # the page moved since the snapshot; a fixed panel over it did not
-        cx = (lx0 + lx1) // 2 - (lx0 - x0)
+        x0, y0, x1, y1 = rec.get("rect") or live["rect"]
+        ys, dx = {y, y - (ly0 - y0)}, lx0 - x0  # the page moved since the snapshot; a fixed panel over it did not
+        near = []
         for n in self.__dict__.get("flat", {}).get(rec["hwnd"], ()):
             a, b, c, e = n["rect"]
+            acts = (n["role"] in INTERACTIVE and n["role"] != "document" or n["role"] in ("image", "custom")
+                    or any(n.get(k) for k in ("invoke", "toggle_ok", "sel_ok", "expand_ok")))
             wraps = a <= x0 and b <= y0 and c >= x1 and e >= y1
-            if n["role"] in INTERACTIVE and n["role"] != "document" and a <= cx < c and not wraps \
-                    and any(b <= v < e for v in ys):
-                return True
-        return False
+            if acts and not wraps and any(b <= v < e for v in ys):
+                near.append((a, c))
+        for part in (2, 4, 1.34, 8, 1.15):
+            x = lx0 + int((lx1 - lx0) / part)
+            if not any(a <= v < c for a, c in near for v in (x, x - dx)):
+                return x
+        return None
 
     def _still_focused(self, rec):
         """Focus read once more after a pause: the read right after an action can still be the old one."""
@@ -5616,10 +5622,11 @@ class Desk:
         except Exception:
             return False
 
-    def _focus_edit(self, rec, live, h):
+    def _focus_edit(self, rec, live, h, click=False):
         """Focus a Chromium edit/Monaco/Lexical field in background: auto-scrolls clipped edits into view first;
         if an occluded renderer or sticky footer blocks the first click, scrolls via ScrollIntoView + flushes
-        visibility via _pulse_wake + re-arms WM_ACTIVATE(WA_ACTIVE) and retries, then settles before chords."""
+        visibility via _pulse_wake + re-arms WM_ACTIVATE(WA_ACTIVE) and retries, then settles before chords.
+        click: the caller wants the click itself, not only the focus."""
         was_focused = False
         try:
             was_focused = bool(self._ctl(rec).HasKeyboardFocus)
@@ -5629,18 +5636,22 @@ class Desk:
         live = self._scroll_if_clipped(rec, live, (y0 + y1) // 2)
         x0, y0, x1, y1 = live["rect"]
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-        seen, below = rec.get("rect") or live["rect"], False
+        seen, confirm = rec.get("rect") or live["rect"], False
         if was_focused and rec.get("role") == "edit" and y1 - y0 <= 4 and seen[3] - seen[1] <= 4 and x1 - x0 >= 40:
             # A code editor (Power Apps formula bar) shows a 2 px strip on the edge of its bar: a click on the strip
             # moves the focus to the box beside it, and the focus read next is still the old one. Click its text.
             # Without the focus it may be a plain field almost out of view, with a button below: its centre is clicked.
-            if self._control_below(rec, live, y0 + 14):
-                # It has the keyboard, and keys wake the page themselves: no click, so nothing is pressed. Read the
-                # focus again first: the one above can be older than the last action.
-                return self._still_focused(rec)
-            cy, below = y0 + 14, True
+            confirm, x = True, self._free_x(rec, live, y0 + 14)
+            if x is not None and (click or x == cx):
+                cx, cy = x, y0 + 14
+            elif self._still_focused(rec):  # the read above can be older than the last action
+                if click:
+                    raise FocusFailed(f"{rec.get('role')} {_clip(rec.get('name') or '')!r} already has the keyboard, but "
+                                      "other controls cover the place to click: nothing was clicked. type(), key() and "
+                                      "set_value() work in it as it is")
+                return True  # keys wake the page themselves: no click, so nothing is pressed and the cursor stays
         inputs.vclick_at(cx, cy, hwnd=h)
-        if self._wait_focus(rec) and (not below or self._still_focused(rec)):
+        if self._wait_focus(rec) and (not confirm or self._still_focused(rec)):
             time.sleep(0.03 if was_focused else 0.10)  # let heavy Monaco/Power Fx editors mount keybindings on focus
             return True
         # First click missed (e.g. sticky footer covered the edit or occluded renderer dropped it):
@@ -5656,18 +5667,24 @@ class Desk:
         ro, lo = rec.get("win_origin"), live.get("win_origin")
         dy = (lo[1] - ro[1]) if (ro and lo) else 0
         near_bottom = bool(clip_y and y1 >= clip_y[1] + dy - 120 and y1 - y0 > 24)
-        retry_y = (y0 + 14) if (y1 - y0 <= 8) else (y0 + 10 if near_bottom else cy)
+        retry_y = y0 + 10 if near_bottom else cy
+        if y1 - y0 <= 8:
+            x = self._free_x(rec, live, y0 + 14)
+            if x is not None:
+                cx, retry_y = x, y0 + 14
         inputs.vclick_at(cx, retry_y, hwnd=h)
         got = self._wait_focus(rec, timeout=0.4)
+        if got and confirm:
+            return self._still_focused(rec)
         if got:
             time.sleep(0.10)
             return True
         return got
 
-    def _require_focus(self, rec, live, h):
+    def _require_focus(self, rec, live, h, click=False):
         """_focus_edit, but raise when the field is known not to have the keyboard: Ctrl+A / Backspace / text would
         go to whatever does have it (the whole page, the selected control of a designer...)."""
-        if self._focus_edit(rec, live, h) is False:
+        if self._focus_edit(rec, live, h, click) is False:
             raise FocusFailed(f"could not put the cursor in {rec.get('role')} {_clip(rec.get('name') or '')!r}: nothing "
                               "was typed. Something may cover it: observe() or show(), then try again")
 
