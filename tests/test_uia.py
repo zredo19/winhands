@@ -6418,3 +6418,9 @@ def test_diff_cap_counts_the_new_lines_it_leaves_out():
     out = diff({500: '500 button "Close"'}, after, cap=80).splitlines()
     assert len(out) == 82
     assert out[80] == "... +20 more changes" and out[81] == '- 500 button "Close"'
+
+
+def test_diff_lists_every_removed_line_while_there_is_room():
+    before = {i: f'{i} text "row {i}"' for i in range(30)}
+    out = diff(before, {50: '50 text "Deleted"'}).splitlines()
+    assert out == ['+ 50 text "Deleted"'] + [f"- {line}" for line in before.values()]
