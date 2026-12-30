@@ -1735,7 +1735,7 @@ def test_clip_y_detects_tree_item_scrolled_above_parent_group_viewport(monkeypat
 
     d = object.__new__(uia.Desk)
     d._ctl = lambda r: SimpleNamespace(GetScrollItemPattern=lambda: SimpleNamespace(
-        ScrollIntoView=lambda: scrolled.append(r["name"])))
+        ScrollIntoView=lambda waitTime=0.5: scrolled.append(r["name"])))
     d._live = lambda r: {"rect": (44, 591, 430, 1949)}
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
@@ -4941,7 +4941,7 @@ def test_scroll_if_clipped_and_action_target_tree_item_label_child(monkeypatch):
     def make_ctl(r):
         el = r["el"]
 
-        def do_scroll():
+        def do_scroll(waitTime=0.5):
             scrolled_els.append(el.tag)
             if el.tag == "lbl":
                 lbl_el.box[:] = [60, 420, 280, 444]
@@ -4982,7 +4982,7 @@ def test_scroll_if_clipped_and_action_target_tree_item_label_child(monkeypatch):
     row_el.box[:] = [40, -400, 320, 1800]
     lbl_el.box[:] = [60, -400, 280, -372]
     d._ctl = lambda r: SimpleNamespace(
-        GetScrollItemPattern=lambda: SimpleNamespace(ScrollIntoView=lambda: scrolled_els.append(r["el"].tag)),
+        GetScrollItemPattern=lambda: SimpleNamespace(ScrollIntoView=lambda waitTime=0.5: scrolled_els.append(r["el"].tag)),
         GetSelectionItemPattern=lambda: SimpleNamespace(Select=lambda waitTime=0: selected_els.append("selected")),
     )
     monkeypatch.setattr(uia._u32, "GetForegroundWindow", lambda: 77)
@@ -5276,7 +5276,7 @@ def test_scroll_if_clipped_ancestor_scroll_pattern_handles_offscreen_origin_shif
            "clip_y": (380, 980), "win_origin": (0, 0), "el": None, "children": []}
     live = {"role": "tree item", "name": "Row1", "rect": (-15960, -100, -15700, -70), "win_origin": (-16000, 0)}
 
-    def do_scroll(h_amt, v_amt):
+    def do_scroll(h_amt, v_amt, waitTime=0.5):
         scrolled.append((h_amt, v_amt))
         live["rect"] = (-15960, 420, -15700, 450)
 

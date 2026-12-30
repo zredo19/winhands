@@ -5489,6 +5489,29 @@ class Desk:
             return None
         return cont["rect"][1] + dy, cont["rect"][3] + dy
 
+    def _wait_moved(self, place, old):
+        """After a scroll: wait up to 0.65 s for place() to change from `old`, then until it has stayed the same for
+        0.2 s (a page glides, and a busy browser publishes positions late), 1 s in all once it moves."""
+        t0 = since = time.monotonic()
+        last = old
+        while True:
+            time.sleep(0.03)
+            t = time.monotonic()
+            try:
+                now = place()
+            except Exception:  # a list can make the row again while it scrolls
+                if t - t0 >= 0.65:
+                    return
+                continue
+            if old is None:  # it could not be read before the scroll: this is where it starts
+                old = last = now
+            if now != last:
+                last, since = now, t
+            elif t - since >= 0.2 and now != old:
+                return
+            if t - t0 >= (0.65 if now == old else 1):
+                return
+
     def _scroll_if_clipped(self, rec, live, cy, force=False):
         """If an interactive element lies outside its visible viewport (e.g. scrolled off-screen in Ghost Mode
         or clipped in a virtualized tree/list), scroll it into view via UIA ScrollItemPattern on the header label
@@ -5497,9 +5520,17 @@ class Desk:
         if not force and role not in INTERACTIVE:
             return live
         vp = self._viewport_y(rec, live)
-        if not force:
-            if vp is None or (vp[0] + 4 <= cy <= vp[1] - 4):
-                return live
+
+        def inside(y):
+            if vp is None or vp[0] + 4 <= y <= vp[1] - 4:
+                return True
+            # a code editor (Power Apps formula bar) shows a 2 px strip on the very edge of its bar: no margin there.
+            # Anything else that thin is what is left of a control scrolled out of view.
+            top = live["rect"][1]
+            return vp[0] < top and top + 14 <= vp[1] - 4 and self._thin_editor(rec, live)
+
+        if not force and inside(cy):
+            return live
         lbl = self._row_label(rec)
         targets = [t for t in (lbl, rec) if t is not None and t.get("el") is not None] or [rec]
         for tgt in targets:
@@ -5507,35 +5538,29 @@ class Desk:
                 sip = _get_pattern(self._ctl(tgt), "GetScrollItemPattern")
                 if not sip:
                     continue
-                old_rect = live["rect"]
                 el = tgt.get("el") or rec.get("el")
-                try:
-                    r_t = el.CurrentBoundingRectangle if el is not None else None
-                    old_t = (r_t.left, r_t.top, r_t.right, r_t.bottom) if r_t is not None else old_rect
-                except Exception:
-                    old_t = old_rect
-                sip.ScrollIntoView()
-                end = time.monotonic() + 0.15
-                while time.monotonic() < end:
-                    time.sleep(0.02)
+
+                def place():
                     if el is None:
-                        break
-                    try:
-                        r = el.CurrentBoundingRectangle
-                        if (r.left, r.top, r.right, r.bottom) != old_t:
-                            break
-                    except Exception:
-                        break
+                        return self._live(rec)["rect"]
+                    q = el.CurrentBoundingRectangle
+                    return q.left, q.top, q.right, q.bottom
+                try:
+                    old_t = place()
+                except Exception:
+                    old_t = None
+                sip.ScrollIntoView(waitTime=0)
+                self._wait_moved(place, old_t)
                 live2 = self._live(rec)
                 if live2:
                     live = live2
                     _, cy = self._row_center(rec, live)
-                    if vp is None or (vp[0] + 4 <= cy <= vp[1] - 4):
+                    if inside(cy):
                         return live
             except Exception:
                 pass
         # Fallback: step ancestor ScrollPattern toward clipped element if ScrollIntoView was a no-op
-        if vp is not None and not (vp[0] + 4 <= cy <= vp[1] - 4):
+        if not inside(cy):
             h = rec["hwnd"]
             ro, lo = rec.get("win_origin"), live.get("win_origin")
             dx = (lo[0] - ro[0]) if (ro and lo) else 0
@@ -5547,16 +5572,30 @@ class Desk:
                 try:
                     sp = _get_pattern(self._ctl(sc), "GetScrollPattern")
                     if sp and getattr(sp, "VerticallyScrollable", False):
+                        still = 0
+
+                        def spot():  # a clipped rect can stay the same while its container does scroll
+                            try:
+                                at = sp.VerticalScrollPercent
+                            except Exception:
+                                at = None
+                            return self._live(rec)["rect"], at
                         for _ in range(6):
                             amt = 1 if cy < vp[0] + 4 else 4  # SmallDecrement / SmallIncrement
-                            sp.Scroll(2, amt)
-                            time.sleep(0.03)
+                            try:
+                                was = spot()
+                            except Exception:  # the row is being made again: scroll all the same
+                                was = None
+                            sp.Scroll(2, amt, waitTime=0)
+                            self._wait_moved(spot, was)
                             live2 = self._live(rec)
                             if not live2:
                                 break
                             live = live2
                             _, cy = self._row_center(rec, live)
-                            if vp[0] + 4 <= cy <= vp[1] - 4:
+                            ended = was and was[1] is not None and (was[1] < 0.1 if amt == 1 else was[1] > 99.9)
+                            still = still + 1 if ended and spot() == was else 0
+                            if inside(cy) or still > 1:  # there, or the container is at its end
                                 break
                 except Exception:
                     pass
@@ -5803,6 +5842,40 @@ class Desk:
                 return x
         return None
 
+    def _thin_editor(self, rec, live):
+        """The input of a code editor (Monaco's class names), a strip both now and in the last snapshot, off the edges
+        of its viewport: not what is left in view of a taller field."""
+        r, now, clip = rec.get("rect"), live["rect"], rec.get("clip_y")
+        if not (rec.get("role") == "edit" and r and clip and r[3] - r[1] <= 4 and now[3] - now[1] <= 4
+                and clip[0] < r[1] and r[3] < clip[1]):
+            return False
+        try:
+            return bool({"inputarea", "native-edit-context"} & set((self._ctl(rec).ClassName or "").split()))
+        except Exception:
+            return False
+
+    def _room_below(self, rec, live, below):
+        """Every container of a strip, as it is now, holds its top and `below` px more. The snapshot leaves unnamed
+        containers out, and one of them can cut the editor off."""
+        top = live["rect"][1]
+        vp = self._viewport_y(rec, live)
+        if vp is None or not (vp[0] < top and top + below <= vp[1] - 4):
+            return False
+        try:
+            box = self._ctl(rec)
+            for _ in range(60):
+                box = box.GetParentControl()
+                if box is None:
+                    return True
+                b = box.BoundingRectangle
+                if b.bottom > b.top and (b.top > top or top + below >= b.bottom):
+                    return False
+                if box.NativeWindowHandle == rec["hwnd"]:
+                    return True  # above it is the desktop, which UIA sizes as the primary monitor only
+        except Exception:
+            pass
+        return False
+
     def _still_focused(self, rec):
         """Focus read once more after a pause: the read right after an action can still be the old one."""
         time.sleep(0.10)
@@ -5839,6 +5912,12 @@ class Desk:
                                       "other controls cover the place to click: nothing was clicked. type(), key() and "
                                       "set_value() work in it as it is")
                 return True  # keys wake the page themselves: no click, so nothing is pressed and the cursor stays
+        elif x1 - x0 >= 40 and self._thin_editor(rec, live) and self._room_below(rec, live, 14):
+            # The same strip without the focus. A field almost out of view touches the edge of what cuts it off; this
+            # one does not, so it really is that thin: a click on it misses the editor.
+            x = self._free_x(rec, live, y0 + 14)
+            if x is not None:
+                cx, cy = x, y0 + 14
         inputs.vclick_at(cx, cy, hwnd=h)
         if self._wait_focus(rec) and (not confirm or self._still_focused(rec)):
             time.sleep(0.03 if was_focused else 0.10)  # let heavy Monaco/Power Fx editors mount keybindings on focus
