@@ -1110,7 +1110,7 @@ def test_background_chromium_scroll_falls_back_from_dropped_wm_mousewheel(monkey
     scrolled = []
     rec["scrollable"] = True
     d._ctl = lambda r: SimpleNamespace(GetScrollPattern=lambda: SimpleNamespace(
-        VerticallyScrollable=True, Scroll=lambda h_amt, v_amt: scrolled.append((h_amt, v_amt))))
+        VerticallyScrollable=True, Scroll=lambda h_amt, v_amt, waitTime: scrolled.append((h_amt, v_amt))))
     sent.clear()
     d.scroll(1, dir="down", n=3)
     assert scrolled == [(2, 3)] and sent == []
@@ -1486,7 +1486,7 @@ def test_scroll_uses_scrollable_ancestor_when_target_not_scrollable(monkeypatch)
     d.flat = {9: [anc, tree]}
     d._id = lambda i, name, role: 167
     d._checked = lambda i: (tree, {"rect": tree["rect"]})
-    sp = SimpleNamespace(VerticallyScrollable=True, Scroll=lambda h, v: scrolled.append((h, v)))
+    sp = SimpleNamespace(VerticallyScrollable=True, Scroll=lambda h, v, waitTime: scrolled.append((h, v)))
     d._ctl = lambda r: SimpleNamespace(GetScrollPattern=lambda: sp if r is anc else None)
 
     d.scroll(167, dir="down", n=6)
@@ -1873,7 +1873,7 @@ def test_scroll_chromium_virtualized_tree_uses_scroll_into_view(monkeypatch):
     d._id = lambda i, name, role: 167
     d._checked = lambda i: (tree, {"rect": tree["rect"]})
     d._ctl = lambda r: SimpleNamespace(
-        GetScrollItemPattern=lambda: SimpleNamespace(ScrollIntoView=lambda: scrolled_items.append(r["name"])))
+        GetScrollItemPattern=lambda: SimpleNamespace(ScrollIntoView=lambda waitTime: scrolled_items.append(r["name"])))
 
     d.scroll(167, dir="down", n=3)
     assert scrolled_items == ["GroupPresupuesto"] and keys == []
@@ -2654,7 +2654,7 @@ def test_action_scroll_into_view_uses_get_pattern_fallback_on_edit_control():
     called = []
     # Real uiautomation.EditControl has NO GetScrollItemPattern method — only GetPattern(10017)!
     edit_ctl = SimpleNamespace(
-        GetPattern=lambda pid: SimpleNamespace(ScrollIntoView=lambda: called.append(pid)) if pid == 10017 else None
+        GetPattern=lambda pid: SimpleNamespace(ScrollIntoView=lambda waitTime: called.append(pid)) if pid == 10017 else None
     )
     d = object.__new__(uia.Desk)
     d._id = lambda i, name, role: 765
@@ -5118,7 +5118,7 @@ def test_scroll_ignores_dynamic_container_name_and_id_refreshes_moved_element(mo
     d._live = lambda r: {"role": "group", "name": "New scrolled text", "rect": (0, 200, 300, 900), "win_origin": (0, 0)}
     d._reset_wake = lambda h=None: None
     d._ctl = lambda r: SimpleNamespace(GetScrollPattern=lambda: SimpleNamespace(
-        VerticallyScrollable=True, Scroll=lambda h, v: scrolled.append((h, v))))
+        VerticallyScrollable=True, Scroll=lambda h, v, waitTime: scrolled.append((h, v))))
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: h)
     monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
@@ -6424,3 +6424,74 @@ def test_diff_lists_every_removed_line_while_there_is_room():
     before = {i: f'{i} text "row {i}"' for i in range(30)}
     out = diff(before, {50: '50 text "Deleted"'}).splitlines()
     assert out == ['+ 50 text "Deleted"'] + [f"- {line}" for line in before.values()]
+
+
+def _scroll_desk(monkeypatch, sp=None, sip=None, el=None):
+    """A desk over a covered browser with one list, and a clock that only moves when the code sleeps."""
+    from types import SimpleNamespace
+    from winhands import uia
+    now = [0.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(uia.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia._u32, "GetForegroundWindow", lambda: 999)
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
+    rec = {"hwnd": 9, "role": "list", "name": "Rows", "rect": (0, 0, 300, 400), "scrollable": sp is not None, "el": el}
+    d = object.__new__(uia.Desk)
+    d.flat = {9: []}
+    d._id = lambda i, name, role: 1
+    d._checked = lambda i: (rec, {"rect": rec["rect"]})
+    d._live = lambda r: {"rect": r["rect"]}
+    d._reset_wake = lambda h=None: None
+    d._ctl = lambda r: SimpleNamespace(GetScrollPattern=lambda: sp, GetScrollItemPattern=lambda: sip)
+    return d, now
+
+
+class _Glide:
+    """A container that moves 20 % in each scroll, along 0.12 s."""
+    VerticallyScrollable = True
+
+    def __init__(self, at=0.0):
+        self.now, self.at, self.goal, self.t, self.cut = None, at, at, 0.0, 0
+
+    @property
+    def VerticalScrollPercent(self):
+        return self.goal if self.now[0] - self.t >= 0.12 else self.at + (self.goal - self.at) * (self.now[0] - self.t) / 0.12
+
+    def Scroll(self, h, v, waitTime):
+        assert waitTime == 0
+        self.cut += self.VerticalScrollPercent != self.goal  # sent while the last one was still gliding
+        self.at = self.VerticalScrollPercent
+        self.goal, self.t = min(100.0, self.at + 20), self.now[0]
+
+
+def test_scroll_waits_for_each_glide_and_no_longer(monkeypatch):
+    sp = _Glide()
+    d, now = _scroll_desk(monkeypatch, sp=sp)
+    sp.now = now
+    d.scroll(1, "down", n=9)
+    assert sp.VerticalScrollPercent == 60 and sp.cut == 0
+    assert now[0] < 1.2                                    # three fixed waits took 1.5 s
+
+
+def test_scroll_at_the_end_waits_no_more_than_before(monkeypatch):
+    sp = _Glide(at=100.0)
+    d, now = _scroll_desk(monkeypatch, sp=sp)
+    sp.now = now
+    d.scroll(1, "down", n=3)
+    assert now[0] < 0.56
+
+
+def test_action_scroll_into_view_ends_when_the_element_stops(monkeypatch):
+    from types import SimpleNamespace
+    top = [900]
+
+    class El:
+        @property
+        def CurrentBoundingRectangle(self):
+            return SimpleNamespace(left=0, top=top[0], right=9, bottom=top[0] + 20)
+    sip = SimpleNamespace(ScrollIntoView=lambda waitTime: top.__setitem__(0, 100) or True)
+    d, now = _scroll_desk(monkeypatch, sip=sip, el=El())
+    assert d.action(1, "scroll_into_view") is True
+    assert top == [100] and 0.2 <= now[0] < 0.35

@@ -5,7 +5,7 @@ the control view and on-screen elements); pure functions prune, collapse and ren
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
 live element and fails closed (StaleTarget) if it vanished or changed.
 """
-import atexit, collections, contextlib, ctypes, ctypes.wintypes, difflib, json, logging, os, pathlib, re, shutil, subprocess, sys, threading, time, unicodedata, weakref
+import atexit, collections, contextlib, ctypes, ctypes.wintypes, difflib, functools, json, logging, os, pathlib, re, shutil, subprocess, sys, threading, time, unicodedata, weakref
 try:
     import winreg
 except ImportError:
@@ -5489,8 +5489,8 @@ class Desk:
             return None
         return cont["rect"][1] + dy, cont["rect"][3] + dy
 
-    def _wait_moved(self, place, old):
-        """After a scroll: wait up to 0.65 s for place() to change from `old`, then until it has stayed the same for
+    def _wait_moved(self, place, old, still=0.65):
+        """After a scroll: wait up to `still` s for place() to change from `old`, then until it has stayed the same for
         0.2 s (a page glides, and a busy browser publishes positions late), 1 s in all once it moves."""
         t0 = since = time.monotonic()
         last = old
@@ -5500,7 +5500,7 @@ class Desk:
             try:
                 now = place()
             except Exception:  # a list can make the row again while it scrolls
-                if t - t0 >= 0.65:
+                if t - t0 >= still:
                     return
                 continue
             if old is None:  # it could not be read before the scroll: this is where it starts
@@ -5509,8 +5509,24 @@ class Desk:
                 last, since = now, t
             elif t - since >= 0.2 and now != old:
                 return
-            if t - t0 >= (0.65 if now == old else 1):
+            if t - t0 >= (still if now == old else 1):
                 return
+
+    def _scroll_and_wait(self, scroll, place):
+        """scroll() and wait until place() stops changing: 0.5 s when nothing moves, the fixed wait of the library."""
+        try:
+            old = place()
+        except Exception:
+            old = None
+        done = scroll(waitTime=0)
+        self._wait_moved(place, old, still=0.5)
+        return done
+
+    def _into_view(self, pattern, rec):
+        def place():
+            q = rec["el"].CurrentBoundingRectangle
+            return q.left, q.top, q.right, q.bottom
+        return self._scroll_and_wait(pattern.ScrollIntoView, place)
 
     def _scroll_if_clipped(self, rec, live, cy, force=False):
         """If an interactive element lies outside its visible viewport (e.g. scrolled off-screen in Ghost Mode
@@ -6824,7 +6840,7 @@ class Desk:
                 try:
                     p_lbl = _get_pattern(self._ctl(lbl), "GetScrollItemPattern")
                     if p_lbl:
-                        return p_lbl.ScrollIntoView()
+                        return self._into_view(p_lbl, lbl)
                 except Exception:
                     pass
         get, meth = {"invoke": ("GetInvokePattern", "Invoke"), "toggle": ("GetTogglePattern", "Toggle"),
@@ -6835,8 +6851,7 @@ class Desk:
         p = _get_pattern(c, get)
         if not p:
             raise ValueError(f"element does not support {what}")
-        m = getattr(p, meth)
-        return m() if what == "scroll_into_view" else m(waitTime=0)
+        return self._into_view(p, rec) if what == "scroll_into_view" else getattr(p, meth)(waitTime=0)
 
     @staticmethod
     def _needs_paste(text):
@@ -7152,7 +7167,8 @@ class Desk:
                         if sp and sp.VerticallyScrollable:
                             amt = 0 if dir == "up" else 3  # LargeDecrement / LargeIncrement (2 = NoAmount)
                             for _ in range(max(1, (abs(n) + 2) // 3)):
-                                sp.Scroll(2, amt)
+                                self._scroll_and_wait(functools.partial(sp.Scroll, 2, amt),
+                                                      lambda: sp.VerticalScrollPercent)
                             return
                     except Exception:
                         pass
@@ -7176,7 +7192,7 @@ class Desk:
                             tgt = tgt if (tgt and tgt.get("el") is not None) else target_item
                             sip = _get_pattern(self._ctl(tgt), "GetScrollItemPattern")
                             if sip:
-                                sip.ScrollIntoView()
+                                self._into_view(sip, tgt)
                                 return
                         except Exception:
                             pass
