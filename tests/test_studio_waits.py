@@ -118,11 +118,11 @@ def test_a_scroll_ends_as_soon_as_the_element_stops_moving(desk):
     desk._live = lambda r: {"rect": rect(), "win_origin": (0, 0)}
     out = desk._scroll_if_clipped(desk.rec, {"rect": rect(), "win_origin": (0, 0)}, 520)
     assert out["rect"][1] == 300 and desk.scrolls == ["item"]
-    assert desk.clock.t - 100 < 0.35
+    assert desk.clock.t - 100 < 0.5
 
 
-def test_scrolling_stops_when_nothing_moves(desk):
-    desk.pattern.VerticalScrollPercent = 0.0
+def test_scrolling_stops_at_the_end_of_the_container(desk):
+    desk.pattern.VerticalScrollPercent = 100.0
     desk.rec.update(rect=(90, 500, 1400, 540), clip_y=(200, 400))
     desk._scroll_if_clipped(desk.rec, live(desk), 520)
     assert desk.scrolls.count("step") == 2 and desk.clock.t - 100 < 2
@@ -162,7 +162,7 @@ def test_a_tall_field_that_became_a_sliver_is_not_clicked_below(desk):
     assert desk.clicks == [(745, 339)]
 
 
-@pytest.mark.parametrize("box", [(0, 100, 1500, 262), (0, 200, 1500, 270)])
+@pytest.mark.parametrize("box", [(0, 100, 1500, 262), (0, 200, 1500, 270), (0, 260, 1500, 262)])
 def test_a_sliver_in_a_container_the_snapshot_left_out_is_not_clicked_below(desk, box):
     desk.boxes.insert(0, box)
     desk.focused = lambda: bool(desk.clicks)
@@ -184,15 +184,29 @@ def glide(desk, tops, every):
 
 
 def test_a_position_published_late_is_not_taken_for_the_end(desk):
-    place = glide(desk, [500, 440, 380, 300], 0.09)
-    desk._wait_moved(place, 500, 0.5)
+    place = glide(desk, [500, 440, 380, 300], 0.19)
+    desk._wait_moved(place, 500)
     assert place() == 300
 
 
-def test_a_glide_is_followed_to_its_end_after_a_short_wait_for_its_start(desk):
-    place = glide(desk, [500, 480, 460, 440, 420, 400, 380, 360, 340, 300], 0.03)
-    desk._wait_moved(place, 500, 0.15)
-    assert place() == 300
-    t = desk.clock.t
-    desk._wait_moved(place, 300, 0.15)                        # nothing moves: only the short wait
-    assert desk.clock.t - t < 0.2
+def test_a_scroll_that_starts_late_is_waited_for_before_the_retry_click(desk):
+    desk.rec["rect"] = (90, 270, 1400, 310)
+    t0 = []
+    desk.pattern.ScrollIntoView = lambda waitTime=0.5: t0.append(desk.clock.t)
+    desk._live = lambda r: {"rect": (90, 290, 1400, 330) if t0 and desk.clock.t - t0[0] >= 0.25 else r["rect"],
+                            "win_origin": (0, 0)}
+    assert desk._scroll_if_clipped(desk.rec, live(desk), 290, force=True)["rect"] == (90, 290, 1400, 330)
+
+
+def test_a_plain_field_cut_to_a_strip_off_the_edge_is_scrolled_in(desk):
+    desk.cls = "form-control"
+    desk._scroll_if_clipped(desk.rec, live(desk), 261)
+    assert "item" in desk.scrolls
+
+
+def test_steps_go_on_when_a_container_that_can_still_scroll_reports_no_change(desk):
+    desk.rec.update(role="button", rect=(90, 399, 300, 400), clip_y=(200, 400))
+    desk.pattern.VerticalScrollPercent = 40.0                 # rounded: small steps do not show in it
+    desk._live = lambda r: {"rect": (90, 300, 300, 330) if desk.scrolls.count("step") >= 5 else r["rect"],
+                            "win_origin": (0, 0)}
+    assert desk._scroll_if_clipped(desk.rec, live(desk), 399)["rect"] == (90, 300, 300, 330)

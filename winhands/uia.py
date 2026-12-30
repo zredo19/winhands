@@ -5489,10 +5489,9 @@ class Desk:
             return None
         return cont["rect"][1] + dy, cont["rect"][3] + dy
 
-    def _wait_moved(self, place, old, start):
-        """After a scroll: wait up to `start` seconds for place() to change from `old`, then until it has stayed the
-        same for 0.1 s (a page glides, and a busy browser publishes positions late), 0.6 s in all once it moves.
-        uiautomation's own wait is a flat 0.5 s per scroll."""
+    def _wait_moved(self, place, old):
+        """After a scroll: wait up to 0.5 s for place() to change from `old`, then until it has stayed the same for
+        0.2 s (a page glides, and a busy browser publishes positions late), 1 s in all once it moves."""
         t0 = since = time.monotonic()
         last = old
         while True:
@@ -5504,9 +5503,9 @@ class Desk:
             t = time.monotonic()
             if now != last:
                 last, since = now, t
-            elif t - since >= 0.1 and now != old:
+            elif t - since >= 0.2 and now != old:
                 return
-            if t - t0 >= (start if now == old else 0.6):
+            if t - t0 >= (0.5 if now == old else 1):
                 return
 
     def _scroll_if_clipped(self, rec, live, cy, force=False):
@@ -5526,8 +5525,7 @@ class Desk:
             top, bottom = live["rect"][1], live["rect"][3]
             return self._thin_editor(rec, live) and vp[0] < top and bottom < vp[1]
 
-        shown = inside(cy)
-        if not force and shown:
+        if not force and inside(cy):
             return live
         lbl = self._row_label(rec)
         targets = [t for t in (lbl, rec) if t is not None and t.get("el") is not None] or [rec]
@@ -5548,7 +5546,7 @@ class Desk:
                 except Exception:
                     old_t = None
                 sip.ScrollIntoView(waitTime=0)
-                self._wait_moved(place, old_t, 0.15 if shown else 0.5)
+                self._wait_moved(place, old_t)
                 live2 = self._live(rec)
                 if live2:
                     live = live2
@@ -5578,14 +5576,15 @@ class Desk:
                             amt = 1 if cy < vp[0] + 4 else 4  # SmallDecrement / SmallIncrement
                             was = spot()
                             sp.Scroll(2, amt, waitTime=0)
-                            self._wait_moved(spot, was, 0.5)
+                            self._wait_moved(spot, was)
                             live2 = self._live(rec)
                             if not live2:
                                 break
                             live = live2
                             _, cy = self._row_center(rec, live)
-                            still = still + 1 if was[1] is not None and spot() == was else 0
-                            if inside(cy) or still > 1:  # there, or this is not what moves it
+                            ended = was[1] is not None and (was[1] <= 0 if amt == 1 else was[1] >= 100)
+                            still = still + 1 if ended and spot() == was else 0
+                            if inside(cy) or still > 1:  # there, or the container is at its end
                                 break
                 except Exception:
                     pass
@@ -5832,32 +5831,33 @@ class Desk:
                 return x
         return None
 
-    @staticmethod
-    def _thin_editor(rec, live):
-        """A field that is a strip now and already was in the last snapshot, off the edges of its viewport: a code
-        editor, not what is left in view of a taller field."""
+    def _thin_editor(self, rec, live):
+        """The input of a code editor (Monaco's class names), a strip both now and in the last snapshot, off the edges
+        of its viewport: not what is left in view of a taller field."""
         r, now, clip = rec.get("rect"), live["rect"], rec.get("clip_y")
-        return bool(rec.get("role") == "edit" and r and clip and r[3] - r[1] <= 4 and now[3] - now[1] <= 4
-                    and clip[0] < r[1] and r[3] < clip[1])
+        if not (rec.get("role") == "edit" and r and clip and r[3] - r[1] <= 4 and now[3] - now[1] <= 4
+                and clip[0] < r[1] and r[3] < clip[1]):
+            return False
+        try:
+            return bool({"inputarea", "native-edit-context"} & set((self._ctl(rec).ClassName or "").split()))
+        except Exception:
+            return False
 
     def _room_below(self, rec, live, below):
-        """The strip is the input of a code editor (Monaco's class names) and every container of it, as it is now,
-        reaches `below` px past its top. The snapshot leaves unnamed containers out, so a plain field that one of them
-        cuts off looks just like it."""
+        """Every container of a strip, as it is now, reaches `below` px past its top. The snapshot leaves unnamed
+        containers out, and one of them can cut the editor off."""
         top = live["rect"][1]
         vp = self._viewport_y(rec, live)
         if vp is None or not (vp[0] < top and top + below <= vp[1] - 4):
             return False
         try:
             box = self._ctl(rec)
-            if not {"inputarea", "native-edit-context"} & set((box.ClassName or "").split()):
-                return False
             for _ in range(60):
                 box = box.GetParentControl()
                 if box is None:
                     return True
                 b = box.BoundingRectangle
-                if b.bottom - b.top > 8 and top + below >= b.bottom:
+                if b.bottom > b.top and top + below >= b.bottom:
                     return False
         except Exception:
             pass
