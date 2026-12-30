@@ -83,7 +83,7 @@ SCAN = {
     "scrolllock": 0x46, "f11": 0x57, "f12": 0x58,
     "rctrl": 0xE01D, "ralt": 0xE038, "altgr": 0xE038, "win": 0xE05B, "lwin": 0xE05B, "rwin": 0xE05C,
     "apps": 0xE05D, "up": 0xE048, "down": 0xE050, "left": 0xE04B, "right": 0xE04D, "home": 0xE047,
-    "end": 0xE04F, "pgup": 0xE049, "pgdn": 0xE051, "ins": 0xE052, "insert": 0xE052,
+    "end": 0xE04F, "pgup": 0xE049, "pgdn": 0xE051, "pageup": 0xE049, "pagedown": 0xE051, "ins": 0xE052, "insert": 0xE052,
     "del": 0xE053, "delete": 0xE053,
     **{f"f{i}": 0x3A + i for i in range(1, 11)},
     **dict(zip("1234567890", range(0x02, 0x0C))),
@@ -98,6 +98,7 @@ VK = {
     "esc": 0x1B, "escape": 0x1B, "backspace": 0x08, "back": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
     "shift": 0x10, "lshift": 0xA0, "rshift": 0xA1, "ctrl": 0x11, "lctrl": 0xA2, "rctrl": 0xA3,
     "alt": 0x12, "lalt": 0xA4, "ralt": 0xA5, "altgr": 0xA5, "space": 0x20, "pgup": 0x21, "pgdn": 0x22,
+    "pageup": 0x21, "pagedown": 0x22,
     "end": 0x23, "home": 0x24, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
     "ins": 0x2D, "insert": 0x2D, "del": 0x2E, "delete": 0x2E, "win": 0x5B, "lwin": 0x5B, "rwin": 0x5C,
     **{f"f{i}": 0x6F + i for i in range(1, 13)},
@@ -1256,10 +1257,20 @@ def click_at(x, y, btn="left", count=1, hold=0.03, real=False, hwnd=None):
             sleep(0.05)
 
 
-def wheel(clicks, real=False):
-    """Vertical wheel at the cursor: +up/away, -down/toward you. Virtual by default (real=True for SendInput)."""
+def wheel(clicks, real=False, x=None, y=None):
+    """Vertical wheel at the cursor, or at (x, y): +up/away, -down/toward you. Virtual by default (real=True for
+    SendInput)."""
     if virtual and not real:
-        return vwheel(clicks)
+        if (x is None) != (y is None):
+            raise ValueError("wheel(clicks, x, y): give both x and y, or none")
+        if x is not None:
+            h = _resolve_hwnd_at(x, y)
+            if h and h != _u32.GetForegroundWindow() and _class_name(_child_target(h, x, y)).startswith("Chrome_WidgetWin_"):
+                raise ValueError("wheel(clicks, x, y): a background browser page takes no wheel at a point; use "
+                                 "scroll(id, 'down') on the element there")
+        return vwheel(clicks, x, y)
+    if x is not None and y is not None:
+        move(x, y, real=True)
     send(mouse_input(flags=0x0800, data=120 * clicks))
 
 

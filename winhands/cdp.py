@@ -15,7 +15,7 @@ file uploads. Same snapshot ids, diff and guards (denylist, risky clicks, Enter 
 import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess, time, urllib.parse, urllib.request
 
 from . import vision
-from .uia import (GuardBlocked, INTERACTIVE, NON_RISKY_CLICK_ROLES, Registry, StaleTarget, _clip, collapse_lists,
+from .uia import (ACTED_LATELY, BLANK_WAIT, EXACT_WAIT, OPEN_WAIT, SHOW_UP, is_exact, is_loose, loose_hits, same_element, similar_nodes, GuardBlocked, INTERACTIVE, NON_RISKY_CLICK_ROLES, Registry, StaleTarget, _clip, collapse_lists,
                   all_nodes, diff, flatten, is_chat, node_line, render, risky)
 
 KINDS = ("brave", "chrome", "edge")
@@ -924,6 +924,10 @@ class CDPDesk:
     def acted(self, val):
         self.__dict__["_acted"] = bool(val)
         self.__dict__["_fresh_obs"] = None
+        if val:
+            self.__dict__["_reading"] = False
+            self.__dict__["_acted_before"] = self.__dict__.get("_acted_at")
+            self.__dict__["_acted_at"] = time.perf_counter()
 
     def _prune_tab(self, tid, still_open=False):
         if not tid:
@@ -1720,24 +1724,54 @@ class CDPDesk:
             hits = self._match(self.flat[tid], role, name)
         if not hits:
             _, flat = self._snap()
-            hits = self._match(flat, role, name)
+            hits = self._match(flat, role, name) or (loose_hits(self._match(flat, role, None), name) if name else [])
         ids = [self.reg.id_of(n) for n in hits]
         if raw:
             return ids
         return "\n".join(node_line(i, n) for i, n in zip(ids, hits)) or "(none)"
 
-    def wait_for(self, name=None, role=None, timeout=10.0):
-        """Poll fresh snapshots until an element matching name/role shows up -> its id."""
+    def _only_loose(self, ids, name):
+        return bool(ids and name and ids[0] in self.reg.rec and is_loose(self.reg.rec[ids[0]], name))
+
+    def _instead(self, name):
+        near = similar_nodes(self.flat.get(self.active["target_id"], ()) if self.active else (), name or "")
+        return "; similar: " + ", ".join(f"""{self.reg.id_of(n)} {n['role']} "{_clip(n['name'])}\"""" for n in near) if near else ""
+
+    def wait_for(self, name=None, role=None, timeout=10.0, gone=False):
+        """Poll fresh snapshots until an element matching name/role shows up -> its id. gone=True: until it is missing
+        from two in a row (a page that redraws is blank for a moment) -> True."""
         if name is None and role is None:
             raise ValueError("wait_for() requires name and/or role")
-        end = time.monotonic() + timeout
+        end, missing, seen = time.monotonic() + timeout, 0, False
+        acted, exact_until = self.__dict__.get("_acted_at"), min(end, time.monotonic() + EXACT_WAIT)
+        tid = self.active["target_id"] if self.active else None
+        exact, blank, was = False, 0, set()  # as in Desk._wait_gone()
         while True:
             self.stop()
-            ids = self.find(role=role, name=name, raw=True, fresh=True)
-            if ids:
+            try:
+                ids = self.find(role=role, name=name, raw=True, fresh=True)
+            except LookupError:
+                if gone and tid and not self.active:
+                    return True  # it went away with its tab
+                raise
+            now, late = time.monotonic(), time.monotonic() >= end
+            if gone:
+                loose = self._only_loose(ids, name)
+                exact = exact or bool(ids) and not loose
+                ids = same_element([] if exact and loose else ids, name, self.reg.rec, was)
+                flat = self.flat.get(tid) or ()  # a document (the page or an iframe) with nothing inside is loading
+                empty = any(n["role"] == "document" and not n.get("children") for n in flat)
+                blank = 0 if ids or not empty else blank or now
+            seen = seen or bool(ids)
+            if not (blank and now - blank < BLANK_WAIT):
+                missing = 0 if ids else missing + 1
+            if gone and missing > 1 and (seen or late or acted is None or time.perf_counter() - acted >= SHOW_UP):
+                return True
+            if ids and not gone and (not self._only_loose(ids, name) or time.monotonic() >= exact_until):
                 return ids[0]
-            if time.monotonic() > end:
-                raise TimeoutError(f"{name!r} (role={role!r}) did not show up in {timeout}s")
+            if late and not (gone and (missing or blank)):
+                raise TimeoutError(f"{name!r} (role={role!r}) " + (f"still there after {timeout}s" if gone else
+                                   f"did not show up in {timeout}s{self._instead(name)}"))
             time.sleep(0.25)
 
     def _rec(self, i, name=None, role=None):
@@ -1747,8 +1781,18 @@ class CDPDesk:
             i = int(i)
         if i is None:
             ids = self.find(role=role, name=name, raw=True)
+            t, t0 = self.__dict__.get("_acted_before"), time.perf_counter()
+            if t is not None and t0 - t < ACTED_LATELY:  # as Desk._being_opened()
+                while ((not ids or name and not is_exact(self.reg.rec.get(ids[0], {}), name))
+                       and time.perf_counter() - t0 < (EXACT_WAIT if ids else OPEN_WAIT)):
+                    self.stop()
+                    time.sleep(0.15)
+                    ids = self.find(role=role, name=name, raw=True, fresh=True)
             if not ids:
-                raise LookupError(f"no element name={name!r} role={role!r} in the tab (observe() to look)")
+                if not self.__dict__.get("_reading"):
+                    self.__dict__["_acted_at"] = None
+                raise LookupError(f"no element name={name!r} role={role!r} in the tab (observe() to look)"
+                                  + self._instead(name))
             i = ids[0]
         tid = self.active["target_id"]
         rec = self.reg.rec.get(i)
@@ -2401,6 +2445,7 @@ class CDPDesk:
         self.stop()
         cli, sid = self._act()
         if id is not None or name is not None or role is not None:
+            self.__dict__.update(_reading=True, _acted_before=self.__dict__.get("_acted_at"))  # reading is no action
             rec = self._rec(id, name, role)
             self._verify(rec)
             esid, bid = self._sid(rec), rec["backend_id"]
