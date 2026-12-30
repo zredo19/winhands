@@ -37,8 +37,22 @@ def desk(monkeypatch):
     d.pattern = SimpleNamespace(ScrollIntoView=wait("item"), Scroll=wait("step"), VerticallyScrollable=True)
     monkeypatch.setattr(uia, "_get_pattern", lambda c, name: d.pattern)
 
+    d.boxes = [(90, 260, 1400, 305), BAR, (0, 0, 1500, 900)]  # the live containers around the strip, inside out
+    d.cls = "inputarea monaco-mouse-cursor-text"              # as Chrome gives it for the real Monaco
+
     class Ctl:
         HasKeyboardFocus = property(lambda self: d.focused())
+        ClassName = property(lambda self: d.cls)
+
+        def __init__(self, level=-1):
+            self.level = level
+
+        def GetParentControl(self):
+            return Ctl(self.level + 1) if self.level + 1 < len(d.boxes) else None
+
+        @property
+        def BoundingRectangle(self):
+            return SimpleNamespace(**dict(zip(("left", "top", "right", "bottom"), d.boxes[self.level])))
     d._ctl = lambda r: Ctl()
     return d
 
@@ -108,6 +122,77 @@ def test_a_scroll_ends_as_soon_as_the_element_stops_moving(desk):
 
 
 def test_scrolling_stops_when_nothing_moves(desk):
+    desk.pattern.VerticalScrollPercent = 0.0
     desk.rec.update(rect=(90, 500, 1400, 540), clip_y=(200, 400))
     desk._scroll_if_clipped(desk.rec, live(desk), 520)
     assert desk.scrolls.count("step") == 2 and desk.clock.t - 100 < 2
+
+
+@pytest.mark.parametrize("role, seen, now", [
+    ("button", (90, 399, 300, 400), (90, 399, 300, 400)),     # a sliver on the edge of the list
+    ("button", (90, 393, 300, 400), (90, 393, 300, 400)),
+    ("edit", (90, 399, 1400, 400), (90, 399, 1400, 400)),
+    ("edit", (90, 300, 1400, 340), (90, 398, 1400, 400)),     # a tall field that left the view after the snapshot
+])
+def test_a_sliver_of_a_clipped_control_is_still_scrolled_in(desk, role, seen, now):
+    desk.rec.update(role=role, rect=seen, clip_y=(200, 400))
+    desk._live = lambda r: {"rect": now, "win_origin": (0, 0)}
+    desk._scroll_if_clipped(desk.rec, live(desk), (now[1] + now[3]) // 2 + 1)
+    assert "item" in desk.scrolls
+
+
+def test_steps_go_on_while_the_container_moves_and_the_clipped_rect_does_not(desk):
+    desk.rec.update(role="button", rect=(90, 399, 300, 400), clip_y=(200, 400))
+
+    def step(*a, waitTime=0.5):
+        desk.scrolls.append("step")
+        desk.pattern.VerticalScrollPercent += 5.0
+    desk.pattern.VerticalScrollPercent, desk.pattern.Scroll = 0.0, step
+    desk._live = lambda r: {"rect": (90, 300, 300, 330) if desk.scrolls.count("step") >= 4 else r["rect"],
+                            "win_origin": (0, 0)}
+    out = desk._scroll_if_clipped(desk.rec, live(desk), 399)
+    assert out["rect"] == (90, 300, 300, 330) and desk.scrolls.count("step") == 4
+
+
+def test_a_tall_field_that_became_a_sliver_is_not_clicked_below(desk):
+    desk.rec.update(rect=(90, 270, 1400, 310))
+    desk._live = lambda r: {"rect": (90, 338, 1400, 340), "win_origin": (0, 0)}
+    desk.focused = lambda: bool(desk.clicks)
+    desk._focus_edit(desk.rec, live(desk), 9)
+    assert desk.clicks == [(745, 339)]
+
+
+@pytest.mark.parametrize("box", [(0, 100, 1500, 262), (0, 200, 1500, 270)])
+def test_a_sliver_in_a_container_the_snapshot_left_out_is_not_clicked_below(desk, box):
+    desk.boxes.insert(0, box)
+    desk.focused = lambda: bool(desk.clicks)
+    desk._focus_edit(desk.rec, live(desk), 9)
+    assert desk.clicks == [(745, 261)]
+
+
+def test_a_strip_that_is_not_a_code_editor_is_not_clicked_below(desk):
+    desk.cls = "form-control"
+    desk.focused = lambda: bool(desk.clicks)
+    desk._focus_edit(desk.rec, live(desk), 9)
+    assert desk.clicks == [(745, 261)]
+
+
+def glide(desk, tops, every):
+    """place() of an element that a scroll moves through `tops`, published once per `every` seconds."""
+    start = desk.clock.t
+    return lambda: tops[min(int((desk.clock.t - start) / every + 1e-6), len(tops) - 1)]
+
+
+def test_a_position_published_late_is_not_taken_for_the_end(desk):
+    place = glide(desk, [500, 440, 380, 300], 0.09)
+    desk._wait_moved(place, 500, 0.5)
+    assert place() == 300
+
+
+def test_a_glide_is_followed_to_its_end_after_a_short_wait_for_its_start(desk):
+    place = glide(desk, [500, 480, 460, 440, 420, 400, 380, 360, 340, 300], 0.03)
+    desk._wait_moved(place, 500, 0.15)
+    assert place() == 300
+    t = desk.clock.t
+    desk._wait_moved(place, 300, 0.15)                        # nothing moves: only the short wait
+    assert desk.clock.t - t < 0.2

@@ -5489,19 +5489,25 @@ class Desk:
             return None
         return cont["rect"][1] + dy, cont["rect"][3] + dy
 
-    def _wait_moved(self, place, old, timeout):
-        """After a scroll: wait up to `timeout` for place() to change from `old`, then for it to stop (a page glides).
+    def _wait_moved(self, place, old, start):
+        """After a scroll: wait up to `start` seconds for place() to change from `old`, then until it has stayed the
+        same for 0.1 s (a page glides, and a busy browser publishes positions late), 0.6 s in all once it moves.
         uiautomation's own wait is a flat 0.5 s per scroll."""
-        end, last = time.monotonic() + timeout, old
-        while time.monotonic() < end:
+        t0 = since = time.monotonic()
+        last = old
+        while True:
             time.sleep(0.03)
             try:
                 now = place()
             except Exception:
                 return
-            if now != old and now == last:
+            t = time.monotonic()
+            if now != last:
+                last, since = now, t
+            elif t - since >= 0.1 and now != old:
                 return
-            last = now
+            if t - t0 >= (start if now == old else 0.6):
+                return
 
     def _scroll_if_clipped(self, rec, live, cy, force=False):
         """If an interactive element lies outside its visible viewport (e.g. scrolled off-screen in Ghost Mode
@@ -5513,9 +5519,12 @@ class Desk:
         vp = self._viewport_y(rec, live)
 
         def inside(y):
-            # a code editor (Power Apps formula bar) shows a 2 px strip on the very edge of its bar: no margin there
-            edge = 4 if live["rect"][3] - live["rect"][1] > 8 else 0
-            return vp is None or vp[0] + edge <= y <= vp[1] - edge
+            if vp is None or vp[0] + 4 <= y <= vp[1] - 4:
+                return True
+            # a code editor (Power Apps formula bar) shows a 2 px strip on the very edge of its bar: no margin there.
+            # Anything else that thin is what is left of a control scrolled out of view.
+            top, bottom = live["rect"][1], live["rect"][3]
+            return self._thin_editor(rec, live) and vp[0] < top and bottom < vp[1]
 
         shown = inside(cy)
         if not force and shown:
@@ -5562,17 +5571,20 @@ class Desk:
                     sp = _get_pattern(self._ctl(sc), "GetScrollPattern")
                     if sp and getattr(sp, "VerticallyScrollable", False):
                         still = 0
+
+                        def spot():  # a clipped rect can stay the same while its container does scroll
+                            return self._live(rec)["rect"], getattr(sp, "VerticalScrollPercent", None)
                         for _ in range(6):
                             amt = 1 if cy < vp[0] + 4 else 4  # SmallDecrement / SmallIncrement
-                            was = live["rect"]
+                            was = spot()
                             sp.Scroll(2, amt, waitTime=0)
-                            self._wait_moved(lambda: self._live(rec)["rect"], was, 0.5)
+                            self._wait_moved(spot, was, 0.5)
                             live2 = self._live(rec)
                             if not live2:
                                 break
                             live = live2
                             _, cy = self._row_center(rec, live)
-                            still = still + 1 if live["rect"] == was else 0
+                            still = still + 1 if was[1] is not None and spot() == was else 0
                             if inside(cy) or still > 1:  # there, or this is not what moves it
                                 break
                 except Exception:
@@ -5821,10 +5833,35 @@ class Desk:
         return None
 
     @staticmethod
-    def _wholly_shown(rec, below):
-        """The last snapshot shows this element off the edges of its viewport, with `below` px more of it under its top."""
-        r, clip = rec.get("rect"), rec.get("clip_y")
-        return bool(r and clip and clip[0] < r[1] and r[3] < clip[1] and r[1] + below <= clip[1] - 4)
+    def _thin_editor(rec, live):
+        """A field that is a strip now and already was in the last snapshot, off the edges of its viewport: a code
+        editor, not what is left in view of a taller field."""
+        r, now, clip = rec.get("rect"), live["rect"], rec.get("clip_y")
+        return bool(rec.get("role") == "edit" and r and clip and r[3] - r[1] <= 4 and now[3] - now[1] <= 4
+                    and clip[0] < r[1] and r[3] < clip[1])
+
+    def _room_below(self, rec, live, below):
+        """The strip is the input of a code editor (Monaco's class names) and every container of it, as it is now,
+        reaches `below` px past its top. The snapshot leaves unnamed containers out, so a plain field that one of them
+        cuts off looks just like it."""
+        top = live["rect"][1]
+        vp = self._viewport_y(rec, live)
+        if vp is None or not (vp[0] < top and top + below <= vp[1] - 4):
+            return False
+        try:
+            box = self._ctl(rec)
+            if not {"inputarea", "native-edit-context"} & set((box.ClassName or "").split()):
+                return False
+            for _ in range(60):
+                box = box.GetParentControl()
+                if box is None:
+                    return True
+                b = box.BoundingRectangle
+                if b.bottom - b.top > 8 and top + below >= b.bottom:
+                    return False
+        except Exception:
+            pass
+        return False
 
     def _still_focused(self, rec):
         """Focus read once more after a pause: the read right after an action can still be the old one."""
@@ -5862,9 +5899,9 @@ class Desk:
                                       "other controls cover the place to click: nothing was clicked. type(), key() and "
                                       "set_value() work in it as it is")
                 return True  # keys wake the page themselves: no click, so nothing is pressed and the cursor stays
-        elif rec.get("role") == "edit" and y1 - y0 <= 4 and x1 - x0 >= 40 and self._wholly_shown(rec, 14):
-            # The same strip without the focus. A field almost out of view touches the edge of its viewport; this one
-            # does not, so it really is that thin: a click on it misses the editor.
+        elif x1 - x0 >= 40 and self._thin_editor(rec, live) and self._room_below(rec, live, 14):
+            # The same strip without the focus. A field almost out of view touches the edge of what cuts it off; this
+            # one does not, so it really is that thin: a click on it misses the editor.
             x = self._free_x(rec, live, y0 + 14)
             if x is not None:
                 cx, cy = x, y0 + 14
