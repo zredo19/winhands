@@ -5489,6 +5489,20 @@ class Desk:
             return None
         return cont["rect"][1] + dy, cont["rect"][3] + dy
 
+    def _wait_moved(self, place, old, timeout):
+        """After a scroll: wait up to `timeout` for place() to change from `old`, then for it to stop (a page glides).
+        uiautomation's own wait is a flat 0.5 s per scroll."""
+        end, last = time.monotonic() + timeout, old
+        while time.monotonic() < end:
+            time.sleep(0.03)
+            try:
+                now = place()
+            except Exception:
+                return
+            if now != old and now == last:
+                return
+            last = now
+
     def _scroll_if_clipped(self, rec, live, cy, force=False):
         """If an interactive element lies outside its visible viewport (e.g. scrolled off-screen in Ghost Mode
         or clipped in a virtualized tree/list), scroll it into view via UIA ScrollItemPattern on the header label
@@ -5497,9 +5511,15 @@ class Desk:
         if not force and role not in INTERACTIVE:
             return live
         vp = self._viewport_y(rec, live)
-        if not force:
-            if vp is None or (vp[0] + 4 <= cy <= vp[1] - 4):
-                return live
+
+        def inside(y):
+            # a code editor (Power Apps formula bar) shows a 2 px strip on the very edge of its bar: no margin there
+            edge = 4 if live["rect"][3] - live["rect"][1] > 8 else 0
+            return vp is None or vp[0] + edge <= y <= vp[1] - edge
+
+        shown = inside(cy)
+        if not force and shown:
+            return live
         lbl = self._row_label(rec)
         targets = [t for t in (lbl, rec) if t is not None and t.get("el") is not None] or [rec]
         for tgt in targets:
@@ -5507,35 +5527,29 @@ class Desk:
                 sip = _get_pattern(self._ctl(tgt), "GetScrollItemPattern")
                 if not sip:
                     continue
-                old_rect = live["rect"]
                 el = tgt.get("el") or rec.get("el")
-                try:
-                    r_t = el.CurrentBoundingRectangle if el is not None else None
-                    old_t = (r_t.left, r_t.top, r_t.right, r_t.bottom) if r_t is not None else old_rect
-                except Exception:
-                    old_t = old_rect
-                sip.ScrollIntoView()
-                end = time.monotonic() + 0.15
-                while time.monotonic() < end:
-                    time.sleep(0.02)
+
+                def place():
                     if el is None:
-                        break
-                    try:
-                        r = el.CurrentBoundingRectangle
-                        if (r.left, r.top, r.right, r.bottom) != old_t:
-                            break
-                    except Exception:
-                        break
+                        return self._live(rec)["rect"]
+                    q = el.CurrentBoundingRectangle
+                    return q.left, q.top, q.right, q.bottom
+                try:
+                    old_t = place()
+                except Exception:
+                    old_t = None
+                sip.ScrollIntoView(waitTime=0)
+                self._wait_moved(place, old_t, 0.15 if shown else 0.5)
                 live2 = self._live(rec)
                 if live2:
                     live = live2
                     _, cy = self._row_center(rec, live)
-                    if vp is None or (vp[0] + 4 <= cy <= vp[1] - 4):
+                    if inside(cy):
                         return live
             except Exception:
                 pass
         # Fallback: step ancestor ScrollPattern toward clipped element if ScrollIntoView was a no-op
-        if vp is not None and not (vp[0] + 4 <= cy <= vp[1] - 4):
+        if not inside(cy):
             h = rec["hwnd"]
             ro, lo = rec.get("win_origin"), live.get("win_origin")
             dx = (lo[0] - ro[0]) if (ro and lo) else 0
@@ -5547,16 +5561,19 @@ class Desk:
                 try:
                     sp = _get_pattern(self._ctl(sc), "GetScrollPattern")
                     if sp and getattr(sp, "VerticallyScrollable", False):
+                        still = 0
                         for _ in range(6):
                             amt = 1 if cy < vp[0] + 4 else 4  # SmallDecrement / SmallIncrement
-                            sp.Scroll(2, amt)
-                            time.sleep(0.03)
+                            was = live["rect"]
+                            sp.Scroll(2, amt, waitTime=0)
+                            self._wait_moved(lambda: self._live(rec)["rect"], was, 0.5)
                             live2 = self._live(rec)
                             if not live2:
                                 break
                             live = live2
                             _, cy = self._row_center(rec, live)
-                            if vp[0] + 4 <= cy <= vp[1] - 4:
+                            still = still + 1 if live["rect"] == was else 0
+                            if inside(cy) or still > 1:  # there, or this is not what moves it
                                 break
                 except Exception:
                     pass
@@ -5803,6 +5820,12 @@ class Desk:
                 return x
         return None
 
+    @staticmethod
+    def _wholly_shown(rec, below):
+        """The last snapshot shows this element off the edges of its viewport, with `below` px more of it under its top."""
+        r, clip = rec.get("rect"), rec.get("clip_y")
+        return bool(r and clip and clip[0] < r[1] and r[3] < clip[1] and r[1] + below <= clip[1] - 4)
+
     def _still_focused(self, rec):
         """Focus read once more after a pause: the read right after an action can still be the old one."""
         time.sleep(0.10)
@@ -5839,6 +5862,12 @@ class Desk:
                                       "other controls cover the place to click: nothing was clicked. type(), key() and "
                                       "set_value() work in it as it is")
                 return True  # keys wake the page themselves: no click, so nothing is pressed and the cursor stays
+        elif rec.get("role") == "edit" and y1 - y0 <= 4 and x1 - x0 >= 40 and self._wholly_shown(rec, 14):
+            # The same strip without the focus. A field almost out of view touches the edge of its viewport; this one
+            # does not, so it really is that thin: a click on it misses the editor.
+            x = self._free_x(rec, live, y0 + 14)
+            if x is not None:
+                cx, cy = x, y0 + 14
         inputs.vclick_at(cx, cy, hwnd=h)
         if self._wait_focus(rec) and (not confirm or self._still_focused(rec)):
             time.sleep(0.03 if was_focused else 0.10)  # let heavy Monaco/Power Fx editors mount keybindings on focus
