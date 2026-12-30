@@ -561,7 +561,8 @@ def _scroll_args(a, id, dir, n, name, role, real, amount):
     if amount is not None:
         if amount < 0:
             raise ValueError("scroll(): a negative amount can mean either way; say dir='up' or dir='down'")
-        n = amount if amount <= 30 else max(1, round(amount / 100))  # more can only be pixels: 100 are one notch
+        notches = 99 if names[0] == "dir" and "amount" in got else 30  # scroll('down', 50) is a count
+        n = amount if amount <= notches else max(1, round(amount / 100))  # more can only be pixels: 100 are one notch
     return id, str(dir).strip().lower(), n, name, role, real
 
 

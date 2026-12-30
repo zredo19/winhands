@@ -412,6 +412,20 @@ def test_a_chained_step_waits_for_the_window_that_replaces_a_closed_one(desk):
         desk._id(None, "Documento nuevo", None)
 
 
+def test_wait_for_drops_a_similar_name_once_its_window_closed(desk, monkeypatch):
+    closes = desk.clock.t + 0.3
+
+    def find(**k):
+        if desk.clock.t >= closes:
+            raise inputs.TargetClosed()
+        return [2]
+    desk.find = find
+    monkeypatch.setattr(desk, "_only_loose", lambda ids, name: bool(ids))
+    monkeypatch.setattr(desk, "_target_lost", lambda: True)
+    with pytest.raises(inputs.TargetClosed):
+        desk.wait_for("Informacion", timeout=2)
+
+
 def test_gone_waits_while_an_iframe_of_winhands_own_browser_is_blank(monkeypatch):
     from winhands import cdp
     clock, c = Clock(monkeypatch), cdp.CDPDesk()
@@ -623,6 +637,7 @@ def ns(monkeypatch):
     ("scroll(5, id=67)", ("scroll", (67, "down", 5, None, None, False))),
     ("scroll('up', 4, name='Lista')", ("scroll", (None, "up", 4, "Lista", None, False))),
     ("scroll('down', 500, id=67)", ("scroll", (67, "down", 5, None, None, False))),
+    ("scroll('down', 50)", ("scroll", (None, "down", 50, None, None, False))),
     ("scroll('up', id=67)", ("scroll", (67, "up", 3, None, None, False))),
     ("scroll('up', 4, id=67)", ("scroll", (67, "up", 4, None, None, False))),
     ("scroll(800, 'up', id=67)", ("scroll", (67, "up", 8, None, None, False))),
