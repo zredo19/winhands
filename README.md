@@ -1,11 +1,19 @@
 # winhands
 
+<!-- mcp-name: io.github.zredo19/winhands -->
+
 [![CI](https://github.com/zredo19/winhands/actions/workflows/ci.yml/badge.svg)](https://github.com/zredo19/winhands/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/winhands.svg)](https://pypi.org/project/winhands/)
 
-Computer use for Windows: a compact MCP server that lets Claude (or any MCP client)
-operate desktop apps and open Brave/Chrome/Edge tabs in the background without stealing focus,
-drive an optional headless browser, draw in canvases, and play games.
+**Claude works in your Windows apps while you keep using your PC.** In the background it does not
+take your mouse, your keyboard focus or the window you have in front. Only games and drawing need the real mouse and keyboard.
+
+winhands is a compact MCP server for Claude Code, or any MCP client. It operates desktop apps and open
+Brave/Chrome/Edge tabs in the background, and can also drive an optional headless browser, draw in canvases and play games.
+
+<!-- demo video goes here -->
+![The window-scoped AI overlay: rounded gradient border, status pill and agent cursor](https://raw.githubusercontent.com/zredo19/winhands/main/docs/img/overlay-states.png)
+*Window-scoped overlay while Claude works on a visible window: rounded gradient border and floating status pill in four states (working, thinking, paused, stopped).*
 
 ## Install
 
@@ -19,51 +27,47 @@ winhands setup
 
 `winhands setup` registers the MCP server in Claude Code (user scope) and installs/syncs the skill into
 `~/.claude/skills/winhands` (plus Antigravity CLI skill & MCP instructions when present). If `claude` is not on your PATH it prints the config snippet for other MCP clients instead.
-Then restart Claude Code and ask it: "open Notepad and type hello".
+Then restart Claude Code and paste one of the examples below.
 
 Already have Python 3.11+? `pip install winhands`, then `winhands setup`.
 
 - Update: `uv tool upgrade winhands`
 - Uninstall: `winhands setup --remove`, then `uv tool uninstall winhands`
 - See what `setup` would do without changing anything: `winhands setup --dry-run`
+- Windows blocked `winhands.exe`? See [Troubleshooting](#troubleshooting). There is also a [one-line installer](#one-line-installer).
 
-### Alternative: one-line installer
+## Try it
 
-Installs uv if missing, then does the same as the commands above. You can read the
-[script](install.ps1) first; it needs no admin rights.
+- "Use winhands to open Notepad and write a haiku about Windows"
+- "Use winhands to work out 123 x 456 in the Calculator app"
+- "Use winhands to open wikipedia.org in my browser, in the background, and sum up today's featured article"
 
-```powershell
-irm https://raw.githubusercontent.com/zredo19/winhands/main/install.ps1 | iex
-```
+**Ctrl + Left Alt + Q** stops it at any time. It runs with the same privileges as Claude Code's shell tool: read
+[Safety](#safety) before giving it anything sensitive.
 
-With Exo, the voice assistant (also creates its Start Menu and Desktop shortcuts; use `winhands[exo-gpu]` with an NVIDIA GPU):
+## Benchmark vs Windows-MCP
 
-```powershell
-$env:WINHANDS_SPEC='winhands[exo]'; irm https://raw.githubusercontent.com/zredo19/winhands/main/install.ps1 | iex
-```
+The same tasks run on the same machine, with each server driven the way an optimal agent would use it.
+There were 3 reps per task. Script: [`bench/bench.py`](https://github.com/zredo19/winhands/blob/main/bench/bench.py), raw data:
+[`bench/results.json`](https://github.com/zredo19/winhands/blob/main/bench/results.json).
 
-To uninstall with it:
+| Task | Server | Success | Tool calls | Tool time | Tokens returned |
+|---|---|---|---|---|---|
+| Calculator 123×456 | **winhands** | **3/3** | **2** | **8.0 s** | **603** |
+| | Windows-MCP 0.8.5 | 2/3 | 12 | 31.0 s | 6,060 |
+| Notepad: type, Save As, verify file | **winhands** | **3/3** | **3** | **12.9 s** | **2,037** |
+| | Windows-MCP 0.8.5 | 3/3 | 7 | 21.6 s | 8,601 |
 
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zredo19/winhands/main/install.ps1))) -Uninstall
-```
+The tool schema is sent on every turn: winhands uses about 815 tokens and Windows-MCP about 4,780.
 
-Prefer to do it by hand from the repo? See [Manual install](#manual-install).
+Notes on method:
+- Tokens are estimated: text is chars / 3.5, and images are `ceil(w/28)·ceil(h/28)` per Anthropic's vision docs.
+- Tool time excludes model thinking. Each extra call also costs a model turn in a real agent.
+- Windows-MCP's snapshot lists only interactive elements of the focused window, so reading the
+  calculator result needs a screenshot. Its failed rep missed the calculator in that snapshot.
+- Windows-MCP dropped rapid consecutive clicks. A 1 s pause between its clicks, not counted, mimics agent pacing.
 
-**"An Application Control policy has blocked this file"** (Spanish Windows: *"Una directiva de Control de aplicaciones bloqueó este archivo"*)
-when running `winhands` or `winhands setup`: Windows App Control / Smart App Control blocks unsigned `.exe` launchers such as
-`winhands.exe`. winhands registers `python -m winhands`, so it never needs that `.exe`; run setup through the tool's Python instead
-(add `--remove` to undo it, `--version` to check that Python itself runs):
-
-```powershell
-& (Join-Path (uv tool dir) 'winhands\Scripts\python.exe') -m winhands setup
-```
-
-![The window-scoped AI overlay: rounded gradient border, status pill and agent cursor](docs/img/overlay-states.png)
-*Window-scoped overlay while Claude works on a visible window: rounded gradient border and floating status pill in four states (working, thinking, paused, stopped).*
-
-![Agent cursor at 2x in the three palettes](docs/img/overlay-cursor.png)
-*The agent cursor at 2x: idle, moving (trail) and click (ripple), in the Claude, Antigravity and Codex palettes.*
+## How it works
 
 Its design follows the computer-use harness of OpenAI's GPT-6 Astra in the Codex/ChatGPT desktop app,
 and goes past it where that harness is weak (no key holds, no raw mouse, no local control loops):
@@ -93,6 +97,9 @@ and goes past it where that harness is weak (no key holds, no raw mouse, no loca
    touching the physical mouse/keyboard during real input triggers `UserInterrupt`.
 7. **Memory.** Per-app notes and reusable skills (Voyager-style) that persist across sessions.
 
+![Agent cursor at 2x in the three palettes](https://raw.githubusercontent.com/zredo19/winhands/main/docs/img/overlay-cursor.png)
+*The agent cursor at 2x: idle, moving (trail) and click (ripple), in the Claude, Antigravity and Codex palettes.*
+
 ## Tools (2, ~815 tokens of schema)
 
 | Tool | Modes / helpers |
@@ -116,29 +123,32 @@ outside the client's kill-on-close job).
 | 10 s aim test driven by one local loop (`find_color` → `click_at`) | 88 hits, 6 misses |
 | OCR of known Notepad text | 30/34 words (88%) in 118 ms. Misses: the first glyph touching the edit border, and I/l confusion |
 
-## Benchmark vs Windows-MCP
+## Other ways to install
 
-The same tasks run on the same machine, with each server driven the way an optimal agent would use it.
-There were 3 reps per task. Script: [`bench/bench.py`](bench/bench.py), raw data:
-[`bench/results.json`](bench/results.json).
+### One-line installer
 
-| Task | Server | Success | Tool calls | Tool time | Tokens returned |
-|---|---|---|---|---|---|
-| Calculator 123×456 | **winhands** | **3/3** | **2** | **8.0 s** | **603** |
-| | Windows-MCP 0.8.5 | 2/3 | 12 | 31.0 s | 6,060 |
-| Notepad: type, Save As, verify file | **winhands** | **3/3** | **3** | **12.9 s** | **2,037** |
-| | Windows-MCP 0.8.5 | 3/3 | 7 | 21.6 s | 8,601 |
+Installs uv if missing, then does the same as the commands above. You can read the
+[script](https://github.com/zredo19/winhands/blob/main/install.ps1) first; it needs no admin rights.
 
-The tool schema is sent on every turn: winhands uses about 815 tokens and Windows-MCP about 4,780.
+```powershell
+irm https://raw.githubusercontent.com/zredo19/winhands/main/install.ps1 | iex
+```
 
-Notes on method:
-- Tokens are estimated: text is chars / 3.5, and images are `ceil(w/28)·ceil(h/28)` per Anthropic's vision docs.
-- Tool time excludes model thinking. Each extra call also costs a model turn in a real agent.
-- Windows-MCP's snapshot lists only interactive elements of the focused window, so reading the
-  calculator result needs a screenshot. Its failed rep missed the calculator in that snapshot.
-- Windows-MCP dropped rapid consecutive clicks. A 1 s pause between its clicks, not counted, mimics agent pacing.
+With Exo, the voice assistant (also creates its Start Menu and Desktop shortcuts; use `winhands[exo-gpu]` with an NVIDIA GPU):
 
-## Manual install
+```powershell
+$env:WINHANDS_SPEC='winhands[exo]'; irm https://raw.githubusercontent.com/zredo19/winhands/main/install.ps1 | iex
+```
+
+To uninstall with it:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zredo19/winhands/main/install.ps1))) -Uninstall
+```
+
+Prefer to do it by hand from the repo? See [Manual install](#manual-install).
+
+### Manual install
 
 Windows 10 2004+ / 11, Python 3.11+. To run the development version from GitHub with [uv](https://docs.astral.sh/uv/):
 
@@ -149,7 +159,7 @@ winhands setup
 
 `winhands setup` registers the MCP server and installs the skill (perceive → batch → validate, game guidance, safety
 rules). To do those two steps yourself: `claude mcp add winhands --scope user -- winhands`, and copy
-[`winhands/SKILL.md`](winhands/SKILL.md) to `~/.claude/skills/winhands/SKILL.md`.
+[`winhands/SKILL.md`](https://github.com/zredo19/winhands/blob/main/winhands/SKILL.md) to `~/.claude/skills/winhands/SKILL.md`.
 
 Any MCP client works: the server command is just `winhands` (stdio). Set `WINHANDS_OVERLAY=0` for silent mode,
 `WINHANDS_BORDER=0` for cursor-only, `WINHANDS_LINGER=90` for how long the thinking indicator stays up between
@@ -209,4 +219,15 @@ winhands exo                       # or just run it
 
 ```bash
 python -m pytest -q
+```
+
+## Troubleshooting
+
+**"An Application Control policy has blocked this file"** (Spanish Windows: *"Una directiva de Control de aplicaciones bloqueó este archivo"*)
+when running `winhands` or `winhands setup`: Windows App Control / Smart App Control blocks unsigned `.exe` launchers such as
+`winhands.exe`. winhands registers `python -m winhands`, so it never needs that `.exe`; run setup through the tool's Python instead
+(add `--remove` to undo it, `--version` to check that Python itself runs):
+
+```powershell
+& (Join-Path (uv tool dir) 'winhands\Scripts\python.exe') -m winhands setup
 ```

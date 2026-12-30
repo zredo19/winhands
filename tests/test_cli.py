@@ -236,3 +236,17 @@ def test_setup_syncs_antigravity_skill_and_instructions_when_present(tmp_path):
     expected = cli.skill_text()
     assert (agy_skills / "winhands" / "SKILL.md").read_text(encoding="utf-8") == expected
     assert (agy_mcp / "winhands" / "instructions.md").read_text(encoding="utf-8") == expected
+
+
+def test_setup_ends_with_examples_to_paste_and_how_to_stop(tmp_path):
+    for which, client in ((_which(claude=CLAUDE), "Claude Code"), (_which(), "your MCP client")):
+        out = []
+        assert cli.setup(home=tmp_path, which=which, run=Run(), command=CMD, out=out.append) == 0
+        assert f"Restart {client}" in out[-1] and "Ctrl + Left Alt + Q" in out[-1]
+        assert all(example in out[-1] for example in cli.TRY)
+        out[-1].encode("ascii")                        # any console code page can print it
+
+
+def test_readme_shows_the_same_examples_as_setup():
+    readme = (pathlib.Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert all(f'"{example}"' in readme for example in cli.TRY)

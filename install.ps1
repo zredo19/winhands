@@ -116,7 +116,7 @@ function Install-Winhands {
     }
 
     if ($DryRun) { Say 'Dry run finished. Nothing was changed.'; return }
-    Say 'Done. Restart Claude Code, then ask it: "open Notepad and type hello".'
+    Say 'Installed.'
     if ($newTerminal) { Say 'Open a new terminal if you want to run the `winhands` command yourself (PATH changed).' }
 }
 
