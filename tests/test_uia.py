@@ -2212,7 +2212,7 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
     # Case 2: subsequent UI action invalidates _fresh_obs -> after_action() DOES run diff!
     d.acted = True
     out2 = d.after_action()
-    assert len(snaps) == 2 and sleeps == [0.05] and "(no change)" in out2
+    assert len(snaps) == 3 and sleeps == [0.05, 0.25] and "(no change)" in out2  # nothing yet: one more look
 
     # Case 3: a brand-new modal file picker appears after observe() -> after_action() STILL switches to it!
     picker = SimpleNamespace(NativeWindowHandle=20, Name="Abrir", ProcessId=1)

@@ -6,15 +6,15 @@ vision and memory helpers; returns output + images + a UI diff.
 Safety: Ctrl+LeftAlt+Q kill switch, shared mode, window-scoped AI overlay (non-TOPMOST, click-through,
 capture-excluded), held-input release, Guardian-lite confirmations, window denylist.
 """
-import ast, atexit, builtins, ctypes, ctypes.wintypes as wt, io, os, pathlib, subprocess, sys, threading, time, traceback
+import ast, atexit, builtins, ctypes, ctypes.wintypes as wt, functools, io, json, os, pathlib, re, subprocess, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import inputs, memory, vision
 from .tabwatch import TabWatch
-from .uia import (BROWSERS, INTERACTIVE, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
-                  _popup_owner, _title, free_children, recover_ghosts)
+from .uia import (BROWSERS, INTERACTIVE, ROLE_NAMES, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
+                  _popup_owner, _title, free_children, is_gone, recover_ghosts)
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
 LINGER = float(os.environ.get("WINHANDS_LINGER", "90"))           # s overlay stays in "thinking" between steps
@@ -493,11 +493,22 @@ def _cdp_route(d, c, target):
 
 def _echoing_observe(d, say, c=None):
     """observe() inside run(): prints the tree (unless quiet=True) AND returns it for filtering in Python."""
-    def observe(target=None, mode="tree", quiet=False):
+    def observe(target=None, mode="tree", quiet=False, region=None, grid=False, marks=False, frames=4,
+                interval=0.25, scale=1280):
         cc = c if c is not None else state.get("cdp")
+        if mode in ("shot", "ocr", "both", "burst", "windows") or grid or marks:
+            whole = []
+            parts = _observe_body(target, "both" if mode in ("tree", "diff") else mode, region, grid, marks, frames,
+                                  interval, min(scale, 2576), whole)
+            texts = [p for p in parts if isinstance(p, str)]
+            text = "\n".join(whole + texts[1:] if whole and mode not in ("ocr", "burst", "windows") else texts)  # code filters the whole tree, as below
+            for img in parts[len(texts):]:
+                vision.pending.append((img.data, texts.pop() if texts else ""))  # the reply prints the caption
+            if texts and not quiet:
+                say("\n".join(texts))
+            return text if quiet else Echoed(text)
         if mode == "tabs":
-            cc = cc or _get_cdp(create=False)
-            text = cc.tabs() if cc else "(no headless browser running)"
+            text = _tabs_text(d, cc or _get_cdp(create=False), target)
         elif _cdp_route(d, cc, target):
             cc = cc or state.get("cdp")
             text = cc.observe("diff" if mode == "diff" else "tree")["text"]
@@ -514,6 +525,44 @@ def _echoing_observe(d, say, c=None):
         say(text)
         return Echoed(text)
     return observe
+
+
+def _tabs_text(d, c, target):
+    """observe(mode="tabs"): the tabs of the browser window asked for. Without a target, those of winhands' own browser
+    while it runs, else those of the window it works in."""
+    own = bool(c and c.running())
+    if own and (target is None or (isinstance(target, str) and c.match_tab(target))):
+        return c.tabs()
+    what = "that window is not a browser"
+    if target is None and getattr(d, "win", None) is None:
+        what = "winhands' own browser is not running"  # and the window in front may be anything of the user's
+    else:
+        text = d.browser_tabs(target)
+        if text is not None:
+            if c and c.active:
+                c.detach_active()  # its ids are of this window: click(id) must go here
+            _overlay_on(d)
+            return text
+    return f"({what}: observe('Brave'|'Chrome'|<hwnd>, mode='tabs') lists the tabs of the user's browser)"
+
+
+def _scroll_args(a, id, dir, n, name, role, real, amount):
+    """The shapes agents write besides scroll(id, dir, n): scroll('up', 4), scroll('up', 4, id=67),
+    scroll(id, amount=20), scroll(800, id=67) in pixels."""
+    if a and isinstance(a[0], str) and a[0].strip().lower() in ("up", "down", "left", "right"):
+        names = ("dir", "amount")
+    else:
+        names = ("id", "dir", "n", "name", "role", "real") if id is None else ("amount", "dir")
+    if len(a) > len(names):
+        raise TypeError(f"scroll(): too many values {a!r}; use scroll(id, dir='down', n=3)")
+    got = dict(zip(names, a))
+    id, dir, n, amount = got.get("id", id), got.get("dir", dir), got.get("n", n), got.get("amount", amount)
+    name, role, real = got.get("name", name), got.get("role", role), got.get("real", real)
+    if amount is not None:
+        if amount < 0:
+            raise ValueError("scroll(): a negative amount can mean either way; say dir='up' or dir='down'")
+        n = amount if amount <= 30 else max(1, round(amount / 100))  # more can only be pixels: 100 are one notch
+    return id, str(dir).strip().lower(), n, name, role, real
 
 
 def _clip_run_output(text, cap=6000, head=2500):
@@ -539,7 +588,7 @@ def _namespace(d, c=None):
         cc = _cdp()
         return bool(cc and cc.active)
 
-    ns = {"desk": d, "cdp": _cdp(), **{f: getattr(d, f) for f in DESK_HELPERS},
+    ns = {"time": time, "re": re, "json": json, "desk": d, "cdp": _cdp(), **{f: getattr(d, f) for f in DESK_HELPERS},
           **{f: getattr(inputs, f) for f in INPUT_HELPERS}, **{f: getattr(vision, f) for f in VISION_HELPERS}}
 
     def _to_desk(fn):
@@ -569,10 +618,20 @@ def _namespace(d, c=None):
     def _route_rclick(id=None, **kw):
         return _route_click(id, button="right", **kw)
 
-    def _route_set_value(id=None, value="", name=None, role=None):
+    def _route_set_value(*a, id=None, value="", name=None, role=None):
+        names = ("value",) if id is not None else ("id", "value", "name", "role")  # set_value("text", id=5)
+        if len(a) > len(names):
+            raise TypeError(f"set_value(): too many values {a!r}; use set_value(id, text)")
+        got = dict(zip(names, a))
+        id, value = got.get("id", id), got.get("value", value)
+        name, role = got.get("name", name), got.get("role", role)
         return _cdp().set_value(id, value, name, role) if _cdp_on() else d.set_value(id, value, name, role)
 
-    def _route_paste(text, id=None, name=None, role=None, replace=False):
+    def _route_paste(text, id=None, name=None, role=None, replace=False, hwnd=None):
+        if hwnd is not None and not (id is None and name is None and role is None):
+            raise ValueError("paste(): hwnd= is for the field that has the focus there; for a name, observe(hwnd) first")
+        if hwnd is not None:
+            return d.paste(text, replace=replace, hwnd=d.resolve(hwnd).NativeWindowHandle)  # checks the denylist
         if _cdp_on():
             return _cdp().paste(text, id, name, role)
         return d.paste(text, id, name, role, replace=replace)
@@ -599,16 +658,26 @@ def _namespace(d, c=None):
             return _cdp().key(spec, times)
         return d.key(spec, times, real)
 
-    def _route_scroll(id=None, dir="down", n=3, name=None, role=None, real=False):
+    def _route_scroll(*a, id=None, dir="down", n=3, name=None, role=None, real=False, amount=None):
+        id, dir, n, name, role, real = _scroll_args(a, id, dir, n, name, role, real, amount)
         if _cdp_on() and not real:
             return _cdp().scroll(id, dir, n, name, role)
         return d.scroll(id, dir, n, name, role, real)
 
-    def _route_find(role=None, name=None, raw=False, fresh=False):
+    def _route_find(*a, role=None, name=None, raw=False, fresh=False):
+        if a and isinstance(a[0], str) and name is None and len(a) == 1 and (
+                role is not None or a[0].lower().replace(" ", "") not in ROLE_NAMES):
+            name, a = a[0], ()  # find("Guardar", role="button"), as in wait_for("Guardar", role="button")
+        if len(a) > 4:
+            raise TypeError(f"find(): too many values {a!r}; use find(role=, name=)")
+        got = dict(zip(("role", "name", "raw", "fresh"), a))
+        role, name = got.get("role", role), got.get("name", name)
+        raw, fresh = got.get("raw", raw), got.get("fresh", fresh)
         return _cdp().find(role, name, raw, fresh) if _cdp_on() else d.find(role, name, raw, fresh)
 
-    def _route_wait_for(name=None, role=None, timeout=5.0):
-        return _cdp().wait_for(name, role, timeout) if _cdp_on() else d.wait_for(name, role, timeout)
+    def _route_wait_for(name=None, role=None, timeout=5.0, gone=False):
+        kw = {"gone": True} if gone else {}
+        return (_cdp() if _cdp_on() else d).wait_for(name, role, timeout, **kw)
 
     def _route_click_at(x, y, btn="left", count=1, hold=0.03, real=False):
         if _cdp_on() and not real:
@@ -625,10 +694,12 @@ def _namespace(d, c=None):
             return _cdp().drag(path, btn, duration)
         return inputs.drag(path, btn, duration, max_step, real)
 
-    def _route_wheel(clicks, real=False):
+    def _route_wheel(clicks, x=None, y=None, real=False):
+        if isinstance(x, bool):  # wheel(3, True)
+            x, real = None, x
         if _cdp_on() and not real:
-            return _cdp().wheel(clicks)
-        return inputs.wheel(clicks, real)
+            return _cdp().wheel(clicks, x, y) if x is not None else _cdp().wheel(clicks)
+        return inputs.wheel(clicks, real, x, y)
 
     def _route_ocr(region=None, scale=None, lang=None, hwnd=None, pixel=False):
         if _cdp_on() and hwnd is None:
@@ -759,6 +830,8 @@ def _namespace(d, c=None):
                 _own_browser_only_if_asked("new_tab()")
             cc = _cdp() or _get_cdp(create=True)
             ns["cdp"] = cc
+            if meth == "tabs" and not cc.running():
+                return _tabs_text(d, cc, None)
             return getattr(cc, meth)(*a, **k)
         return wrap
 
@@ -777,6 +850,22 @@ def _namespace(d, c=None):
     )
     for meth in ("tabs", "tab", "new_tab", "close_tab", "navigate", "reload", "back", "forward", "js", "hover", "dialog"):
         ns[meth] = _cdp_call(meth)
+
+    def _stamped(fn):
+        """The next step waits for what this one opens, counted from its end: a slow page load is an action too."""
+        @functools.wraps(fn)
+        def wrap(*a, **k):
+            res = fn(*a, **k)
+            for x in (d, _cdp()):
+                if x is not None and hasattr(x, "__dict__"):
+                    x.__dict__["_acted_at"] = time.perf_counter()
+            return res
+        return wrap
+
+    for name in ("click", "dclick", "rclick", "set_value", "paste", "type", "key", "scroll", "action", "menu", "app",
+                 "open_url", "upload", "click_at", "click_xy", "click_text", "drag", "tab", "new_tab", "navigate",
+                 "reload", "back", "forward", "wait_for", "wait_window", "browser", "hover", "dialog", "js", "close_tab"):
+        ns[name] = _stamped(ns[name])
     loaded = memory.load_skills(ns)
     state["skills_loaded"] = loaded
     return ns
@@ -1077,6 +1166,8 @@ def _exec(code, confirm):
         inputs.release_all()
         tb = traceback.format_exception(type(e), e, e.__traceback__)
         err = "ERROR: " + "".join(tb[-2:]).strip()
+        if is_gone(e):
+            err += "\n(this means that the window or element was closed: observe() or windows() again)"
         if isinstance(e, UserInterrupt) or state["user"]:
             err += f"\nUserInterrupt cause: {state.get('user_reason')} (observe again before acting)"
     finally:
@@ -1326,13 +1417,13 @@ def _observe_cdp(c, mode, reg, grid, marks, scale):
     return [head]
 
 
-def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
+def _observe_body(target, mode, region, grid, marks, frames, interval, scale, whole=None):
+    """whole: a list that gets the uncut tree, when one was read."""
     d, c = state["desk"], state.get("cdp")
     if isinstance(target, str) and target.isdigit():
         target = int(target)
     if mode == "tabs":
-        c = c or _get_cdp(create=False)
-        return [c.tabs() if c else "(no headless browser running)"]
+        return [_tabs_text(d, c or _get_cdp(create=False), target)]
     if mode == "windows":
         out = d.windows()
         c = c or _get_cdp(create=False)
@@ -1356,6 +1447,8 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale):
     head = ""
     if info:
         head = info["text"]
+        if whole is not None:
+            whole.append(info.get("full", head))
         exe = info["exe"]
         if exe not in state["seen"]:
             state["seen"].add(exe)
@@ -1412,9 +1505,10 @@ def run(code: str, timeout: int = 30, confirm: bool = False, ctx: Context | None
     UIA/Bg: click(id|name=,role=) dclick rclick set_value(id,val) copy(id|name=,role=) paste(text,id=,replace=)
       action(id,'expand'|'collapse'|'toggle'|'select'|'scroll_into_view') type(text,id=|name=|role=,enter=)
       upload(path,id=|name=,role=) key('ctrl+s') menu('Archivo','Abrir...') scroll(id,dir,n)
-      find(role=,name=,raw=,fresh=) info(id)->dict wait_for(name=,role=,timeout=) focus() minimize() app(cmd) wait_window()
+      find(role=,name=,raw=,fresh=) info(id)->dict wait_for(name,role=,timeout=,gone=True to wait until it goes) focus() minimize() app(cmd) wait_window()
       open_url('https://...') [background tab, same profile, no address bar; becomes the target]
       windows() observe(target,mode='tree'|'diff'|'tabs',quiet=False) done() overlay(on) sh(cmd)
+      No sleep() between steps: actions by name= wait up to 3 s for what the previous one opens. Chain them in ONE run.
       [windows()/find() return str (raw=True -> list[int]); sh, risky clicks (Send/Buy/Delete/Publish) & chat Enter need confirm=True]
     Separate headless browser (only if the user asks for one, confirm=True): browser(url,kind=,show=,close=) tabs/tab/new_tab/close_tab/navigate/reload/back/js/hover/dialog.
     Input (games): press/hold/key_down/key_up/type_keys/move/move_rel/click_at/drag/wheel/release_all/sleep.

@@ -5,7 +5,7 @@ the control view and on-screen elements); pure functions prune, collapse and ren
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
 live element and fails closed (StaleTarget) if it vanished or changed.
 """
-import atexit, collections, contextlib, ctypes, ctypes.wintypes, json, logging, os, pathlib, re, shutil, subprocess, sys, threading, time, weakref
+import atexit, collections, contextlib, ctypes, ctypes.wintypes, difflib, json, logging, os, pathlib, re, shutil, subprocess, sys, threading, time, unicodedata, weakref
 try:
     import winreg
 except ImportError:
@@ -18,6 +18,11 @@ logging.getLogger("comtypes").setLevel(logging.WARNING)
 MAX_NAME = 60
 SHOW_LINES = int(os.environ.get("WINHANDS_SHOW_LINES", "180"))
 FIND_LINES = 100  # lines find() prints
+OPEN_WAIT = 3.0   # s an action waits for a name= that the action before it may still be opening
+ACTED_LATELY = 5.0  # s after an action in which its effect may still be on the way
+EXACT_WAIT = 0.6  # s to let the exact name show up before taking one that differs in accents
+BLANK_WAIT = 1.5  # s a page may stay blank while it is drawn again
+SHOW_UP = 1.0     # s after an action before "it is not there" can mean "it is gone" (a spinner takes a moment)
 INTERACTIVE = {"button", "check box", "combo box", "edit", "hyperlink", "list item", "menu item",
                "radio button", "slider", "spinner", "tab item", "tree item", "data item",
                "split button", "document", "header item"}
@@ -27,10 +32,18 @@ DROP = {"scroll bar", "thumb", "separator", "tool tip"}
 CANVAS_ROLES = {"pane", "custom", "image", "document", "group"}
 CONTAINERS = {"pane", "tool bar", "tab", "group", "custom", "menu bar", "status bar", "title bar",
               "list", "tree", "table", "header", "window"}
+ROLE_NAMES = frozenset(r.replace(" ", "") for r in INTERACTIVE | DROP | CANVAS_ROLES | CONTAINERS | {
+    "text", "menu", "tab", "data grid", "progress bar", "calendar", "app bar", "header", "semantic zoom",
+    "textbox", "input", "textfield", "field", "link", "radio", "dropdown", "select", "statictext", "tab list", "switch", "row", "cell", "heading", "option", "dialog"})
 SHELL_HOSTS = {"shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe"}  # toasts, flyouts
 RISKY = re.compile(r"\b(enviar|send|comprar|buy|pagar|pay|purchase|checkout|eliminar|delete|remove|"
                    r"instalar|install|permitir|allow|transferir|transfer|place order|suscribir|subscribe|"
                    r"publicar|publish)\b", re.I)
+# closing a notice does nothing, whatever it reports ("Close notification Publish successful"). Only a bare notice or one
+# that ends in a known result: any other text could be one more thing that the button does.
+DISMISS = re.compile(r"\s*(cerrar|close|dismiss|descartar)\s+(la\s+|el\s+|the\s+)?(notificaci[oó]n|notification|aviso|toast)"
+                     r"(\s+\w+(\s+\w+)?\s+(successful|successfully|completed|failed|exitos[oa]|correctamente|completad[oa]))?"
+                     r"\s*", re.I)
 NON_RISKY_CLICK_ROLES = frozenset({"edit", "document", "text", "spinner", "slider", "combo box",
                                    "pane", "group", "window", "tab item", "tree item"})
 _PATTERN_IDS = {
@@ -151,7 +164,12 @@ def role_name(control_type_name):
 
 
 def risky(name):
-    return bool(name) and bool(RISKY.search(name))
+    return bool(name) and bool(RISKY.search(name)) and not DISMISS.fullmatch(name)
+
+
+def is_gone(err):
+    """UIA's "element not available": the window or element was closed. Windows words it as a failed event."""
+    return type(err).__name__ == "COMError" and bool(err.args) and err.args[0] == -2147220991
 
 
 def is_chat(exe, title):
@@ -177,6 +195,63 @@ def cap_lines(text, n=60, more="observe() for all"):
 def _clip(s, n=MAX_NAME):
     s = " ".join(str(s).split())
     return s if len(s) <= n else s[:n] + "…"
+
+
+def _fold(s):
+    """For comparing names typed by an agent: no accents, no case, any run of odd spaces as one."""
+    s = unicodedata.normalize("NFKD", str(s))
+    return " ".join("".join(c for c in s if unicodedata.category(c) not in ("Mn", "Cf")).casefold().split())
+
+
+def loose_hits(nodes, name):
+    """Nodes whose whole name is `name` but for accents, case or spaces ("Sí" must not find "Siguiente"), or the only
+    name that starts with one copied from a line that was cut with an ellipsis."""
+    q = _fold(name)
+    same = [n for n in nodes if q and _fold(n["name"]) == q]
+    if same or not q.endswith("...") or len(str(name).strip()) < MAX_NAME - 5:  # "Configurar…" is a whole label
+        return same
+    q = q[:-3].rstrip()
+    cut = [n for n in nodes if _fold(n["name"]).startswith(q)]
+    return cut if len({n["name"] for n in cut}) == 1 else []  # several: the error lists them
+
+
+def is_loose(rec, name):
+    """Was this record found only by loose_hits(), not by its real name?"""
+    t = str(name or "").lower()
+    text = " ".join([rec.get("name") or "", rec.get("value") or "", *(rec.get("extra") or [])]).lower()
+    return bool(t) and t not in text and " ".join(t.split()) not in text
+
+
+def is_exact(rec, name):
+    """Is `name` the whole name or value of this record, not a part of it?"""
+    q = " ".join(str(name).lower().split())
+    return any(" ".join(str(rec.get(k) or "").lower().split()) == q for k in ("name", "value"))
+
+
+def same_element(ids, name, rec, beside):
+    """For "is it gone?": without the elements that only contain the name ("Publish all" for "Publish") and were there
+    beside the one that has exactly this name (beside: a set, kept between calls)."""
+    if name is None:
+        return ids
+    q = " ".join(str(name).lower().split())
+    # by identity, which stays when its text changes, and by name, which stays when the page is drawn again
+    who = {i: {(rec.get(i, {}).get("role"), rec.get(i, {}).get(k)) for k in ("rid", "name")} for i in ids}
+    exact = {i for i in ids if " ".join(str(rec.get(i, {}).get("name") or "").lower().split()) == q}
+    if exact:
+        beside.update(*(who[i] for i in ids if i not in exact))
+    return [i for i in ids if i in exact or not who[i] & beside]
+
+
+def similar_nodes(nodes, name, top=3):
+    """The nodes named most like `name`, for an error that says what is there instead."""
+    q, by = _fold(name)[:200], {}
+    for n in nodes:
+        f = _fold(n["name"])[:200]
+        if f and (n["role"] in INTERACTIVE or n["role"] == "text"):
+            old = by.get(f)
+            if old is None or (old["role"] == "text" and n["role"] != "text"):
+                by[f] = n
+    return [by[f] for f in difflib.get_close_matches(q, by, top, 0.6)] if q else []
 
 
 def _is_text_leaf(n):
@@ -274,6 +349,16 @@ def _active_doc(tree):
         return (title_hit, focused, below_chrome, i)
 
     return max(enumerate(docs), key=score)[1]
+
+
+def _active_nodes(flat):
+    """The nodes of a window without the documents of its inactive tabs."""
+    docs = _top_docs(flat[0]) if flat else []
+    if len(docs) < 2:
+        return list(flat)
+    active = _active_doc(flat[0])
+    out = {id(n) for d in docs if d is not active for n in flatten(d)}
+    return [n for n in flat if id(n) not in out]
 
 
 def _subdoc_blank(doc):
@@ -2408,6 +2493,7 @@ def browser_action(spec):
     """What a Chromium browser shortcut does, as ("button", key of _BTN) / ("tab", "next"|"prev"|index|"last") /
     ("close_tab", None), or None for keys the page should get (ctrl+a/c/v, an app's own ctrl+s...)."""
     k = "+".join(p.strip().lower().replace("control", "ctrl") for p in spec.split("+"))
+    k = k.replace("pagedown", "pgdn").replace("pageup", "pgup")
     if k in ("ctrl+t",):
         return "button", "new_tab"
     if k in ("ctrl+r", "f5"):
@@ -3439,6 +3525,10 @@ class Desk:
     def acted(self, val):
         self.__dict__["_acted"] = bool(val)
         self.__dict__["_fresh_obs"] = None
+        if val:
+            self.__dict__["_reading"] = False
+            self.__dict__["_acted_before"] = self.__dict__.get("_acted_at")
+            self.__dict__["_acted_at"] = time.perf_counter()
 
     def _glock(self):
         lock = self.__dict__.get("_ghost_lock")
@@ -4171,11 +4261,20 @@ class Desk:
         return f'{w.Name} (minimized/background)'
 
     # --- windows ---
+    def _window(self, h):
+        """The control of a window, or None when it was closed (also while we were asking)."""
+        try:
+            return self.auto.ControlFromHandle(h)
+        except Exception as err:
+            if not is_gone(err):
+                raise
+            return None
+
     def _wins(self):
         out = {}
         for h in _top_hwnds():
             if h not in self.hidden and (_title(h) or _modal(h)):
-                w = self.auto.ControlFromHandle(h)
+                w = self._window(h)
                 if w:
                     out[h] = w
         if not out:
@@ -4219,12 +4318,12 @@ class Desk:
         """hwnd int, title substring, or None (current target, else foreground window)."""
         self.check_ghosts()
         if isinstance(target, int):
-            w = self.auto.ControlFromHandle(target)
+            w = self._window(target)
             if not w:
-                raise LookupError(f"no window with hwnd {target}")
+                raise LookupError(f"no window with hwnd {target}: it was closed; see windows()")
         elif target:
             t = target.lower()
-            ws = [self.auto.ControlFromHandle(h) for h in _enum_titles(t) if h not in self.hidden]
+            ws = [self._window(h) for h in _enum_titles(t) if h not in self.hidden]
             ws = [w for w in ws if w]
             if not ws:
                 ws = [w for w in self._wins().values() if t in (w.Name or "").lower()]
@@ -4238,7 +4337,7 @@ class Desk:
             w = self.win
         else:
             owner = self._live_owner()
-            w = self.auto.ControlFromHandle(owner) if owner else None
+            w = self._window(owner) if owner else None
             if w:
                 self.win = w  # from now on the owner is the target: the next step must not look for the dialog again
             else:
@@ -4246,7 +4345,7 @@ class Desk:
                 w = fg_ctl.GetTopLevelControl() if fg_ctl else None
                 if not w:
                     fg = _u32.GetForegroundWindow()
-                    w = self.auto.ControlFromHandle(fg) if fg else next(iter(self._wins().values()), None)
+                    w = self._window(fg) if fg else next(iter(self._wins().values()), None)
                     if not w:
                         raise LookupError("no foreground window found; specify target")
         self._guard(w)
@@ -4282,7 +4381,7 @@ class Desk:
     def _live_owner(self):
         """The open window that a closed target dialog belonged to, else 0."""
         owner = self.__dict__.get("_dialog_owners", {}).get(self.__dict__.get("_win_hwnd", 0), 0)
-        return owner if owner and _u32.IsWindow(owner) else 0
+        return owner if owner and _u32.IsWindow(owner) and not self._claimed(owner) else 0  # not another session's
 
     def live_hwnd(self):
         """inputs.target_hwnd: the window that raw input goes to. A closed dialog goes on in its owner."""
@@ -4916,7 +5015,7 @@ class Desk:
             if lost:  # as in find(): one more browser window may be the user's. Later runs did not lose the target
                 told = self.__dict__.get("_lost_told") == self._win_hwnd
                 new_hwnds = [h for h in new_hwnds if not told and _exe(_pid(h)).lower() not in BROWSERS]
-            new = [w for h in new_hwnds if (w := self.auto.ControlFromHandle(h))]
+            new = [w for h in new_hwnds if (w := self._window(h))]
             if new and alive:
                 owned = [w for w in new if _root_owner(w.NativeWindowHandle) == self.win.NativeWindowHandle
                          and not _modal(w.NativeWindowHandle)]  # menus get diffed; a dialog becomes the target
@@ -4930,21 +5029,31 @@ class Desk:
             if not alive:
                 owner = self._live_owner()
                 if owner:
-                    ow = self.auto.ControlFromHandle(owner)
+                    ow = self._window(owner)
                     if ow is not None:
                         self.win = ow
                         return "target window closed\n" + cap_lines(self.observe()["text"])
                 if lost:
                     self._lost_told = self._win_hwnd
-                    return ("target window closed: observe(target=...) before the next action. This is the window in "
-                            "front, maybe the user's\n" + cap_lines(self.observe()["text"]))
+                    fg = _u32.GetForegroundWindow()  # named only: its content is none of our business, and long
+                    return ("target window closed: observe(target=...) before the next action; windows() lists the open "
+                            f'ones. In front, maybe the user\'s: "{_clip(_title(fg))}" hwnd={fg}')
                 self.win = None
                 return "target window closed\n" + cap_lines(self.observe()["text"])
             if fast:  # a canvas has no useful tree: skip the ~300 ms UIA diff
                 return f'window "{_clip(self.win.Name or "")}" (canvas: tree diff skipped, use show() / ocr())'
             if already:  # observe() already ran after the last UI action in this run: skip duplicate UIA walk
                 return f"{fresh[1]} (already observed in run)"
-            return self.observe(mode="diff")["text"]
+            known, t0 = self.win.NativeWindowHandle in self.__dict__.get("last", ()), time.monotonic()
+            text = self.observe(mode="diff")["text"]
+            if known and "\n(no change)" in text and time.monotonic() - t0 < 0.5:
+                time.sleep(0.25)  # the effect may still be on its way: cheaper than another turn of the agent
+                if not self._alive(self.win):
+                    return self._after_action()  # the effect was to close it: told as such
+                again = self.observe(mode="diff")["text"]
+                notes = [x for x in text.splitlines() if x.startswith("note: ")]  # told once: not in the second text
+                text = "\n".join([again, *notes])
+            return text
         finally:
             self._run_consent = False
             if getattr(self, "done_flag", False):
@@ -4997,7 +5106,7 @@ class Desk:
             raise StaleTarget(f"id {i} {why}; observe again")
         return rec, live
 
-    def _match(self, flat, role, name):
+    def _match(self, flat, role, name, loose=False):
         r = role.lower().replace(" ", "") if role else None
         t = name.lower() if name else None
         hits = [n for n in flat if (not r or n["role"].replace(" ", "") == r) and
@@ -5005,13 +5114,16 @@ class Desk:
         if t:
             # exact name, then name match, then value; the page before the browser's own buttons
             hits.sort(key=lambda n: (n["name"].lower() != t, t not in n["name"].lower(), bool(n.get("frame"))))
+            if loose and not hits:
+                hits = loose_hits([n for n in flat if not r or n["role"].replace(" ", "") == r], name)
+                hits.sort(key=lambda n: (_fold(n["name"]) != _fold(name), bool(n.get("frame"))))
         return hits
 
     def find(self, role=None, name=None, raw=False, fresh=False):
         """Search the target window (+popups, + windows opened by this action). Uses the latest
         snapshot first (hits are re-validated live before any action), then a fresh one."""
         lost = self._target_lost()  # then only the windows this action opened count, not the one in front
-        cur, hits = 0, []
+        cur, hits, loose = 0, [], []  # loose: for when no window has the exact name
         if not lost:
             w = self.resolve()
             h = cur = w.NativeWindowHandle
@@ -5020,6 +5132,7 @@ class Desk:
             if not hits:
                 _, flat = self._snap(w)
                 hits = self._match(flat, role, name)
+                loose = [] if hits else self._match(flat, role, name, loose=True)
         if not hits:
             for h, x in self._wins().items():
                 if h in self.before or h == cur:
@@ -5031,6 +5144,7 @@ class Desk:
                     if hits:
                         self.win = x
                         break
+        hits = hits or loose
         if lost and not hits:
             raise inputs.TargetClosed()
         ids = [self.reg.id_of(n) for n in hits]
@@ -5049,16 +5163,71 @@ class Desk:
         near = [f"""{self.reg.id_of(n)} {n['role']} "{_clip(n['name'])}\"""" for n in self._match(flat, None, name)[:3]]
         return f" with role={role}; same name: {', '.join(near)}" if near else ""
 
+    def _instead(self, role, name):
+        """For the error of a name that is not there: the same name in another role, else the most similar names."""
+        try:
+            other = self._other_role(role, name)
+            if other or not name:
+                return other
+            flat = self.__dict__.get("flat", {}).get(getattr(self.resolve(), "NativeWindowHandle", 0), ())
+            near = [f"""{self.reg.id_of(n)} {n['role']} "{_clip(n['name'], 120)}\"""" for n in similar_nodes(flat, name)]
+            return f"; similar: {', '.join(near)}" if near else ""
+        except Exception:
+            return ""  # only a hint: the error it goes with matters more
+
+    def _only_loose(self, ids, name):
+        reg = self.__dict__.get("reg")
+        return bool(ids and name and reg is not None and ids[0] in reg.rec and is_loose(reg.rec[ids[0]], name))
+
+    def _inexact(self, ids, name):
+        """The hit only contains the name ("Duplicate all" for "Duplicate") or differs in accents."""
+        reg = self.__dict__.get("reg")
+        return bool(ids and name and reg is not None and ids[0] in reg.rec and not is_exact(reg.rec[ids[0]], name))
+
+    def _being_opened(self, role, name, ids=()):
+        """ids of an element that the previous action is still opening: polled for up to OPEN_WAIT, so agents need no
+        sleep() between steps. ids: an inexact match, used only when the exact name does not come. With no recent action
+        the screen is not about to change: those ids at once."""
+        d = self.__dict__
+        t = d.get("_acted_before")
+        t0 = time.perf_counter()
+        refresh = t0 + 1.5
+        if t is not None and t0 - t < ACTED_LATELY:
+            while (not ids or self._inexact(ids, name)) and time.perf_counter() - t0 < (EXACT_WAIT if ids else OPEN_WAIT):
+                self.stop()
+                time.sleep(0.15)
+                if time.perf_counter() >= refresh:
+                    refresh = float("inf")
+                    self._wake_again()  # a covered page can go on showing an old tree
+                try:
+                    ids = self.find(role=role, name=name, raw=True, fresh=True)
+                except inputs.TargetClosed:
+                    ids = ()
+                except Exception as err:
+                    if type(err).__name__ != "COMError":
+                        raise
+        if not ids and not d.get("_reading"):
+            d["_acted_at"] = None  # nothing was done, and the wait is over: the next missing name fails at once
+        return ids
+
     def _id(self, i, name, role):
         if i is not None:
             return i
-        ids = self.find(role=role, name=name, raw=True)
+        closed = None
+        try:
+            ids = self.find(role=role, name=name, raw=True)
+        except inputs.TargetClosed as err:
+            ids, closed = [], err  # the last action closed its window: the next one may still be on the way
         reg = self.__dict__.get("reg")
         if ids and reg is not None and ids[0] in reg.rec:
             if stale_reason(reg.rec[ids[0]], self._live(reg.rec[ids[0]]), need_rect=True):
                 ids = self.find(role=role, name=name, raw=True, fresh=True)
+        if not ids or self._inexact(ids, name):
+            ids = self._being_opened(role, name, ids)
+        if closed is not None and not ids:
+            raise closed
         if not ids:
-            raise LookupError(f"no element name={name!r} role={role!r}" + self._other_role(role, name))
+            raise LookupError(f"no element name={name!r} role={role!r}" + self._instead(role, name))
         return ids[0]
 
     def _ctl(self, rec):
@@ -5173,6 +5342,21 @@ class Desk:
 
     def _tabs(self, h, ghost=False):
         return [n for n in flatten(self._tree(self.auto.ControlFromHandle(h), ghost)) if n["role"] == "tab item"]
+
+    def browser_tabs(self, target=None):
+        """The tabs of a window of the user's browser, with ids for click(); None when the window is no browser."""
+        if target is None and self._target_lost():
+            raise inputs.TargetClosed()  # the window in front is the user's
+        w = self.resolve(target)
+        h = w.NativeWindowHandle
+        if _exe(_pid(h)).lower() not in BROWSERS:
+            return None
+        self.win = w
+        self._snap(w)  # not observe(): what the last action changed has not been told yet
+        tabs = [n for n in self.flat[h] if n["role"] == "tab item"]
+        tabs = [n for n in tabs if self._is_strip_tab(h, n["rect"][1])] or tabs
+        return (f'tabs of window "{_clip(w.Name or "")}" hwnd={h}:\n'
+                + ("\n".join(node_line(self.reg.id_of(n), n) for n in tabs) or "(no tabs)"))
 
     def reattach_tabs(self):
         """Move every tab that click() detached back into the browser window it came from (at the end of its tab
@@ -5689,7 +5873,9 @@ class Desk:
     def _require_focus(self, rec, live, h, click=False):
         """_focus_edit, but raise when the field is known not to have the keyboard: Ctrl+A / Backspace / text would
         go to whatever does have it (the whole page, the selected control of a designer...)."""
-        if self._focus_edit(rec, live, h, click) is False:
+        # a busy page gives the focus late: look a little longer before giving up, without another click
+        if self._focus_edit(rec, live, h, click) is False and not (
+                self._wait_focus(rec, timeout=1.2) and self._still_focused(rec)):
             raise FocusFailed(f"could not put the cursor in {rec.get('role')} {_clip(rec.get('name') or '')!r}: nothing "
                               "was typed. Something may cover it: observe() or show(), then try again")
 
@@ -5810,11 +5996,14 @@ class Desk:
         500 chars or stores only the URL on document nodes) via background Ctrl+A + Ctrl+C, preserving all
         clipboard formats."""
         self.stop()
+        before = self.__dict__.get("_acted_at")
         self.acted = True
+        self.__dict__.update(_acted_at=before, _acted_before=before)  # reading: the next step does not wait for it
         h, rec, live = hwnd, None, None
         already = False
         is_doc = False
         if id is not None or name is not None or role is not None:
+            self.__dict__["_reading"] = True  # a name that is not there does not use up the next action's wait
             rec, live = self._checked(self._id(id, name, role))
             h = rec["hwnd"]
             is_doc = rec.get("role") == "document"
@@ -6224,6 +6413,7 @@ class Desk:
     def info(self, id=None, name=None, role=None):
         """One element read live and whole -> dict(id, role, name, value, rect, enabled, focused). observe() and find()
         cut long names and values."""
+        self.__dict__.update(_reading=True, _acted_before=self.__dict__.get("_acted_at"))  # reading is no action
         i = self._id(id, name, role)
         rec, live = self._checked(i)
         try:
@@ -6843,6 +7033,9 @@ class Desk:
         return _menu_text(label)
 
     def scroll(self, id=None, dir="down", n=3, name=None, role=None, real=False):
+        if dir not in ("up", "down"):
+            raise ValueError(f"scroll(): dir={dir!r} is not possible here, only 'up' or 'down'")
+        page = id is None and name is None and role is None
         self.acted = True
         i = self._id(id, name, role)
         try:
@@ -6868,7 +7061,12 @@ class Desk:
                      and n["rect"][0] + dx <= x0 and n["rect"][1] + dy <= y0
                      and n["rect"][2] + dx >= x1 and n["rect"][3] + dy >= y1),
                     None)
-                if scroll_cand is not None:
+                cands = [scroll_cand] if scroll_cand is not None else []
+                if page:  # the page itself: its largest part that scrolls up and down
+                    _, flat = self._snap(self._window(h) or self.win)  # an old one may hold a view that is no longer there
+                    cands = sorted((n for n in _active_nodes(flat) if n.get("scrollable")),
+                                   key=lambda n: (n["rect"][0] - n["rect"][2]) * (n["rect"][3] - n["rect"][1]))
+                for scroll_cand in cands:
                     try:
                         ctl_s = self._ctl(scroll_cand)
                         sp = ctl_s.GetScrollPattern() if hasattr(ctl_s, "GetScrollPattern") else ctl_s.GetPattern(10004)
@@ -6903,6 +7101,8 @@ class Desk:
                                 return
                         except Exception:
                             pass
+                if page:  # the click below would press whatever is in the middle of the page
+                    raise LookupError("scroll(): nothing here scrolls as a whole; say what to scroll: scroll(id, 'down')")
                 inputs.vclick_at(cx, cy, hwnd=h)
                 self._wait_focus(rec, timeout=0.35)
                 time.sleep(0.08)
@@ -7059,26 +7259,82 @@ class Desk:
         names = ", ".join(os.path.basename(p) for p in abs_paths)
         return f"uploaded {len(abs_paths)} file(s): {names}"
 
-    def wait_for(self, name=None, role=None, timeout=5.0):
+    def _wake_again(self):
+        if inputs.virtual and self.win is not None and self._alive(self.win):
+            self._reset_wake(self.win.NativeWindowHandle)
+
+    def _skips_address_bar(self, name, role):
+        """role="edit" alone in a browser means a field of the page."""
+        if name is not None or role is None or role.lower() != "edit":
+            return False
+        try:
+            wh = self.win.NativeWindowHandle if self._alive(self.win) else 0
+            return bool(wh and _exe(_pid(wh)).lower() in BROWSERS)
+        except Exception:
+            return False
+
+    def _page_blank(self):
+        h = self.__dict__.get("_win_hwnd", 0)
+        flat = self.__dict__.get("flat", {}).get(h)
+        return bool(flat) and _class_name(h) == "Chrome_WidgetWin_1" and _needs_wake(flat[0])
+
+    def _wait_gone(self, name, role, timeout):
+        """True once the element is missing from two reads in a row: a page that redraws is blank for a moment."""
+        end, missing, refresh, seen = time.time() + timeout, 0, time.time() + 1.5, False
+        exact, blank, was = False, 0, set()  # blank: when the page went blank
+        acted, page_only = self.__dict__.get("_acted_at"), self._skips_address_bar(name, role)
+        while True:
+            self.stop()
+            if time.time() >= refresh:
+                refresh = time.time() + 2.0
+                self._wake_again()
+            try:
+                ids = self.find(role=role, name=name, raw=True, fresh=True)
+                if page_only:
+                    ids = [i for i in ids if not self._is_address_bar(self.reg.rec.get(i, {}))]
+                loose = self._only_loose(ids, name)
+                exact = exact or bool(ids) and not loose
+                if exact and loose:
+                    ids = []  # what was there is gone; this one only has a similar name
+                ids = same_element(ids, name, self.reg.rec, was)
+                seen = seen or bool(ids)
+                blank = 0 if ids or not self._page_blank() else blank or time.time()
+                # a page being drawn again says nothing about what is there; some pages never fill in, though
+                if not (blank and time.time() - blank < BLANK_WAIT):
+                    missing = 0 if ids else missing + 1
+            except inputs.TargetClosed:
+                return True  # it went away with its window
+            except Exception as err:
+                if type(err).__name__ != "COMError":
+                    raise
+                missing = blank = 0
+            late = time.time() >= end
+            if missing > 1 and (seen or late or acted is None or time.perf_counter() - acted >= SHOW_UP):
+                return True
+            if late and not missing and not blank:
+                raise TimeoutError(f"{name or role!r} still there after {timeout}s")
+            time.sleep(0.15)
+
+    def wait_for(self, name=None, role=None, timeout=5.0, gone=False):
+        """id of the element once it shows up; gone=True: True once it is no longer there."""
         if name is None and role is None:
             raise ValueError("wait_for() requires name and/or role")
-        skip_addr = False
-        if name is None and role is not None and role.lower() == "edit":
-            try:
-                wh = self.win.NativeWindowHandle if self._alive(self.win) else 0
-                skip_addr = bool(wh and _exe(_pid(wh)).lower() in BROWSERS)
-            except Exception:
-                skip_addr = False
+        if gone:
+            was = self.win
+            self._wait_gone(name, role, timeout)
+            if self.win is not was and not self._alive(self.win) and self._alive(was):
+                self.win = was  # it went away with its own window (a splash): the work goes on in the one before
+            return True
+        skip_addr = self._skips_address_bar(name, role)
         end = time.time() + timeout
         refresh = time.time() + 1.5
-        closed = None
+        closed, loose, exact_until = None, None, time.time() + EXACT_WAIT
         while time.time() < end:
             self.stop()
             if time.time() >= refresh:
                 # A background page can go on showing an old tree after a menu or dialog opened: wake it again.
                 refresh = time.time() + 2.0
-                if inputs.virtual and self.__dict__.get("win") is not None and self._alive(self.win):
-                    self._reset_wake(self.win.NativeWindowHandle)
+                self._wake_again()
             try:
                 ids = self.find(role=role, name=name, raw=True, fresh=True)
             except inputs.TargetClosed as err:
@@ -7090,14 +7346,18 @@ class Desk:
                 raise
             if skip_addr and ids and getattr(self, "reg", None) is not None:
                 ids = [i for i in ids if not self._is_address_bar(self.reg.rec.get(i, {}))]
-            if ids:
+            if ids and (not self._only_loose(ids, name) or time.time() >= exact_until):
                 return ids[0]
+            loose = ids[0] if ids else None
             time.sleep(0.15)
+        if loose is not None:
+            return loose
         if closed is not None and self._target_lost():
             raise closed
         what = f"{name!r} (role={role!r})" if role is not None else repr(name)
-        raise TimeoutError(f"{what} not found in {timeout}s. If show() displays it, use click_text() or click_xy()"
-                           + (self._skipped_windows() if self.__dict__.get("win") is not None else ""))
+        raise TimeoutError(f"{what} not found in {timeout}s{self._instead(role, name)}. "
+                           "If show() displays it, use click_text() or click_xy()"
+                           + (self._skipped_windows() if self.win is not None else ""))
 
     def focus(self, target=None, hwnd=None, title=None):
         """Bring a window to front and target it: focus(hwnd=...), focus(title=...) or positional."""
@@ -7508,7 +7768,8 @@ class Desk:
         except OSError:
             subprocess.Popen(cmd, shell=True, **io, creationflags=subprocess.DETACHED_PROCESS)
 
-    def sh(self, cmd, timeout=30):
+    def sh(self, cmd, timeout=30, confirm=None):
+        """confirm is not a value of sh(): run(..., confirm=True) is what the user's yes allows."""
         if not self.confirmed:
             raise GuardBlocked("sh() runs shell commands: ask the user, then run(..., confirm=True)")
         r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], stdin=subprocess.DEVNULL,
