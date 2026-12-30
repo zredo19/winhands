@@ -210,3 +210,37 @@ def test_steps_go_on_when_a_container_that_can_still_scroll_reports_no_change(de
     desk._live = lambda r: {"rect": (90, 300, 300, 330) if desk.scrolls.count("step") >= 5 else r["rect"],
                             "win_origin": (0, 0)}
     assert desk._scroll_if_clipped(desk.rec, live(desk), 399)["rect"] == (90, 300, 300, 330)
+
+
+def test_an_editor_with_no_room_for_its_text_in_view_is_scrolled_in(desk):
+    desk.rec.update(rect=(90, 336, 1400, 338), clip_y=(200, 340))
+    desk._scroll_if_clipped(desk.rec, live(desk), 337)
+    assert "item" in desk.scrolls
+
+
+def test_a_scroll_published_after_the_old_wait_is_still_seen(desk):
+    place = glide(desk, [500, 300], 0.6)
+    desk._wait_moved(place, 500)
+    assert place() == 300
+
+
+def test_an_element_that_cannot_be_read_does_not_cut_the_wait(desk):
+    def place():
+        raise OSError("the list made this row again")
+    desk._wait_moved(place, 500)
+    assert desk.clock.t - 100 >= 0.5
+
+
+def test_a_container_that_does_not_tell_its_position_is_still_scrolled(desk):
+    class Pattern:
+        VerticallyScrollable = True
+
+        @property
+        def VerticalScrollPercent(self):
+            raise OSError("COM error")
+    pattern = Pattern()
+    pattern.ScrollIntoView, pattern.Scroll = desk.pattern.ScrollIntoView, desk.pattern.Scroll
+    desk.pattern = pattern
+    desk.rec.update(rect=(90, 500, 1400, 540), clip_y=(200, 400))
+    desk._scroll_if_clipped(desk.rec, live(desk), 520)
+    assert desk.scrolls.count("step") == 6

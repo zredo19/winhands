@@ -5490,22 +5490,24 @@ class Desk:
         return cont["rect"][1] + dy, cont["rect"][3] + dy
 
     def _wait_moved(self, place, old):
-        """After a scroll: wait up to 0.5 s for place() to change from `old`, then until it has stayed the same for
+        """After a scroll: wait up to 0.65 s for place() to change from `old`, then until it has stayed the same for
         0.2 s (a page glides, and a busy browser publishes positions late), 1 s in all once it moves."""
         t0 = since = time.monotonic()
         last = old
         while True:
             time.sleep(0.03)
+            t = time.monotonic()
             try:
                 now = place()
-            except Exception:
-                return
-            t = time.monotonic()
+            except Exception:  # a list can make the row again while it scrolls
+                if t - t0 >= 0.65:
+                    return
+                continue
             if now != last:
                 last, since = now, t
             elif t - since >= 0.2 and now != old:
                 return
-            if t - t0 >= (0.5 if now == old else 1):
+            if t - t0 >= (0.65 if now == old else 1):
                 return
 
     def _scroll_if_clipped(self, rec, live, cy, force=False):
@@ -5522,8 +5524,8 @@ class Desk:
                 return True
             # a code editor (Power Apps formula bar) shows a 2 px strip on the very edge of its bar: no margin there.
             # Anything else that thin is what is left of a control scrolled out of view.
-            top, bottom = live["rect"][1], live["rect"][3]
-            return self._thin_editor(rec, live) and vp[0] < top and bottom < vp[1]
+            top = live["rect"][1]
+            return vp[0] < top and top + 14 <= vp[1] - 4 and self._thin_editor(rec, live)
 
         if not force and inside(cy):
             return live
@@ -5571,7 +5573,11 @@ class Desk:
                         still = 0
 
                         def spot():  # a clipped rect can stay the same while its container does scroll
-                            return self._live(rec)["rect"], getattr(sp, "VerticalScrollPercent", None)
+                            try:
+                                at = sp.VerticalScrollPercent
+                            except Exception:
+                                at = None
+                            return self._live(rec)["rect"], at
                         for _ in range(6):
                             amt = 1 if cy < vp[0] + 4 else 4  # SmallDecrement / SmallIncrement
                             was = spot()
