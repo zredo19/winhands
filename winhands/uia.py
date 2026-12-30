@@ -5503,6 +5503,8 @@ class Desk:
                 if t - t0 >= 0.65:
                     return
                 continue
+            if old is None:  # it could not be read before the scroll: this is where it starts
+                old = last = now
             if now != last:
                 last, since = now, t
             elif t - since >= 0.2 and now != old:
@@ -5580,7 +5582,10 @@ class Desk:
                             return self._live(rec)["rect"], at
                         for _ in range(6):
                             amt = 1 if cy < vp[0] + 4 else 4  # SmallDecrement / SmallIncrement
-                            was = spot()
+                            try:
+                                was = spot()
+                            except Exception:  # the row is being made again: scroll all the same
+                                was = None
                             sp.Scroll(2, amt, waitTime=0)
                             self._wait_moved(spot, was)
                             live2 = self._live(rec)
@@ -5588,7 +5593,7 @@ class Desk:
                                 break
                             live = live2
                             _, cy = self._row_center(rec, live)
-                            ended = was[1] is not None and (was[1] <= 0 if amt == 1 else was[1] >= 100)
+                            ended = was and was[1] is not None and (was[1] < 0.1 if amt == 1 else was[1] > 99.9)
                             still = still + 1 if ended and spot() == was else 0
                             if inside(cy) or still > 1:  # there, or the container is at its end
                                 break
@@ -5850,7 +5855,7 @@ class Desk:
             return False
 
     def _room_below(self, rec, live, below):
-        """Every container of a strip, as it is now, reaches `below` px past its top. The snapshot leaves unnamed
+        """Every container of a strip, as it is now, holds its top and `below` px more. The snapshot leaves unnamed
         containers out, and one of them can cut the editor off."""
         top = live["rect"][1]
         vp = self._viewport_y(rec, live)
@@ -5863,8 +5868,10 @@ class Desk:
                 if box is None:
                     return True
                 b = box.BoundingRectangle
-                if b.bottom > b.top and top + below >= b.bottom:
+                if b.bottom > b.top and (b.top > top or top + below >= b.bottom):
                     return False
+                if box.NativeWindowHandle == rec["hwnd"]:
+                    return True  # above it is the desktop, which UIA sizes as the primary monitor only
         except Exception:
             pass
         return False

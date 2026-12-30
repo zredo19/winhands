@@ -37,12 +37,14 @@ def desk(monkeypatch):
     d.pattern = SimpleNamespace(ScrollIntoView=wait("item"), Scroll=wait("step"), VerticallyScrollable=True)
     monkeypatch.setattr(uia, "_get_pattern", lambda c, name: d.pattern)
 
+    d.handles = {}                                            # level of a container -> its window
     d.boxes = [(90, 260, 1400, 305), BAR, (0, 0, 1500, 900)]  # the live containers around the strip, inside out
     d.cls = "inputarea monaco-mouse-cursor-text"              # as Chrome gives it for the real Monaco
 
     class Ctl:
         HasKeyboardFocus = property(lambda self: d.focused())
         ClassName = property(lambda self: d.cls)
+        NativeWindowHandle = property(lambda self: d.handles.get(self.level, 0))
 
         def __init__(self, level=-1):
             self.level = level
@@ -162,7 +164,7 @@ def test_a_tall_field_that_became_a_sliver_is_not_clicked_below(desk):
     assert desk.clicks == [(745, 339)]
 
 
-@pytest.mark.parametrize("box", [(0, 100, 1500, 262), (0, 200, 1500, 270), (0, 260, 1500, 262)])
+@pytest.mark.parametrize("box", [(0, 100, 1500, 262), (0, 200, 1500, 270), (0, 260, 1500, 262), (0, 262, 1500, 500)])
 def test_a_sliver_in_a_container_the_snapshot_left_out_is_not_clicked_below(desk, box):
     desk.boxes.insert(0, box)
     desk.focused = lambda: bool(desk.clicks)
@@ -244,3 +246,31 @@ def test_a_container_that_does_not_tell_its_position_is_still_scrolled(desk):
     desk.rec.update(rect=(90, 500, 1400, 540), clip_y=(200, 400))
     desk._scroll_if_clipped(desk.rec, live(desk), 520)
     assert desk.scrolls.count("step") == 6
+
+
+def test_the_desktop_above_the_window_does_not_count_as_a_container(desk):
+    """UIA's root is the primary monitor only: a window on a monitor below it is outside of the root."""
+    desk.handles = {2: 9}
+    desk.boxes.append((0, -1080, 1500, 0))
+    desk.focused = lambda: (745, 274) in desk.clicks
+    assert desk._focus_edit(desk.rec, live(desk), 9) and desk.clicks == [(745, 274)]
+
+
+def test_the_first_position_read_after_an_unreadable_one_is_not_a_move(desk):
+    place = glide(desk, [500, 300], 0.3)
+    desk._wait_moved(place, None)
+    assert place() == 300
+
+
+def test_a_row_that_cannot_be_read_before_a_step_is_still_scrolled(desk):
+    desk.rec.update(rect=(90, 500, 1400, 540), clip_y=(200, 400))
+    first = live(desk)
+    desk._live = lambda r: {"rect": (90, 300, 1400, 340), "win_origin": (0, 0)} if "step" in desk.scrolls else None
+    assert desk._scroll_if_clipped(desk.rec, first, 520)["rect"] == (90, 300, 1400, 340)
+
+
+def test_a_container_a_hair_from_its_end_is_at_its_end(desk):
+    desk.pattern.VerticalScrollPercent = 99.99
+    desk.rec.update(rect=(90, 500, 1400, 540), clip_y=(200, 400))
+    desk._scroll_if_clipped(desk.rec, live(desk), 520)
+    assert desk.scrolls.count("step") == 2
