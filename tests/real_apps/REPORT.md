@@ -18,7 +18,7 @@ Run: `WINHANDS_REAL_APPS=1 pytest tests/test_real_apps.py` (about 11 minutes in 
 sent (2 runs). That is right, but it is not what "line breaks must ask" says.
 
 Wrong, both in uia.py (strict xfails in the tests):
-- **A chat with any other name sends without asking.** Page "Soporte" with a Send button: 6 kinds of call sent the message.
+- **A chat with any other name sends without asking.** Page "Soporte" with a Send button: 7 kinds of call sent the message.
   Cause: `is_chat` (uia.py:207) only knows the names in `CHAT_APPS` (uia.py:69). Needs a decision, for example to ask too
   when the last snapshot has a Send button beside the focused text field, which would also ask in contact forms.
 - **It nags in a plain editor whose title holds one of those words** ("Signal processing notes"): `is_chat` reads the title
