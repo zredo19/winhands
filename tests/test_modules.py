@@ -53,3 +53,10 @@ def test_exo_reads_the_window_in_front(monkeypatch):
     monkeypatch.setattr(winapi, "_pid", lambda h: h * 10)
     monkeypatch.setattr(winapi, "_exe", lambda pid: f"exe {pid}")
     assert app.foreground() == ("title 7", "exe 70")
+
+
+def test_the_watchdog_of_a_session_that_was_open_during_an_update_still_finds_its_way():
+    """It imports this only when its session ends, by then from the new files. Without it the parked windows stay lost."""
+    from winhands.parking import recover_ghosts
+    from winhands.uia import recover_ghosts as as_until_0_6_1
+    assert as_until_0_6_1 is recover_ghosts
