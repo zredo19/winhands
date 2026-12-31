@@ -18,7 +18,7 @@ import host  # noqa: E402
 browser = pytest.mark.skipif(host.CHROME is None, reason="no Chrome nor Edge")
 PASTED = "line one\nline two of the invoice 42"
 MINE = "what the user had copied"
-GUARDED, REAL = "winhands.uia.GuardBlocked", "winhands.inputs.ForegroundBlocked"
+GUARDED, REAL = "winhands.common.GuardBlocked", "winhands.inputs.ForegroundBlocked"
 
 
 @pytest.fixture(scope="session")
@@ -72,13 +72,13 @@ def test_paste_of_line_breaks_in_a_chat_page_sends_nothing(tmp_path):
 
 
 @browser
-@pytest.mark.xfail(strict=True, reason="chats are told by the names in uia.CHAT_APPS: Enter sends in any other without asking")
+@pytest.mark.xfail(strict=True, reason="chats are told by the names in tree.CHAT_APPS: Enter sends in any other without asking")
 def test_enter_in_a_chat_with_another_name_asks(tmp_path):
     got = host.run("enter", tmp_path, title="Soporte", box="textarea", chat=True, timeout=110)
     assert not [name for name, r in got.items() if not name.endswith(" yes") and r["sent"]]
 
 
-@pytest.mark.xfail(strict=True, reason="uia.is_chat also reads the title of apps that are no chat ('Signal processing notes')")
+@pytest.mark.xfail(strict=True, reason="tree.is_chat also reads the title of apps that are no chat ('Signal processing notes')")
 def test_a_document_with_the_name_of_a_chat_app_does_not_ask(tmp_path, app):
     got = host.run("enter_in_desktop_app", tmp_path, app, title="Signal processing notes")
     assert not [name for name, r in got.items() if r["error"]]

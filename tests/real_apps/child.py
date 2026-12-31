@@ -33,7 +33,7 @@ def _here():
 
 assert _here() == os.environ["WH_DESKTOP"], _here()              # never on the user's desktop
 
-from winhands import inputs, server, uia  # noqa: E402
+from winhands import clipboard, inputs, server, uia, winapi  # noqa: E402
 
 
 def _no_real_input(*events):
@@ -42,17 +42,17 @@ def _no_real_input(*events):
 
 
 inputs._raw = _no_real_input                                      # SendInput belongs to the user's desktop
-uia._CLIP_MUTEX_NAME = f"Local\\winhands-clipboard-real-{os.getpid()}"
+clipboard._CLIP_MUTEX_NAME = f"Local\\winhands-clipboard-real-{os.getpid()}"
 if os.environ["WH_OWN_CLIPBOARD"] == "1":
     # In a station that is not the user's no window counts as visible, not even a shown one: its own style tells
-    for m in {id(m._u32): m for m in (uia, inputs, server)}.values():
+    for m in {id(m._u32): m for m in (winapi, inputs, server)}.values():
         m._u32.IsWindowVisible = lambda h, _u=m._u32: bool(_u.GetWindowLongW(h, -16) & 0x10000000)  # WS_VISIBLE
 else:                                                             # the clipboard here is the user's
     def _no_clipboard(*a, **k):
         raise AssertionError("the user's clipboard was about to be used")
     for n in ("_open_clip", "_PasteOffer", "_clip_save", "_clip_set", "_clip_set_transient", "_clip_offer", "_clip_get"):
-        assert hasattr(uia, n), n
-        setattr(uia, n, _no_clipboard)
+        assert hasattr(clipboard, n), n
+        setattr(clipboard, n, _no_clipboard)
 server.HOOKS.start = server.HOOKS.stop = lambda *a, **k: None     # no global hot key nor hooks
 
 
@@ -67,7 +67,7 @@ def until(fn, what, timeout=15):
 
 
 def window(title):
-    return until(lambda: next((h for h in uia._top_hwnds() if uia._title(h).startswith(title)), 0), f"window {title!r}")
+    return until(lambda: next((h for h in winapi._top_hwnds() if winapi._title(h).startswith(title)), 0), f"window {title!r}")
 
 
 def run(code, confirm=False, timeout=40):
@@ -91,9 +91,9 @@ def in_front():
     code = "import tkinter as t; r = t.Tk(); r.title('WHUSER'); r.geometry('200x100+900+20'); r.mainloop()"
     subprocess.Popen([sys.executable, "-c", code])
     h = window("WHUSER")
-    uia._u32.SetForegroundWindow(h)
+    winapi._u32.SetForegroundWindow(h)
     time.sleep(0.2)
-    print("in front:", uia._title(uia._u32.GetForegroundWindow()))
+    print("in front:", winapi._title(winapi._u32.GetForegroundWindow()))
 
 
 # ---------- the desktop app ----------

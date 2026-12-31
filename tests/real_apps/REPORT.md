@@ -17,16 +17,16 @@ Run: `WINHANDS_REAL_APPS=1 pytest tests/test_real_apps.py` (about 11 minutes in 
 `type()`, `paste()` and `set_value()` with line breaks in a Chrome chat do NOT ask: the text is pasted whole and nothing is
 sent (2 runs). That is right, but it is not what "line breaks must ask" says.
 
-Wrong, both in uia.py (strict xfails in the tests):
+Wrong, both in `is_chat`, which is in tree.py now (strict xfails in the tests):
 - **A chat with any other name sends without asking.** Page "Soporte" with a Send button: 7 kinds of call sent the message.
-  Cause: `is_chat` (uia.py:207) only knows the names in `CHAT_APPS` (uia.py:69). Needs a decision, for example to ask too
+  Cause: `is_chat` only knows the names in `CHAT_APPS` . Needs a decision, for example to ask too
   when the last snapshot has a Send button beside the focused text field, which would also ask in contact forms.
 - **It nags in a plain editor whose title holds one of those words** ("Signal processing notes"): `is_chat` reads the title
   of any program. This diff was tried on a copy: that test passes, the chat tests too, whole suite 964 passed.
 
 ```diff
---- winhands/uia.py
-+++ winhands/uia.py
+--- winhands/tree.py
++++ winhands/tree.py
 @@ -205,7 +205,9 @@
  
  
@@ -55,7 +55,7 @@ The app was blocked just before the call, or at the very message that carries th
 
 Never twice. Not once, but said:
 - A classic `Edit` blocked for more than 3 s at EM_REPLACESEL raises InputNotDelivered; nothing had arrived afterwards. The
-  comment in `_set_text` (uia.py:6950) says that it is still applied later: not in the run that was looked at.
+  comment in `_set_text` (desk_controls.py) says that it is still applied later: not in the run that was looked at.
 - A Chrome page blocked for 3 s before type(id): FocusFailed, nothing written.
 - A Chrome page blocked for 3 s at the write: type() can raise "was not written" although the text arrives later, once. The
   message does tell to look before writing again.
