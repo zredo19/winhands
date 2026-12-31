@@ -532,7 +532,7 @@ def _last_input_tick():
 
 
 @contextlib.contextmanager
-def _ui_turn(h, timeout=6.0):
+def _ui_turn(h, timeout=6.0, check_stop=True):
     """One winhands session at a time sends input to a UI thread. All the windows of a browser share one thread, with
     one keyboard focus and one Ctrl/Shift state: two sessions working on two windows of the same browser took the
     focus from each other between two letters (lost characters) or released the other's Ctrl (Ctrl+A lost, so the new
@@ -552,7 +552,7 @@ def _ui_turn(h, timeout=6.0):
             if not got:
                 if time.monotonic() >= end:
                     break
-                if check:
+                if check_stop and check:
                     check()
         yield
     finally:
@@ -890,7 +890,7 @@ def _ole_drag(ch):
 
 
 @contextlib.contextmanager
-def _button_held(ch, btn, check_user=True):
+def _button_held(ch, btn, check_user=True, status=None):
     """The UI thread of ch sees the button down, as with a real mouse. Windows' own drag and drop looks at it, and not at
     the messages: it dropped at once, wherever the user's cursor was, what a background drag had just picked up."""
     vk = {"left": 0x01, "right": 0x02, "middle": 0x04}.get(btn, 0x01)
@@ -923,6 +923,8 @@ def _button_held(ch, btn, check_user=True):
                 hold(True)
         except Exception:
             pass  # best effort: the drag still goes
+        if status is not None:
+            status[0] = attached
         yield release
     finally:
         if attached:
@@ -1006,17 +1008,14 @@ class _Drag:
             self.end, ready, attached_ok = None, threading.Event(), [False]
 
             def run():
-                with self._lock:
-                    self.watched = True
-                with _button_held(self.ch, self.btn, check_user=False):
-                    attached_ok[0] = True
+                with _button_held(self.ch, self.btn, check_user=False, status=attached_ok):
                     ready.set()
                     try:
                         end = time.monotonic() + 600
                         for _ in range(3000):
                             if not _u32.IsWindow(self.ch) or time.monotonic() >= end:
                                 break
-                            with _ui_turn(self.h, timeout=1.0):
+                            with _ui_turn(self.h, timeout=1.0, check_stop=False):
                                 if self.let_go(30.0):
                                     break
                             time.sleep(0.2)
@@ -1024,8 +1023,12 @@ class _Drag:
                         pass
                 ready.set()
             t = threading.Thread(target=run, daemon=True, name="winhands-drag")
-            t.start()
             self.watched = True
+            try:
+                t.start()
+            except Exception:
+                self.watched = False
+                raise
         ready.wait(2.0)
         if attached_ok[0]:
             self.held[0] = False  # watcher thread holds the button now; caller leaves it as it is

@@ -245,7 +245,7 @@ def test_escape_drag_does_not_press_escape_without_ole_drag(monkeypatch):
     assert "esc" not in did and did[-1] == "up"
 
 
-def test_watch_marks_watched_only_after_thread_starts(monkeypatch):
+def test_watch_reverts_watched_when_thread_fails_to_start(monkeypatch):
     d = inputs._Drag(CARD, WIN, "left", 0x0202, 1, [True])
 
     class FailingThread:
@@ -253,12 +253,25 @@ def test_watch_marks_watched_only_after_thread_starts(monkeypatch):
             pass
 
         def start(self):
-            assert not d.watched and d.held[0]
-            raise Stopped
+            assert d.watched and d.held[0]
+            raise RuntimeError("cannot start")
     monkeypatch.setattr(inputs.threading, "Thread", FailingThread)
-    with pytest.raises(Stopped):
+    with pytest.raises(RuntimeError, match="cannot start"):
         d.watch()
     assert not d.watched and d.held[0]
+
+
+def test_watch_keeps_held_true_when_watcher_cannot_attach(monkeypatch):
+    import threading
+    u = _app(monkeypatch)
+    u.AttachThreadInput = lambda *a: 0
+    u.IsWindow = lambda h: 0
+    d = inputs._Drag(CARD, WIN, "left", 0x0202, 1, [True])
+    d.watch()
+    assert d.watched and d.held[0]
+    for t in threading.enumerate():
+        if t.name == "winhands-drag":
+            t.join(1.0)
 
 
 def test_button_held_refuses_when_user_holds_button_in_same_browser(monkeypatch):
