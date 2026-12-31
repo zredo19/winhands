@@ -7,7 +7,7 @@ import pytest
 from winhands import inputs, uia
 
 TARGET, OWN, FRONT = 5, 9, 77
-PRIVATE = getattr(uia, "_private_window", None)
+PRIVATE = getattr(uia.browser, "_private_window", None)
 CMD = r'"C:\Apps\brave.exe" --profile-directory="Profile 3"'
 CHILD = 0x40000000
 
@@ -45,15 +45,15 @@ def desk(monkeypatch, tmp_path):
     t = [0.0]
     monkeypatch.setattr(uia.time, "monotonic", lambda: t[0])
     monkeypatch.setattr(uia.time, "sleep", lambda x: t.__setitem__(0, t[0] + x))
-    monkeypatch.setattr(uia, "_GHOST_DIR", tmp_path)
-    monkeypatch.setattr(uia, "_browser_command", lambda h: CMD if h in (TARGET, OWN) else "")
-    monkeypatch.setattr(uia, "_title", lambda h: s.tabs[-1] if h == OWN and s.tabs else "Target - Brave")
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: sorted(s.windows))
-    monkeypatch.setattr(uia, "_private_window", lambda ctl: s.private, raising=False)
-    monkeypatch.setattr(uia, "_user_window", lambda h: True)
-    monkeypatch.setattr(uia, "_pid", lambda h: h)
-    monkeypatch.setattr(uia, "_exe", lambda p: "brave.exe")
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(uia.browser, "_browser_command", lambda h: CMD if h in (TARGET, OWN) else "")
+    monkeypatch.setattr(uia.winapi, "_title", lambda h: s.tabs[-1] if h == OWN and s.tabs else "Target - Brave")
+    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: sorted(s.windows))
+    monkeypatch.setattr(uia.browser, "_private_window", lambda ctl: s.private, raising=False)
+    monkeypatch.setattr(uia.parking, "_user_window", lambda h: True)
+    monkeypatch.setattr(uia.winapi, "_pid", lambda h: h)
+    monkeypatch.setattr(uia.winapi, "_exe", lambda p: "brave.exe")
+    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: h in s.windows, GetForegroundWindow=lambda: s.front, GetAncestor=lambda h, f: h,
         PostMessageW=lambda h, m, w, l: s.posted.append((h, m))))
     monkeypatch.setattr(inputs, "_u32", SimpleNamespace(
@@ -117,7 +117,7 @@ def test_only_whole_web_addresses(desk, url):
 
 def test_it_needs_a_browser_as_target(desk, monkeypatch):
     d, s = desk
-    monkeypatch.setattr(uia, "_browser_command", lambda h: "")
+    monkeypatch.setattr(uia.browser, "_browser_command", lambda h: "")
     with pytest.raises(RuntimeError, match="observe\\(target='Brave'\\)"):
         d.open_url(URL)
     assert s.launched == []
@@ -251,7 +251,7 @@ def test_a_private_window_is_known_by_the_name_of_its_root_view(name, private):
 
 def test_it_says_so_when_the_page_does_not_load(desk, monkeypatch):
     d, s = desk
-    monkeypatch.setattr(uia, "_title", lambda h: "Untitled - Brave" if s.opened else s.tabs[-1])
+    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Untitled - Brave" if s.opened else s.tabs[-1])
     with pytest.raises(TimeoutError, match="has not loaded"):
         d.open_url(URL, timeout=3)
 
@@ -304,7 +304,7 @@ def test_closing_its_window_gives_the_target_back(desk):
     "Untitled and 1 more page - Personal - Microsoft\u200b Edge"])
 def test_a_tab_without_a_page_yet_has_not_loaded(desk, monkeypatch, title):
     d, s = desk
-    monkeypatch.setattr(uia, "_title", lambda h: title if s.opened else s.tabs[-1])
+    monkeypatch.setattr(uia.winapi, "_title", lambda h: title if s.opened else s.tabs[-1])
     with pytest.raises(TimeoutError, match="has not loaded"):
         d.open_url(URL, timeout=3)
 
@@ -312,7 +312,7 @@ def test_a_tab_without_a_page_yet_has_not_loaded(desk, monkeypatch, title):
 @pytest.mark.parametrize("title", ["Untitled - Notes - Brave", "Pedidos y 1 p\u00e1gina m\u00e1s - Personal: Microsoft\u200b Edge"])
 def test_a_page_with_a_title_has_loaded(desk, monkeypatch, title):
     d, s = desk
-    monkeypatch.setattr(uia, "_title", lambda h: title if s.opened else s.tabs[-1])
+    monkeypatch.setattr(uia.winapi, "_title", lambda h: title if s.opened else s.tabs[-1])
     assert d.open_url(URL, timeout=3) == title
 
 
@@ -353,7 +353,7 @@ def test_the_window_that_opens_addresses_closed_at_once_is_not_the_users_window(
 def _with_denylist(d):
     """resolve() as it is: it refuses a window whose title has a word of the denylist."""
     d.deny = ("banco",)
-    d._win_name = lambda w, h=0: uia._title(w.NativeWindowHandle)
+    d._win_name = lambda w, h=0: uia.winapi._title(w.NativeWindowHandle)
 
     def resolve(target=None):
         d._guard(d.win)

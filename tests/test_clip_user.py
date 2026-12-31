@@ -6,7 +6,7 @@ import pytest
 
 from winhands import uia
 
-FOREIGN, BY_USER = uia._clip_foreign, uia._clip_by_user
+FOREIGN, BY_USER = uia.clipboard._clip_foreign, uia.clipboard._clip_by_user
 
 
 class _Clip:
@@ -24,21 +24,21 @@ def clip(monkeypatch):
 
     def put(t):
         c.data, c.owner = t, 0
-    monkeypatch.setattr(uia, "_clip_foreign", FOREIGN)
-    monkeypatch.setattr(uia, "_clip_by_user", BY_USER)
-    monkeypatch.setattr(uia, "_PASTE_OFFER", None)
-    monkeypatch.setattr(uia, "_mu", SimpleNamespace(
+    monkeypatch.setattr(uia.clipboard, "_clip_foreign", FOREIGN)
+    monkeypatch.setattr(uia.clipboard, "_clip_by_user", BY_USER)
+    monkeypatch.setattr(uia.clipboard, "_PASTE_OFFER", None)
+    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(
         GetClipboardOwner=lambda: c.owner, CountClipboardFormats=lambda: c.data is not None,
         IsClipboardFormatAvailable=lambda f: isinstance(c.data, str)))
-    monkeypatch.setattr(uia, "_clip_get", text)
-    monkeypatch.setattr(uia, "_clip_save", lambda: ("snap", c.data))
-    monkeypatch.setattr(uia, "_clip_restore", lambda s: put(s[1]))
-    monkeypatch.setattr(uia, "_clip_set_transient", put)
-    monkeypatch.setattr(uia, "_clip_offer", lambda *a, **k: None)
-    monkeypatch.setattr(uia, "_clip_lock", lambda **k: contextlib.nullcontext())
-    monkeypatch.setattr(uia, "_pid", lambda h: pids[h])
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
+    monkeypatch.setattr(uia.clipboard, "_clip_get", text)
+    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: ("snap", c.data))
+    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda s: put(s[1]))
+    monkeypatch.setattr(uia.clipboard, "_clip_set_transient", put)
+    monkeypatch.setattr(uia.clipboard, "_clip_offer", lambda *a, **k: None)
+    monkeypatch.setattr(uia.clipboard, "_clip_lock", lambda **k: contextlib.nullcontext())
+    monkeypatch.setattr(uia.winapi, "_pid", lambda h: pids[h])
+    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     return c
@@ -81,7 +81,7 @@ def test_copy_does_not_take_the_users_copy_for_the_text_of_the_page_nor_lose_it(
 
 def test_copy_keeps_what_the_user_copied_after_the_page_answered(clip, monkeypatch):
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: k == "ctrl+c" and clip.__dict__.update(data="página", owner=9))
-    real = uia._clip_get
+    real = uia.clipboard._clip_get
     seen = []
 
     def get():
@@ -91,26 +91,26 @@ def test_copy_keeps_what_the_user_copied_after_the_page_answered(clip, monkeypat
             clip.data, clip.owner = "algo mío", 77
             return t
         return t
-    monkeypatch.setattr(uia, "_clip_get", get)
-    monkeypatch.setattr(uia, "_clip_by_user", lambda h: False)
+    monkeypatch.setattr(uia.clipboard, "_clip_get", get)
+    monkeypatch.setattr(uia.clipboard, "_clip_by_user", lambda h: False)
     assert _desk().copy() == "página" and clip.data == "algo mío"
 
 
 def test_our_own_offer_is_never_the_users(clip, monkeypatch):
-    monkeypatch.setattr(uia, "_PASTE_OFFER", SimpleNamespace(hwnd=5))
+    monkeypatch.setattr(uia.clipboard, "_PASTE_OFFER", SimpleNamespace(hwnd=5))
     clip.data, clip.owner = "lo que sea", 5
-    assert uia._clip_foreign(set()) is False
+    assert uia.clipboard._clip_foreign(set()) is False
 
 
 def test_a_late_answer_of_the_page_is_not_a_copy_of_the_user(clip, monkeypatch):
     late = []
 
-    def give_back(prev, ours, h=0, real=uia._clip_give_back):
+    def give_back(prev, ours, h=0, real=uia.clipboard._clip_give_back):
         clip.data, clip.owner = "texto de la página", 9      # after copy() stopped waiting
         late.append(1)
         real(prev, ours, h)
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: None)
-    monkeypatch.setattr(uia, "_clip_give_back", give_back)
+    monkeypatch.setattr(uia.clipboard, "_clip_give_back", give_back)
     _desk().copy()
     assert late and clip.data == "de antes"
 
@@ -127,11 +127,11 @@ def test_a_text_from_the_users_own_browser_is_told_by_what_the_page_answers(clip
             if len(pressed) == 2:
                 clip.data, clip.owner = "texto de la página", 9
 
-    def keep(*a, _real=uia._clip_keep):
+    def keep(*a, _real=uia.clipboard._clip_keep):
         if len(pressed) == 1:
             clip.data, clip.owner = late, 9                  # between the first try and the second
         return _real(*a)
-    monkeypatch.setattr(uia, "_clip_keep", keep)
+    monkeypatch.setattr(uia.clipboard, "_clip_keep", keep)
     monkeypatch.setattr(uia.inputs, "vkey", key)
     d = _desk()
     rec = {"hwnd": 9, "role": "edit", "name": "Nota", "value": "", "rect": (0, 0, 9, 9)}
@@ -139,7 +139,7 @@ def test_a_text_from_the_users_own_browser_is_told_by_what_the_page_answers(clip
     d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=True, NativeWindowHandle=0)
     d._read_value = lambda r: "texto de la página"
     d._require_focus = lambda *a: None
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 9, GetWindowRect=lambda *a: 0))
+    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 9, GetWindowRect=lambda *a: 0))
     assert d.copy(id=1) == "texto de la página"
     assert len(pressed) == 2 and clip.data == kept
 
@@ -148,14 +148,14 @@ def test_a_text_from_the_users_own_browser_is_told_by_what_the_page_answers(clip
 def test_when_the_page_never_answers_what_the_field_shows_tells_whose_text_it_was(clip, monkeypatch, late, kept):
     pressed = []
 
-    def keep(*a, _real=uia._clip_keep):
+    def keep(*a, _real=uia.clipboard._clip_keep):
         if len(pressed) == 1:
             clip.data, clip.owner = late, 9
         return _real(*a)
-    monkeypatch.setattr(uia, "_clip_keep", keep)
+    monkeypatch.setattr(uia.clipboard, "_clip_keep", keep)
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: k == "ctrl+c" and pressed.append(k))
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: 0.2)
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 9, GetWindowRect=lambda *a: 0))
+    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 9, GetWindowRect=lambda *a: 0))
     d = _desk()
     rec = {"hwnd": 9, "role": "edit", "name": "Nota", "value": "el campo", "rect": (0, 0, 9, 9)}
     d._id, d._checked = lambda *a: 1, lambda i: (rec, {"rect": rec["rect"]})

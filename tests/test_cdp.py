@@ -372,12 +372,12 @@ def test_click_refuses_a_covered_element_and_names_the_cover():
 def test_click_refuses_an_element_that_changed_since_the_snapshot():
     nodes = [_node(7, "button", "Screen2")]
     c, ids = _desk({"Accessibility.getPartialAXTree": {"nodes": [_ax("x", "button", "Screen3", bid=7)]}}, nodes)
-    with pytest.raises(uia.StaleTarget, match="Screen3"):
+    with pytest.raises(uia.common.StaleTarget, match="Screen3"):
         c.click(ids[7])
     c.cli.handlers["Accessibility.getPartialAXTree"] = {"nodes": [_ax("x", "button", "Screen2", bid=7, ignored=True)]}
-    with pytest.raises(uia.StaleTarget, match="hidden"):
+    with pytest.raises(uia.common.StaleTarget, match="hidden"):
         c.click(ids[7])
-    with pytest.raises(uia.StaleTarget):
+    with pytest.raises(uia.common.StaleTarget):
         c.click(12345)                                            # not an id of the latest snapshot
     assert c.cli.mouse() == []
 
@@ -459,7 +459,7 @@ def test_multiline_text_is_pasted_from_the_browsers_own_clipboard():
 
 def test_type_refuses_a_field_that_does_not_take_the_focus():
     c, ids, seen = _typing_desk(0, {"DOM.getContentQuads": {"quads": []}})
-    with pytest.raises(uia.StaleTarget):                          # not rendered: nothing typed
+    with pytest.raises(uia.common.StaleTarget):                          # not rendered: nothing typed
         c.type("x", id=ids[8])
     c.cli.handlers["DOM.getContentQuads"] = _quad(0, 0, 10, 10)
     c.cli.handlers["Page.getLayoutMetrics"] = _metrics(0, 0)
@@ -485,18 +485,18 @@ def test_guards_denylist_risky_clicks_chat_enter_and_dialogs():
                    url="https://web.whatsapp.com")
     with pytest.raises(PermissionError):
         c._guard_tab("Bitwarden Vault", "https://vault.bitwarden.com")
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(uia.common.GuardBlocked):
         c.click(ids[1])
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(uia.common.GuardBlocked):
         c.type("hello", enter=True)
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(uia.common.GuardBlocked):
         c.key("ctrl+enter")
     assert c.cli.mouse() == [] and c.cli.sent("Input.dispatchKeyEvent") == []
     c.dlg = {"type": "beforeunload", "message": "Leave?", "_session": "S1"}
     with pytest.raises(RuntimeError, match="beforeunload"):       # a waiting dialog blocks every other action
         c.key("esc")
     assert "beforeunload" in c.observe()["text"]                  # ... but observe() reports it
-    with pytest.raises(uia.GuardBlocked):                         # leaving loses unsaved edits: ask first
+    with pytest.raises(uia.common.GuardBlocked):                         # leaving loses unsaved edits: ask first
         c.dialog(True)
     assert c.dialog(False).endswith("dismissed") and c.dlg is None
     c.dlg = {"type": "confirm", "message": "Delete?", "_session": "S1"}
@@ -613,7 +613,7 @@ def test_attaching_again_invalidates_old_ids():
     c, ids = _desk({"Target.attachToTarget": {"sessionId": "S2"}}, nodes)
     c.detach_active()
     c.attach({"targetId": "T1", "title": "Studio", "url": "https://make.powerapps.com/e/x"})
-    with pytest.raises(uia.StaleTarget):
+    with pytest.raises(uia.common.StaleTarget):
         c._rec(ids[7])
 
 
@@ -790,7 +790,7 @@ def test_cdp_click_allows_non_risky_roles_and_blocks_risky_buttons():
     }, nodes)
     c.click(ids[7])                                                # edit role is non-risky
     assert c.cli.mouse() == [(140, 215)]
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(uia.common.GuardBlocked):
         c.click(ids[8])                                            # button "Publish" still blocked
 
 

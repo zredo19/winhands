@@ -23,7 +23,7 @@ def desk(monkeypatch):
     d.stop = lambda: None
     d.focused = lambda: False
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **k: d.clicks.append((x, y)))
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Other")
+    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Other")
     rec = d.rec = {"hwnd": 9, "role": "edit", "name": "Power Fx", "rect": STRIP, "clip_y": (259, 340), "scrollable": True,
                    "win_origin": (0, 0), "el": None}
     d.flat = {9: [rec]}
@@ -35,7 +35,7 @@ def desk(monkeypatch):
             d.clock.t += waitTime
         return call
     d.pattern = SimpleNamespace(ScrollIntoView=wait("item"), Scroll=wait("step"), VerticallyScrollable=True)
-    monkeypatch.setattr(uia, "_get_pattern", lambda c, name: d.pattern)
+    monkeypatch.setattr(uia.common, "_get_pattern", lambda c, name: d.pattern)
 
     d.handles = {}                                            # level of a container -> its window
     d.boxes = [(90, 260, 1400, 305), BAR, (0, 0, 1500, 900)]  # the live containers around the strip, inside out

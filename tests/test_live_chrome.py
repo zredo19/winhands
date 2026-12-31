@@ -42,8 +42,8 @@ def test_keys_clicks_and_text_arrive_once_and_in_order_in_real_chrome(tmp_path, 
     p = subprocess.Popen([str(CHROME), f"--user-data-dir={tmp_path / 'profile'}", "--no-first-run",
                           "--no-default-browser-check", "--window-size=900,700", f"--app={page.as_uri()}"])
     try:
-        h = _until(lambda: next((x for x in uia._top_hwnds() if _title(x).startswith("WH ")), 0),
-                   lambda: f"no window: {[_title(x) for x in uia._top_hwnds()]}")
+        h = _until(lambda: next((x for x in uia.winapi._top_hwnds() if _title(x).startswith("WH ")), 0),
+                   lambda: f"no window: {[_title(x) for x in uia.winapi._top_hwnds()]}")
         time.sleep(1)
         for k in ("a", "down", "enter", "esc", "b", "left", "backspace"):
             inputs.vkey(k, hwnd=h)

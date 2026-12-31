@@ -13,8 +13,13 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import inputs, memory, vision
 from .tabwatch import TabWatch
-from .uia import (BROWSERS, INTERACTIVE, ROLE_NAMES, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
-                  _popup_owner, _title, free_children, is_gone, presses_enter, recover_ghosts, risky)
+from .browser import BROWSERS
+from .common import GuardBlocked, ROLE_NAMES, presses_enter
+from .focus import FocusGuard
+from .parking import free_children, recover_ghosts
+from .tree import INTERACTIVE, is_gone, risky
+from .uia import Desk
+from .winapi import _class_name, _exe as _exe_name, _pid, _popup_owner, _title
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
 LINGER = float(os.environ.get("WINHANDS_LINGER", "90"))           # s overlay stays in "thinking" between steps
@@ -914,7 +919,7 @@ def _namespace(d, c=None):
 
 
 def _exe_of(d):
-    from .uia import _exe
+    from .winapi import _exe
     return _exe(d.resolve().ProcessId)
 
 

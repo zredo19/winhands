@@ -32,11 +32,11 @@ def desk(monkeypatch):
     """A Desk over window 10 whose successive snapshots are d.screens (the last one stays)."""
     clock = Clock(monkeypatch)
     w = SimpleNamespace(NativeWindowHandle=10, Name="Studio - Brave")
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: [10])
-    monkeypatch.setattr(uia, "_title", lambda h: "Studio - Brave")
-    monkeypatch.setattr(uia, "_modal", lambda h: False)
-    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [10])
+    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Studio - Brave")
+    monkeypatch.setattr(uia.winapi, "_modal", lambda h: False)
+    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 1)
     monkeypatch.setattr(uia, "canvas_like", lambda *a: False)
     d = object.__new__(uia.Desk)
     d.win, d.ghosts, d.hidden, d.before = w, {}, set(), {10}
@@ -239,14 +239,14 @@ def test_wait_for_gone_does_not_trust_a_page_that_is_blank_for_a_moment(desk):
 
 
 def test_wait_for_gone_ignores_a_page_that_stays_blank(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: not tree["children"])
     desk.screens = [[_node(2, "Cargando")]] + [[]] * 5 + [[_node(2, "Cargando")]] * 2 + [[_node(3, "Listo")]]
     assert desk.wait_for("Cargando", gone=True, timeout=5) is True and desk.snaps >= 10
 
 
 def test_wait_for_gone_on_a_page_that_never_fills_in(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: True)
     desk.screens = [[_node(2, "Cargando")], [_node(3, "Mapa")]]
     t0 = desk.clock.t
@@ -292,7 +292,7 @@ def test_a_closed_window_is_told_as_closed_not_as_a_com_error(desk):
 
 
 def test_the_report_names_the_window_in_front_but_never_reads_it(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77, IsWindow=lambda h: h == 77))
+    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77, IsWindow=lambda h: h == 77))
     desk.acted, desk.snaps = True, 0
     desk._alive, desk._target_lost, desk._live_owner = (lambda w: False), (lambda: True), (lambda: 0)
     out = desk.after_action()
@@ -300,7 +300,7 @@ def test_the_report_names_the_window_in_front_but_never_reads_it(desk, monkeypat
 
 
 def test_a_closed_dialog_does_not_go_on_in_a_window_of_another_session(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: True))
+    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: True))
     desk.__dict__.update(_dialog_owners={10: 77}, _win_hwnd=10)
     desk._claimed = lambda h: True
     assert desk._live_owner() == 0
@@ -314,7 +314,7 @@ def test_a_focus_that_arrives_late_is_not_a_failure(desk):
     desk._wait_focus = lambda rec, timeout=0: timeout > 1
     desk._require_focus({"role": "edit"}, {}, 10)
     desk._wait_focus = lambda rec, timeout=0: False
-    with pytest.raises(uia.FocusFailed):
+    with pytest.raises(uia.common.FocusFailed):
         desk._require_focus({"role": "edit"}, {}, 10)
 
 
@@ -355,7 +355,7 @@ def test_gone_goes_on_when_the_label_is_drawn_again_with_more_text(desk):
 
 
 def test_gone_ends_in_time_when_a_blank_page_stops_answering(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: True)
     desk.screens = [[_node(2, "Cargando")], [_node(3, "Mapa")]]
     snap = desk._snap
@@ -550,8 +550,8 @@ def test_gone_when_the_tab_of_winhands_own_browser_closes(monkeypatch):
 
 
 def test_scroll_without_an_element_scrolls_the_page_and_never_clicks(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
+    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
     monkeypatch.setattr(inputs, "virtual", True)
     monkeypatch.setattr(inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(inputs, "vclick_at", lambda *a, **k: pytest.fail("clicked the page"))
@@ -691,7 +691,7 @@ def test_wheel_takes_a_point(ns, monkeypatch):
 def test_long_page_key_names():
     assert inputs._vk_of("pagedown")[0] == 0x22 and inputs._vk_of("PageUp")[0] == 0x21
     assert inputs.SCAN["pagedown"] == inputs.SCAN["pgdn"]
-    assert uia.browser_action("ctrl+pagedown") == ("tab", "next") and uia.browser_action("ctrl+pageup") == ("tab", "prev")
+    assert uia.browser.browser_action("ctrl+pagedown") == ("tab", "next") and uia.browser.browser_action("ctrl+pageup") == ("tab", "prev")
 
 
 # --- tabs of the user's browser ---
@@ -750,7 +750,7 @@ def test_observe_tabs_does_not_hide_what_the_last_action_changed(desk, monkeypat
 
 
 def test_observe_tabs_of_a_window_that_is_no_browser_says_so(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_exe", lambda pid: "notepad.exe")
+    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "notepad.exe")
     monkeypatch.setattr(server, "_overlay_on", lambda d: None)
     out = server._tabs_text(desk, None, 10)
     assert "not a browser" in out and desk.snaps == 0

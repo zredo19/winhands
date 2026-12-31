@@ -689,7 +689,7 @@ def test_type_used_for_its_result_is_pythons_own():
 def test_no_separate_browser_unless_the_user_asked(monkeypatch):
     from types import SimpleNamespace
     import pytest
-    from winhands.uia import GuardBlocked
+    from winhands.common import GuardBlocked
     made = []
     monkeypatch.setitem(server.state, "cdp", None)
     monkeypatch.setattr(server, "_get_cdp", lambda create=False: made.append(create) or SimpleNamespace(
@@ -769,7 +769,7 @@ def test_an_idle_browser_object_does_not_allow_starting_one_unasked(monkeypatch)
     c = SimpleNamespace(active=None, running=lambda: False, browser=lambda *a: "started", **dict.fromkeys(
         ("tabs", "tab", "new_tab", "close_tab", "navigate", "reload", "back", "forward", "js", "hover", "dialog")))
     monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(uia.common.GuardBlocked):
         server._namespace(d, c)["browser"]("https://x")
     c.running = lambda: True
     assert server._namespace(d, c)["browser"]("https://x") == "started"
@@ -784,7 +784,7 @@ def test_new_tab_never_starts_a_browser_unasked_even_with_an_idle_browser_object
     c = SimpleNamespace(active=None, running=lambda: False, new_tab=lambda *a: "started")
     monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
     ns = server._namespace(d, c)
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(uia.common.GuardBlocked):
         ns["new_tab"]("https://x")
     d.confirmed = True
     assert ns["new_tab"]("https://x") == "started"
