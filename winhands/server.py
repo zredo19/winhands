@@ -1028,7 +1028,9 @@ def _has_bg(d):
 def _show_stray(h):
     """The user picked a browser window that showed only a sliver at the side of the screen."""
     d = state.get("desk")
-    if d and h not in d.ghosts:
+    if d and h in d.ghosts:  # one of the parked ones: Windows or Chromium brought it back to the corner
+        _unpark_picked(h)
+    elif d:
         d.show_on_screen(h)
 
 
@@ -1086,9 +1088,15 @@ def _reveal_unoccluded(h):
 
 
 def _ghost_minimized(h):
-    """The user minimized a window winhands is actively driving: park off-screen immediately so work continues."""
+    """The user minimized a window winhands is actively driving: park off-screen immediately so work continues.
+    With no task going on, one that is still parked goes back to its place, minimized."""
     d = state.get("desk")
-    if not d or state.get("done") or not state.get("task_active") or d._is_internal_min(h):
+    if not d or d._is_internal_min(h):
+        return
+    if state.get("done") or not state.get("task_active"):
+        with d._glock():
+            if h in getattr(d, "ghosts", ()):
+                d.unghost(h, minimize=True)
         return
     end = time.monotonic() + 0.3
     while time.monotonic() < end and _u32.IsWindow(h) and not _u32.IsIconic(h):
@@ -1121,6 +1129,11 @@ def _ghost_reaper():
         left = max(0.5, GHOST_IDLE - (time.monotonic() - d.last_ghost_use))
         _ghost_wake.wait(timeout=min(left, 2.0))
         _ghost_wake.clear()
+        try:
+            for h in d.picked_slivers():  # whatever happened to the event that should have told
+                GHOST_EXEC.submit(_unpark_picked, h)
+        except Exception:
+            pass
         try:
             if _has_bg(d) and not state.get("busy") and time.monotonic() - d.last_ghost_use > GHOST_IDLE:
                 EXEC.submit(d.release_idle, GHOST_IDLE)

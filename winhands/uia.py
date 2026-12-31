@@ -2307,6 +2307,17 @@ def free_children():
         pass  # the parked windows matter more
 
 
+def _left_away(h):
+    """Did a parked window stay off-screen or as a sliver at the side of a monitor, or will it open there? One that was
+    minimized while it was parked does: Windows took the parking place for its normal one."""
+    if _u32.IsIconic(h):
+        wp = _WP(ctypes.sizeof(_WP))
+        n = wp.rcNorm
+        return bool(_u32.GetWindowPlacement(h, ctypes.byref(wp))) and not _on_screen((n.left, n.top, n.right, n.bottom))
+    r = ctypes.wintypes.RECT()
+    return bool(_u32.GetWindowRect(h, ctypes.byref(r))) and (_is_parked_rect(r, h) or _is_stray(h))
+
+
 def recover_ghosts():
     """Put back the windows that a dead winhands left parked off-screen at (-16000, 0), minimized where they were.
     A window the user already moved back on screen is left alone. Returns how many were restored."""
@@ -2325,15 +2336,19 @@ def recover_ghosts():
             rows = {}
         for hs, v in rows.items():
             h = int(hs)
-            r = ctypes.wintypes.RECT()
-            if not _u32.IsWindow(h) or not _u32.GetWindowRect(h, ctypes.byref(r)) or not _is_parked_rect(r, h):
+            if not _u32.IsWindow(h) or not _left_away(h):
                 continue
             if WindowLocks().other_active(h):
                 continue  # another live winhands session took over this window: do not minimize under it
             P = ctypes.wintypes.POINT
-            was_vis = v[1] in (1, 3)
-            wp = _WP(ctypes.sizeof(_WP), v[0], 4 if was_vis else 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
+            iconic = bool(_u32.IsIconic(h))  # the user minimized it since: it stays so
+            opened = not iconic and getattr(_u32, "GetForegroundWindow", lambda: 0)() == h and _is_stray(h)
+            was_vis = v[1] in (1, 3) and not iconic and not opened
+            wp = _WP(ctypes.sizeof(_WP), v[0] | (2 if v[1] == 3 else 0), 4 if was_vis else 7, P(v[2], v[3]), P(v[4], v[5]),
+                     ctypes.wintypes.RECT(*v[6:10]))
             _sane_placement(wp)
+            if opened:  # the user has it in front, as a sliver: now they see it
+                wp.showCmd = 3 if wp.flags & 2 else 9  # SW_SHOWMAXIMIZED else SW_RESTORE
             style = getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -16)
             if style & 0x40000000:  # marked as a child window by a session that died meanwhile (inputs._as_child)
                 _u32.SetWindowLongW(h, -16, style & ~0x40000000)
@@ -2341,7 +2356,7 @@ def recover_ghosts():
                 _u32.SetWindowPos(dlg, 0, wp.rcNorm.left + 60, wp.rcNorm.top + 60, 0, 0, 0x0015)  # NOSIZE|NOZORDER|NOACTIVATE
             for dlg in _owned(h):
                 _restore_alpha(dlg)
-            if not was_vis:
+            if not was_vis and not opened:
                 _u32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE: back to the taskbar, never steals focus
             _u32.SetWindowPlacement(h, ctypes.byref(wp))
             if was_vis:
@@ -2693,6 +2708,7 @@ class FocusGuard:
         self._kbd_switch_t = 0.0
         self._switch_click_t = -9.0  # when the user last pressed the mouse on the taskbar or a thumbnail
         self._user_min_t = 0.0     # when the user last minimized the window they had in front
+        self._user_min_h = 0       # which one it was
         self.done_grace = False    # True only during the short post-done() tail, NEVER between active steps
         self._retry_t = 0.0        # when to try again to give the front back (0: nothing pending)
         self._outside = 0          # last window in front that this session does not drive
@@ -2874,8 +2890,10 @@ class FocusGuard:
             self._hand_over(hwnd, "user picked a parked window that had the foreground")
             return
         if hwnd == self.user:
-            self._user_min_t = time.monotonic()
+            self._user_min_t, self._user_min_h = time.monotonic(), hwnd
         if time.monotonic() > self.until:
+            if d and hwnd in (getattr(d, "ghosts", None) or ()) and self.on_minimize:
+                self.on_minimize(hwnd)  # still parked: left like this, Windows would open it off-screen
             return
         self._notify_visibility(hwnd)
         win_h = getattr(d, "_win_hwnd", 0) if d else 0
@@ -3083,7 +3101,7 @@ class FocusGuard:
         if not d or not (root in (getattr(d, "ghosts", None) or ())
                          or (root in self._live_hwnds() and _parked_far(root))):
             return 0
-        if time.monotonic() - self._user_min_t < 0.5:
+        if time.monotonic() - self._user_min_t < 0.5 and root != self._user_min_h:
             return 0  # the user minimized their window and Windows activated the next one by itself
         if self.user and not (_u32.IsWindow(self.user) and getattr(_u32, "IsWindowVisible", lambda _: 1)(self.user)):
             return 0  # same when they closed it (from its taskbar thumbnail, say)
@@ -4021,6 +4039,24 @@ class Desk:
         if _u32.GetForegroundWindow() != h and inputs.user_idle() < 3:
             _give_foreground(h)
         return self._seen(h)
+
+    def picked_slivers(self):
+        """Parked windows that show only a sliver at the corner of a monitor: Windows and Chromium move them there when
+        they restore them. -> those in front, which the user opened and wants to see. The others go off-screen again."""
+        picked = []
+        with self._glock():
+            fg = _u32.GetForegroundWindow()
+            front = (_root_owner(fg) or fg) if fg else 0
+            for h in list(self.ghosts):
+                if not _is_stray(h):
+                    continue
+                if h == front:
+                    picked.append(h)
+                    continue
+                r = ctypes.wintypes.RECT()
+                _u32.GetWindowRect(h, ctypes.byref(r))
+                _u32.SetWindowPos(h, 1, self._offscreen_slot(h, r.right - r.left), 0, 0, 0, 0x0011)  # NOSIZE|NOACTIVATE
+        return picked
 
     def reveal_unoccluded(self, _hwnd=0):
         """Called when the user minimizes/moves/closes their covering front window: restore any occlusion-shielded
