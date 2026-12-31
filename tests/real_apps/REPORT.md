@@ -62,9 +62,23 @@ Never twice. Not once, but said:
 
 Fixed:
 - `paste()` never worked in a classic Edit or a WinForms text box, busy or not: "paste timed out". It now gives the field the
-  text itself, without the clipboard, so a late one cannot paste what the user had copied.
+  text itself, without the clipboard, so a late one cannot paste what the user had copied. Restricted to `Edit`,
+  `WindowsForms10.EDIT.*`, `TEdit`, and `TMemo` (other classes containing "edit" such as `TSynEdit` stay on `Ctrl+V`), uses
+  keyboard focus unless `paste()` just clicked the field, checks `EM_GETLIMITTEXT` / `WM_GETTEXTLENGTH` / `EM_GETSEL` before
+  and after `EM_REPLACESEL`, and allows multi-line text in single-line classic `Edit` (matching real `Ctrl+V`).
 - `paste(replace=True)` in a page that is busy for 3 s left the field empty without an error, 1 of 7 times: the page read the
   text for the first Ctrl+V, only late, and the clipboard was given back before the second one.
+- `_clip_restore()` previously gave up silently after ~60 ms if the clipboard was briefly locked, and `_holds_all()` released
+  the clipboard lock between its `copy()` retries so a late `Ctrl+C` reply (CRLF from Chrome) could be saved as the user's
+  previous clipboard by the next retry. `_clip_restore()` now retries up to 2 s (bounded), `paste()` and `_holds_all()`
+  retry `_clip_give_back()` for up to 2 s (bounded), and `_holds_all()` keeps one `_clip_lock` / `_clip_save` snapshot
+  across retries with `_reply_wait=1.5` and both LF/CRLF in `ours`.
+
+Re-run after fixes (normal suite: 1003 passed, 3 skipped):
+- `enter or document`: 5 passed, 2 xfailed (expected `CHAT_APPS` xfails).
+- `text_reaches`: 11 passed.
+- `drag`: 4 passed.
+- `paste`: 6 passed, plus 4/4 repeats of `paste_reaches_a_busy_page` (and 9/9 before the `_holds_all` fix).
 
 ## 3. A drag that is stopped
 
