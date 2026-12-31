@@ -413,14 +413,14 @@ def test_a_parked_window_minimized_after_the_task_opens_in_its_place(monkeypatch
     from types import SimpleNamespace
     back = []
     d = SimpleNamespace(_is_internal_min=lambda h: False, _glock=threading.RLock, ghosts={77: None},
-                        ensure_ghost=lambda h: back.append("parked"), unghost=lambda h, minimize: back.append((h, minimize)))
+                        ensure_ghost=lambda h: back.append("parked"), put_away=back.append)
     monkeypatch.setattr(server._u32, "IsWindow", lambda h: 1)
     monkeypatch.setattr(server._u32, "IsIconic", lambda h: 1)
     for rest in ({"done": True, "task_active": True}, {"done": False, "task_active": False}):
         monkeypatch.setattr(server, "state", {**server.state, "desk": d, "overlay": None, **rest})
         server._ghost_minimized(77)
         server._ghost_minimized(78)                              # not one of ours
-    assert back == [(77, True)] * 2
+    assert back == [77, 77]
 
 
 def test_a_sliver_of_a_parked_window_that_the_user_picked_comes_to_the_screen(monkeypatch):

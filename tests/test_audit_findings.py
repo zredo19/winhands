@@ -506,6 +506,22 @@ def test_a_program_that_needs_an_admin_still_asks_the_user(monkeypatch, tmp_path
     assert asked == [(str(tool), "open", "/quiet")]
 
 
+def test_a_document_with_arguments_opens_with_its_program(monkeypatch, tmp_path):
+    import subprocess
+    script, tool = tmp_path / "report.py", tmp_path / "tool.exe"
+    script.write_text("")
+    tool.write_bytes(b"")
+    ran, opened = [], []
+    monkeypatch.setitem(sys.modules, "win32com", None)
+    monkeypatch.setitem(sys.modules, "win32com.client", None)
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, shell=False, **k: ran.append((cmd, shell)))
+    monkeypatch.setattr(uia.os, "startfile", lambda *a: opened.append(a), raising=False)
+    uia.Desk._spawn(f"{script} --today & more", show=4)
+    assert opened == [(str(script), "open", "--today & more", "", 4)] and ran == []   # no shell reads the &
+    uia.Desk._spawn(f"{tool} --today")
+    assert ran == [(f'"{tool}" --today', False)] and len(opened) == 1
+
+
 def test_app_reads_the_variables_of_a_path(desk, monkeypatch, tmp_path):
     (tmp_path / "my app").mkdir()
     tool = tmp_path / "my app" / "tool.exe"
@@ -882,8 +898,9 @@ def test_a_big_copy_the_user_makes_during_a_paste_is_not_overwritten(monkeypatch
         raise uia.ClipboardTooBig("clipboard")
     monkeypatch.setattr(uia, "_clip_foreign", lambda ours, h=0: True)
     monkeypatch.setattr(uia, "_clip_save", too_big)
-    with pytest.raises(uia.ClipboardTooBig):                     # the caller stops before it writes again
+    with pytest.raises(uia.ClipboardTooBig, match="check the field") as e:  # the caller stops before it writes again
         uia._clip_keep([(8, b"before")], {"ours"})
+    assert "nothing was done" not in str(e.value)                # the field can be empty already
 
 
 def test_sh_runs_scripts_that_must_start_with_their_own_first_line(desk):

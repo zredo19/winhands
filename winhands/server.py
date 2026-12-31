@@ -1094,9 +1094,8 @@ def _ghost_minimized(h):
     if not d or d._is_internal_min(h):
         return
     if state.get("done") or not state.get("task_active"):
-        with d._glock():
-            if h in getattr(d, "ghosts", ()):
-                d.unghost(h, minimize=True)
+        if h in getattr(d, "ghosts", ()):
+            d.put_away(h)
         return
     end = time.monotonic() + 0.3
     while time.monotonic() < end and _u32.IsWindow(h) and not _u32.IsIconic(h):

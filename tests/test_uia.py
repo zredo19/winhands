@@ -5582,7 +5582,11 @@ def test_picking_the_window_right_after_minimizing_it_is_a_pick(monkeypatch):
     assert minimized == [9]
     g.desk.ghosts = {9: None}                                            # winhands parked it
     g.user, g.prev = 0, 1
-    g.check(9)                                                           # and they want it back at once
+    g.check(9)                                                           # it came up by itself: that click put it away
+    assert summoned == []
+    _clicked_taskbar(g)
+    g.prev = 1
+    g.check(9)                                                           # and now they want it back at once
     assert summoned == [9]
 
 
@@ -5610,10 +5614,37 @@ def test_a_parked_window_that_shows_a_sliver_is_given_to_the_user_or_put_away(mo
     monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: front[0], GetWindowRect=rect,
                                                      GetAncestor=lambda h, k: h,
                                                      SetWindowPos=lambda *a: moved.append(a) or 1))
+    idle, told = [0.5], []
+    monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle[0])
+    monkeypatch.setattr(uia, "_told_picked", lambda h, secs=5.0: h in told)
     assert d.picked_slivers() == [5] and moved == []                     # in front: they opened it
+    idle[0] = 60.0
+    assert d.picked_slivers() == [] and moved == []                      # nobody is there: it activated itself
+    told.append(5)
+    assert d.picked_slivers() == [5] and moved == []
+    front[0], idle[0] = 0, 0.5
+    assert d.picked_slivers() == [] and moved == []                      # the front is changing hands: look later
     front[0] = 77
     assert d.picked_slivers() == []
     assert moved == [(5, 1, -16000, 0, 0, 0, 0x0011)]                    # nobody did: off-screen, without the focus
+
+
+def test_a_covered_window_that_the_user_minimized_stays_minimized(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    for cmd, big in ((1, 0), (3, 2)):
+        d, shown = object.__new__(uia.Desk), []
+        d._ghost_lock, d.ghosts = uia.threading.RLock(), {9: _placement((10, 20, 810, 620), cmd)}
+        d._occluded_ghosts, d._occluded_rects, d._occluded_above = {9}, {9: (10, 20, 810, 620)}, {9: {77}}
+        d._other_session, d._unpark, d._leave_popups = (lambda h: None), (lambda h: None), (lambda h: None)
+        monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+            IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77, ShowWindow=lambda h, c: shown.append(c),
+            SetWindowPlacement=lambda h, p: shown.append((p._obj.showCmd, p._obj.flags & 2)),
+            SetWindowPos=lambda *a: shown.append("moved")))
+        d.put_away(9)
+        assert shown == [7, (7, big)] and not d.ghosts and not d._occluded_ghosts
+        d.put_away(9)
+        assert len(shown) == 2                                           # not parked: nothing to do
 
 
 def test_taskbar_click_that_minimizes_a_parked_foreground_window_shows_it(monkeypatch):

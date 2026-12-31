@@ -1142,7 +1142,11 @@ def _clip_same_app(h):
 def _clip_keep(prev, ours, h=0):
     """What to give back at the end: a newer copy of the user's when there is one, else `prev`."""
     if _clip_foreign(ours, h):
-        new = _clip_save()  # too big to keep: it raises, and the user's copy stays where it is
+        try:
+            new = _clip_save()
+        except ClipboardTooBig:  # the user's copy stays where it is
+            raise ClipboardTooBig("the user copied something too big to keep while winhands was using the clipboard, so it "
+                                  "stopped half-way: check the field before trying again") from None
         return prev if new is None else new
     return prev
 
@@ -3101,8 +3105,11 @@ class FocusGuard:
         if not d or not (root in (getattr(d, "ghosts", None) or ())
                          or (root in self._live_hwnds() and _parked_far(root))):
             return 0
-        if time.monotonic() - self._user_min_t < 0.5 and root != self._user_min_h:
-            return 0  # the user minimized their window and Windows activated the next one by itself
+        if (time.monotonic() - self._user_min_t < 0.5
+                and not (root == self._user_min_h and self._switch_click_t > self._user_min_t)):
+            # the user minimized their window and Windows activated the next one by itself. The same one is a pick only
+            # with a new click on the taskbar: the one before put it away
+            return 0
         if self.user and not (_u32.IsWindow(self.user) and getattr(_u32, "IsWindowVisible", lambda _: 1)(self.user)):
             return 0  # same when they closed it (from its taskbar thumbnail, say)
         if h != root or _class_name(h) == "#32770":
@@ -4042,16 +4049,20 @@ class Desk:
 
     def picked_slivers(self):
         """Parked windows that show only a sliver at the corner of a monitor: Windows and Chromium move them there when
-        they restore them. -> those in front, which the user opened and wants to see. The others go off-screen again."""
+        they restore them. -> the one in front, when the user opened it and wants to see it. The others go off-screen
+        again. One that activated itself is left to the guard, which gives the front back."""
         picked = []
         with self._glock():
             fg = _u32.GetForegroundWindow()
-            front = (_root_owner(fg) or fg) if fg else 0
+            if not fg:
+                return picked  # the front is changing hands, maybe to one of these: look the next time
+            front = _root_owner(fg) or fg
             for h in list(self.ghosts):
                 if not _is_stray(h):
                     continue
                 if h == front:
-                    picked.append(h)
+                    if inputs.user_idle() < 3 or _told_picked(h):  # (it is looked at every 2 s)
+                        picked.append(h)
                     continue
                 r = ctypes.wintypes.RECT()
                 _u32.GetWindowRect(h, ctypes.byref(r))
@@ -4360,6 +4371,26 @@ class Desk:
                     self.parker.start()
         return failed
 
+    def _back_minimized(self, h):
+        """Parked window h will go back minimized, also one that was found open."""
+        if h in self.__dict__.get("_occluded_ghosts", ()):
+            self._occluded_ghosts.discard(h)
+            self.__dict__.get("_occluded_rects", {}).pop(h, None)
+            self.__dict__.get("_occluded_above", {}).pop(h, None)
+        wp0 = self.ghosts.get(h)
+        if isinstance(wp0, _WP) and wp0.showCmd != 2:  # also one that another session found open
+            if wp0.showCmd == 3:
+                wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
+            wp0.showCmd = 2
+            self.ghosts[h] = wp0
+
+    def put_away(self, h):
+        """The user minimized parked window h and no task needs it: it stays minimized, and opens in its place."""
+        with self._glock():
+            if h in self.ghosts:
+                self._back_minimized(h)
+                self.unghost(h, minimize=True)
+
     def minimize(self, target=None):
         """Put a window into background Ghost Mode (minimized/invisible to the user, active for winhands)."""
         self.acted = True
@@ -4368,16 +4399,7 @@ class Desk:
         w = self.resolve(target)
         h = w.NativeWindowHandle
         with self._glock():
-            if h in self.__dict__.get("_occluded_ghosts", ()):
-                self._occluded_ghosts.discard(h)
-                self.__dict__.get("_occluded_rects", {}).pop(h, None)
-                self.__dict__.get("_occluded_above", {}).pop(h, None)
-            wp0 = self.ghosts.get(h)
-            if isinstance(wp0, _WP) and wp0.showCmd != 2:  # also one that another session found open
-                if wp0.showCmd == 3:
-                    wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
-                wp0.showCmd = 2
-                self.ghosts[h] = wp0
+            self._back_minimized(h)
             if h not in self.ghosts:
                 if not _u32.IsIconic(h):
                     wp0 = _WP(ctypes.sizeof(_WP))
@@ -8081,6 +8103,9 @@ class Desk:
         except Exception:
             pass
         io = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        if found and rest and not shell and not found.lower().endswith((".exe", ".com", ".cmd", ".bat")):
+            os.startfile(found, "open", rest, "", 1 if show is None else show)  # a script or document, with its program
+            return
         if found and not shell:
             if not rest:  # one path and nothing else: cmd.exe opens a document, and asks for a program that needs an admin
                 cmd, shell = f'"{found}"', True
