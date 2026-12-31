@@ -412,6 +412,8 @@ def send(*inputs):
     why = real_input_block()
     if why:
         raise ForegroundBlocked(why + BLOCK_HINT)
+    if deny:
+        _allow_real(inputs)
     touch()
     _mark_action()
     _raw(*inputs)
@@ -478,6 +480,19 @@ def _allow_point(x, y):
     h = _u32.WindowFromPoint(W.POINT(round(x), round(y))) if deny else 0
     if h:
         deny(h)
+
+
+def _allow_real(events):
+    """The same for what is about to be sent: keys land in the window in front, buttons and the wheel under the cursor.
+    Letting go of a key or a button is always allowed."""
+    if any(i.type == 1 and not i.u.ki.dwFlags & 0x2 for i in events):  # KEYEVENTF_KEYUP
+        h = _foreground()
+        if h:
+            deny(h)
+    if any(i.type == 0 and i.u.mi.dwFlags & (0x0002 | 0x0008 | 0x0020 | 0x0080 | 0x0800) for i in events):  # downs, wheel
+        p = _cursor()
+        if p:
+            _allow_point(*p)
 
 
 def _find_hwnd_at(x, y, hwnd):
@@ -833,9 +848,12 @@ def vwheel(clicks, x=None, y=None, hwnd=None):
             left -= part
 
 
+_OUTSIDE = 0xFFF6FFF6  # client point (-10, -10) as the lParam of a mouse message
+
+
 def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     """Drag along `path` using the agent's virtual cursor (WM_LBUTTONDOWN + WM_MOUSEMOVE(MK_LBUTTON) + WM_LBUTTONUP).
-    One that is stopped half-way goes back to where it started: nothing is dropped at the end point."""
+    One that is stopped half-way ends outside the window: nothing is dropped, nor is what was held clicked."""
     pts = interpolate(path, max_step)
     x0, y0 = pts[0]
     h = _resolve_hwnd_at(x0, y0, hwnd)
@@ -849,7 +867,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     if ch:
         _posted(ch, 1)  # the move above
         _press(ch, down_m, mk, _client_lp(ch, x0, y0))
-    ex, ey = x0, y0
+    end = _OUTSIDE
     try:
         dt = duration / max(1, len(pts) - 1)
         for px, py in pts[1:]:
@@ -861,12 +879,12 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
                 _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
             if dt:
                 sleep(dt)
-        ex, ey = pts[-1]
+        end = _client_lp(ch, *pts[-1]) if ch else 0
     finally:
         if ch:
-            if (ex, ey) != pts[-1]:
-                _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, ex, ey))
-            _u32.PostMessageW(ch, up_m, 0, _client_lp(ch, ex, ey))
+            if end == _OUTSIDE:
+                _u32.PostMessageW(ch, 0x0200, mk, end)
+            _u32.PostMessageW(ch, up_m, 0, end)
             _posted(ch, len(pts))
 
 

@@ -145,7 +145,7 @@ def _init():
     inputs.on_action = _on_input_action
     d.on_target = _target_used
     vision.cover = lambda region: _covered_target(d, region)
-    vision.deny, inputs.deny = d.deny_region, d.deny_window
+    vision.deny, vision.deny_window, inputs.deny = d.deny_region, d.deny_window, d.deny_window
     vision.ensure_window = d.ensure_ready
     if SHARED:
         inputs.guard = _guard
@@ -730,7 +730,9 @@ def _namespace(d, c=None):
             lost = not what and getattr(d, "_target_lost", lambda: False)()
             items = None
             if marks:
-                items = _mark_items(d, d.observe(None, "tree")["hwnd"])
+                w = d.resolve()
+                d._snap(w)  # fresh ids; observe() would hide what the last action changed from the report of this run
+                items = _mark_items(d, w.NativeWindowHandle)
             h = None if what else d.resolve().NativeWindowHandle
             shot, jpeg = vision.make_shot(tuple(what) if what else None, max_edge, grid, items, hwnd=h)
             shot.lost = lost
@@ -775,25 +777,27 @@ def _namespace(d, c=None):
             inputs.click_at(sx, sy, button, count, real=real)
         return sx, sy
 
-    def _ask_if_risky(text):
-        if risky(text) and not d.confirmed:
-            raise GuardBlocked(f"clicking {text!r} is risky: ask the user, then run(..., confirm=True)")
+    def _ask_if_risky(*texts):
+        for text in texts:
+            if risky(text) and not d.confirmed:
+                raise GuardBlocked(f"clicking {text!r} is risky: ask the user, then run(..., confirm=True)")
 
     def click_text(text, region=None, button="left", count=1):
+        label = []  # the whole text of what was found: "account" can be the end of "Delete account"
         if _cdp_on():
-            p = _cdp().find_text(text, region)
+            p = _cdp().find_text(text, region, label=label)
             if p is None:
                 raise LookupError(f"text {text!r} not found in tab")
-            _ask_if_risky(text)
+            _ask_if_risky(text, *label)
             _cdp().click_at(*p, button, count)
             return p
         if not region:
             d._target_there()
         target_h = None if region else d.resolve().NativeWindowHandle
-        p = vision.find_text(text, region, hwnd=target_h)
+        p = vision.find_text(text, region, hwnd=target_h, label=label)
         if p is None:
             raise LookupError(f"text {text!r} not found on screen")
-        _ask_if_risky(text)
+        _ask_if_risky(text, *label)
         inputs.click_at(*p, button, count, hwnd=target_h)
         return p
 
@@ -868,7 +872,7 @@ def _namespace(d, c=None):
         """key() and type() ask before an Enter in a chat app; so do the helpers that send keys to a window as they are."""
         def goes_to(hwnd):
             if hwnd or name in ("vkey", "vtext"):
-                return hwnd or inputs._resolve_hwnd_at()
+                return inputs._resolve_hwnd_at(hwnd=hwnd)  # (a window that was closed gives way to the target)
             try:
                 return inputs._background_target() or inputs._foreground()
             except inputs.ForegroundBlocked:

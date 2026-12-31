@@ -169,7 +169,8 @@ def risky(name):
 
 def presses_enter(spec):
     """Is the last key of this shortcut Enter? "ctrl + enter" too."""
-    return isinstance(spec, str) and spec.lower().split("+")[-1].strip() in ("enter", "return")
+    key = spec.lower().split("+")[-1] if isinstance(spec, str) else ""
+    return key in ("\r", "\n") or key.strip() in ("enter", "return")
 
 
 # programs that run what comes after their name: app() asks first, as sh() does
@@ -178,9 +179,18 @@ SHELLS = frozenset({"cmd", "powershell", "powershell_ise", "pwsh", "bash", "sh",
 
 
 def split_program(cmd):
-    """Program and arguments of a command line: '"C:/a b/x.exe" -y' -> ("C:/a b/x.exe", "-y")."""
+    """Program and arguments of a command line: '"C:/a b/x.exe" -y' -> ("C:/a b/x.exe", "-y"). Without quotes, a path
+    with spaces ends where Windows ends it: at the first part of the line that is a file."""
     m = re.match(r'\s*(?:"([^"]*)"|(\S+))\s*(.*)', cmd, re.S)
-    return (m[1] or m[2] or "", m[3].strip()) if m else ("", "")
+    if not m:
+        return "", ""
+    if m[2] and re.search(r"[\\/]", m[2]):
+        line = cmd.strip()
+        for gap in re.finditer(r"\s+|$", line):
+            path = line[:gap.start()]
+            if os.path.isfile(path) or os.path.isfile(path + ".exe"):
+                return path, line[gap.end():]
+    return m[1] or m[2] or "", m[3].strip()
 
 
 def runs_commands(cmd):
@@ -1125,10 +1135,7 @@ def _clip_same_app(h):
 def _clip_keep(prev, ours, h=0):
     """What to give back at the end: a newer copy of the user's when there is one, else `prev`."""
     if _clip_foreign(ours, h):
-        try:
-            new = _clip_save()
-        except ClipboardTooBig:
-            return None  # nothing to put back: the user's copy stays where it is
+        new = _clip_save()  # too big to keep: it raises, and the user's copy stays where it is
         return prev if new is None else new
     return prev
 
@@ -1974,15 +1981,15 @@ def _rect_covered(box, target_hwnd=0, stop_after=0, only=None, hwnds=None):
 _RECT_COVERED_ORIG = _rect_covered
 
 
-def _shows_through(box, over):
-    """Does any part of the screen box show something other than the windows in `over`? Looked up point by point, so
-    that anything in front counts, a borderless game too (_rect_covered only knows what Chromium takes as a cover)."""
+def _in_sight(h, box):
+    """Does any part of the screen box show window h? Looked up point by point, so that anything in front of it counts,
+    a borderless game too (_rect_covered only knows what Chromium takes as a cover)."""
     x0, y0, x1, y1 = box
     if x1 <= x0 or y1 <= y0:
         return False
     xs, ys = ((*range(a, b, max(8, (b - a) // 40)), b - 1) for a, b in ((x0, x1), (y0, y1)))
-    root = lambda h: _u32.GetAncestor(h, 2) or h  # GA_ROOT
-    return any(root(_u32.WindowFromPoint(_W.POINT(x, y))) not in over for y in ys for x in xs)
+    root = lambda w: _u32.GetAncestor(w, 2) or w  # GA_ROOT
+    return any(root(_u32.WindowFromPoint(_W.POINT(x, y))) == h for y in ys for x in xs)
 
 
 def _is_cloaked(h):
@@ -4383,17 +4390,15 @@ class Desk:
     def deny_region(self, region=None):
         """For a capture of the screen, which shows whatever is there: refuse one with a denylisted window in view."""
         x0, y0, x1, y1 = region or _virtual_bounds()
-        above = set()
-        for h in _top_hwnds():  # front to back
-            over, nm = set(above), _title(h)
-            above.add(h)
+        for h in _top_hwnds():
+            nm = _title(h)
             if not any(d in nm.lower() for d in self.deny) or _u32.IsIconic(h):
                 continue
             r = ctypes.wintypes.RECT()
-            if not _u32.GetWindowRect(h, ctypes.byref(r)):
+            if not _frame_rect(h, r):  # (without the invisible border, which reaches the next monitor)
                 continue
             seen = (max(x0, r.left), max(y0, r.top), min(x1, r.right), min(y1, r.bottom))
-            if _is_cloaked(h) or not _shows_through(seen, over):
+            if _is_cloaked(h) or not _in_sight(h, seen):
                 continue
             raise PermissionError(f"window {nm!r} is on the denylist and is in view there: use a region without it, or "
                                   "observe(target=...) the window to work in")
@@ -5932,7 +5937,7 @@ class Desk:
         lx0, ly0, lx1, ly1 = live["rect"]
         x0, y0 = (rec.get("rect") or live["rect"])[:2]
         dx, dy = lx0 - x0, ly0 - y0  # the page moved since the snapshot; a fixed panel over it did not
-        near = [n["rect"] for n in (rec, *self.__dict__.get("flat", {}).get(rec["hwnd"], ()))
+        near = [n["rect"] for n in (rec, *_active_nodes(self.__dict__.get("flat", {}).get(rec["hwnd"], ())))
                 if n["role"] not in ("document", "edit") and (
                     n["role"] in INTERACTIVE or any(n.get(k) for k in ("invoke", "toggle_ok", "sel_ok", "expand_ok")))]
 
@@ -6809,7 +6814,7 @@ class Desk:
             self._require_focus(rec, live, h)  # let Chromium process posted click + move DOM focus before Ctrl+A
 
             def write():
-                if value and ("\n" in value or len(value) > 20 or any(c in value for c in "({[\"'")):
+                if value and ("\n" in value or "\r" in value or len(value) > 20 or any(c in value for c in "({[\"'")):
                     # Always replace=True (ctrl+a + backspace + ctrl+v on initial try & retry) so formulas never append
                     self.paste(value, hwnd=h, replace=True, _retry_rec=(rec, live))
                     return
@@ -6968,7 +6973,7 @@ class Desk:
         """True when Chromium text entry should use atomic Ctrl+V paste instead of WM_CHAR:
         non-BMP chars (emojis would split into unpaired UTF-16 surrogates), newlines, or longer captions
         that Lexical/Draft.js/WhatsApp/Meta Business Suite rich-text editors drop under raw WM_CHAR."""
-        return "\n" in text or len(text) > 20 or any(ord(c) > 0xFFFF for c in text)
+        return "\n" in text or "\r" in text or len(text) > 20 or any(ord(c) > 0xFFFF for c in text)
 
     def type(self, text, id=None, name=None, role=None, enter=False, real=False):
         """With a target: SetValue if settable (instant, background) else background virtual click + WM_CHAR/paste.
@@ -7971,6 +7976,11 @@ class Desk:
         show: nCmdShow for the app's first window (4 SW_SHOWNOACTIVATE, 7 SW_SHOWMINNOACTIVE); apps may ignore it.
         shell=True lets cmd.exe read a line that is not a program ("start x", "a & b"): only with the user's yes."""
         cmd = Desk._resolve_app_cmd(cmd)
+        exe, rest = split_program(cmd)
+        found = exe if os.path.isfile(exe) else shutil.which(exe)
+        if not shell and found and found.lower().endswith((".cmd", ".bat")) and re.search(r"[&|<>^%\r\n]", rest):
+            # Windows runs these through cmd.exe, which reads the arguments too, whoever starts them
+            raise GuardBlocked(f"app({cmd!r}) has shell syntax: ask the user, then run(..., confirm=True)")
         try:  # WMI (WmiPrvSE) creates it in this session, outside any job we are in (nested
             # jobs make CREATE_BREAKAWAY_FROM_JOB silently keep the child in the inner job)
             import win32com.client
@@ -7986,13 +7996,9 @@ class Desk:
         except Exception:
             pass
         io = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
-        exe, rest = split_program(cmd)
-        found = exe if os.path.isfile(exe) else shutil.which(exe)
         if found and not shell:
             if not rest:  # one path and nothing else: cmd.exe opens a document, and asks for a program that needs an admin
                 cmd, shell = f'"{found}"', True
-            elif found.lower().endswith((".cmd", ".bat")) and re.search(r"[&|<>^%\r\n]", rest):
-                raise GuardBlocked(f"app({cmd!r}) has shell syntax: ask the user, then run(..., confirm=True)")
             else:
                 cmd = f'"{found}" {rest}'
         try:  # what WMI can't run: best effort breakaway
@@ -8014,6 +8020,8 @@ class Desk:
         if not self.confirmed:
             raise GuardBlocked("sh() runs shell commands: ask the user, then run(..., confirm=True)")
         utf8 = "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}\n"
+        if re.match(r"(\s|#[^\n]*\n)*(using|param)\b", cmd, re.I):
+            utf8 = ""  # PowerShell takes these only as the first statement of a script
         r = subprocess.run(["powershell", "-NoProfile", "-Command", utf8 + cmd], stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=timeout)
         return (_console_text(r.stdout) + _console_text(r.stderr)).strip()[:2000]

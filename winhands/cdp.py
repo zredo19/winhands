@@ -2150,8 +2150,8 @@ class CDPDesk:
             except CDPError:
                 pass
             self._mouse("mouseMoved", *pts[0])
+            stage = "pressed"  # said first: a stop can come while the press waits for its answer
             self._mouse("mousePressed", *pts[0], btn, 1, mask)
-            stage = "pressed"
             for x, y in steps:
                 self.stop()
                 if dropped:
@@ -2172,17 +2172,26 @@ class CDPDesk:
                 raise
             return self._answered()
         finally:
-            cli.on_event = prev
+            stop, cli.stop = getattr(cli, "stop", None), lambda: None  # what stopped the drag would stop this too
+
+            def end(method, **params):
+                try:
+                    cli.call(method, params, session_id=sid, timeout=5)
+                except Exception:
+                    pass
             if stage == "pressed" and not self.dlg:  # never leave the button held down (kill switch, errors)
-                for kind, count, held in (("mouseMoved", 0, mask), ("mouseReleased", 1, 0)):
-                    try:  # back where it started: whoever stopped it does not want the drop
-                        self._mouse(kind, *pts[0], btn, count, held)
-                    except Exception:
-                        pass
-            try:
-                cli.call("Input.setInterceptDrags", {"enabled": False}, session_id=sid, timeout=3)
-            except Exception:
-                pass
+                # outside the page: neither the drop nor, as at the start point, a click on what was held
+                out = {"x": -10, "y": -10}
+                end("Input.dispatchMouseEvent", type="mouseMoved", button=btn, buttons=mask, **out)
+                try:
+                    cli.pump(0.15)  # the news that an HTML5 drag started can come after the answer to the move
+                except Exception:
+                    pass
+                if dropped:  # an HTML5 drag goes on, and takes every later click, until it is dropped or cancelled
+                    end("Input.dispatchDragEvent", type="dragCancel", data=dropped[0], **out)
+                end("Input.dispatchMouseEvent", type="mouseReleased", button=btn, buttons=0, clickCount=1, **out)
+            end("Input.setInterceptDrags", enabled=False)
+            cli.on_event, cli.stop = prev, stop
 
     @_acting
     def wheel(self, clicks, x=None, y=None):
@@ -2494,7 +2503,17 @@ class CDPDesk:
                 self._press(*self._point(rec))
             except Covered:
                 cli.call("DOM.focus", {"backendNodeId": rec["backend_id"]}, session_id=sid, timeout=3)
-        if not self._clip_write(str(text), sid):
+        text = str(text)
+        if replace and not text:
+            try:
+                self._keys("ctrl+a")
+                self._keys("delete")
+            except Interrupted as e:
+                if not e.sent:
+                    raise
+                return self._answered()
+            return
+        if not self._clip_write(text, sid):
             raise RuntimeError("could not write the browser's clipboard (page blocks it): use type()")
         if replace:
             try:
@@ -2689,9 +2708,9 @@ class CDPDesk:
         lines, box = self._ocr_lines(region, pixel)
         return vision.format_ocr(lines, box[:2])
 
-    def find_text(self, text, region=None, pixel=False):
+    def find_text(self, text, region=None, pixel=False, label=None):
         lines, box = self._ocr_lines(region, pixel)
-        return vision.match_ocr_text(lines, text, box[:2])
+        return vision.match_ocr_text(lines, text, box[:2], label)
 
     def site(self):
         """Host of the attached tab (memory notes key)."""

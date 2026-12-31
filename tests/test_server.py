@@ -483,7 +483,7 @@ def test_click_text_passes_resolved_hwnd_to_click_at(monkeypatch):
         **{m: (lambda *a, **k: None) for m in server.DESK_HELPERS},
     )
     monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})
-    monkeypatch.setattr(server.vision, "find_text", lambda text, region=None, hwnd=None: (120, 240) if hwnd == 777 else None)
+    monkeypatch.setattr(server.vision, "find_text", lambda text, region=None, hwnd=None, **k: (120, 240) if hwnd == 777 else None)
     monkeypatch.setattr(server.inputs, "click_at", lambda x, y, btn="left", count=1, **kw: clicked.append((x, y, btn, count, kw)))
     ns = server._namespace(d, None)
     assert ns["click_text"]("Buscar") == (120, 240)

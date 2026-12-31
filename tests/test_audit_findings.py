@@ -187,7 +187,7 @@ def test_wheel_takes_a_large_value_as_pixels(monkeypatch, desk):
     assert got == [-3, 8, -3, 40]
 
 
-def test_a_drag_that_is_stopped_goes_back_instead_of_dropping(u32, monkeypatch):
+def test_a_drag_that_is_stopped_ends_outside_the_window(u32, monkeypatch):
     left = [3]
 
     def stop():
@@ -198,13 +198,14 @@ def test_a_drag_that_is_stopped_goes_back_instead_of_dropping(u32, monkeypatch):
     monkeypatch.setattr(inputs, "vmove", lambda *a, **k: None)
     with pytest.raises(server.Killed):
         inputs.vdrag([(5, 5), (500, 500)], hwnd=H)
-    assert u32.sent[-2:] == [(0x0200, 1, (5, 5)), (0x0202, 0, (5, 5))]
+    out = 0xFFF6FFF6                                             # (-10, -10): neither a drop nor a click on what was held
+    assert u32.sent[-2:] == [(0x0200, 1, out), (0x0202, 0, out)]
     monkeypatch.setattr(inputs, "check", None)
     inputs.vdrag([(5, 5), (500, 500)], hwnd=H)
     assert u32.sent[-1] == (0x0202, 0, (500, 500))               # one that ends does drop
 
 
-def test_a_stopped_drag_in_the_browser_goes_back_too():
+def test_a_stopped_drag_in_the_browser_ends_outside_the_page():
     c, _ = _clickable_desk([_tab_node(7, "button", "Next")], {})
     left = [3]
 
@@ -212,10 +213,35 @@ def test_a_stopped_drag_in_the_browser_goes_back_too():
         left[0] -= 1
         if left[0] < 0:
             raise server.Killed("stopped")
-    c.stop = stop
+    c.stop = c.cli.stop = stop
+    c.cli.handlers["Input.dispatchMouseEvent"] = lambda p, s: c.cli.stop() or {}  # the real one asks while it waits
     with pytest.raises(server.Killed):
         c.drag([(5, 5), (500, 500)])
-    assert c.cli.mouse("mouseReleased") == [(5, 5)]
+    assert c.cli.stop is stop and c.cli.sent("Input.setInterceptDrags")[-1][0] == {"enabled": False}
+    assert c.cli.mouse("mouseReleased") == [(-10, -10)]
+
+
+def test_a_stopped_html5_drag_is_cancelled():
+    """It goes on until it is dropped or cancelled, and the page took no other click meanwhile."""
+    c, _ = _clickable_desk([_tab_node(7, "button", "Next")], {})
+    moves = []
+
+    def mouse(p, s):
+        if p["type"] == "mouseMoved" and p["buttons"]:
+            moves.append(1)
+            if len(moves) == 3:                                  # as late as the first move after the stop
+                c.cli.on_event({"method": "Input.dragIntercepted", "params": {"data": {"items": []}}})
+        return {}
+    c.cli.handlers["Input.dispatchMouseEvent"] = mouse
+
+    def stop():
+        if len(moves) == 2:
+            raise server.Killed("stopped")
+    c.stop = c.cli.stop = stop
+    with pytest.raises(server.Killed):
+        c.drag([(5, 5), (500, 500)])
+    assert [p["type"] for p, _ in c.cli.sent("Input.dispatchDragEvent")] == ["dragCancel"]
+    assert c.cli.mouse("mouseReleased") == [(-10, -10)] and c.cli.on_event is None
 
 
 # ---------- what needs the user's yes ----------
@@ -239,16 +265,19 @@ def test_action_that_clicks_in_a_browser_asks_too(desk, monkeypatch):
 
 
 def test_click_text_asks_before_a_risky_word(desk, monkeypatch):
-    monkeypatch.setattr(vision, "find_text", lambda *a, **k: (50, 10))
-    monkeypatch.setattr(inputs, "click_at", lambda *a, **k: desk.did.append("click_at"))
+    w = lambda text, x0, x1: (text, (x0, 0, x1, 20))
+    row = [w("Cancelar", 0, 80), w("Eliminar", 200, 280), w("Delete", 400, 460), w("account", 468, 540)]
+    monkeypatch.setattr(vision, "_ocr_raw", lambda *a, **k: ([(" ".join(t for t, _ in row), row)], (0, 0)))
+    monkeypatch.setattr(inputs, "click_at", lambda *a, **k: desk.did.append(a[0]))
     ns = _ns(monkeypatch, desk)
-    with pytest.raises(uia.GuardBlocked):
-        ns["click_text"]("Eliminar")
+    for text in ("Eliminar", "Elimin", "account"):               # the whole label counts, not only the words given
+        with pytest.raises(uia.GuardBlocked):
+            ns["click_text"](text)
     assert desk.did == []
-    ns["click_text"]("Abrir")
+    ns["click_text"]("Cancelar")                                 # the button beside it is another label
     desk.confirmed = True
-    ns["click_text"]("Eliminar")
-    assert desk.did == ["click_at", "click_at"]
+    ns["click_text"]("Elimin")
+    assert desk.did == [40, 240]
 
 
 def _chat(desk, monkeypatch):
@@ -273,6 +302,34 @@ def test_a_line_break_in_a_chat_app_asks_like_enter(desk, monkeypatch):
 def test_a_line_break_in_any_other_app_does_not_ask(desk):
     desk.type("a\nb")
     assert desk.did == [("text", "a\nb")]
+
+
+def test_a_lone_carriage_return_does_not_send_a_chat_message(desk, monkeypatch):
+    """Chromium apps get short text key by key: a \\r in it became an Enter that nobody asked about."""
+    assert uia.Desk._needs_paste("hola\rmundo")
+    _chat(desk, monkeypatch)
+    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    desk._is_drop_down = lambda rec: False
+    desk._require_focus = lambda *a, **k: None
+    desk._write_checked = lambda rec, h, value, write: write()
+    desk.paste = lambda text, **k: desk.did.append(("paste", text))
+    desk.set_value(2, "a\rb")
+    assert desk.did == [("paste", "a\rb")]
+
+
+def test_enter_given_as_a_character_asks_too(desk, monkeypatch):
+    assert uia.presses_enter("\r") and uia.presses_enter("ctrl+\n") and not uia.presses_enter("ctrl+")
+
+
+def test_the_guard_looks_at_the_window_that_gets_the_key(desk, monkeypatch):
+    """A closed window's handle is ignored: the key goes to the target instead."""
+    _chat(desk, monkeypatch)
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda x=None, y=None, hwnd=None: H)
+    monkeypatch.setattr(uia, "_title", lambda h: "Telegram" if h == H else "")
+    monkeypatch.setattr(uia, "_exe", lambda pid: "")
+    monkeypatch.setattr(inputs, "vkey", lambda spec, times=1, hwnd=None, activate=True: None)
+    with pytest.raises(uia.GuardBlocked):
+        _ns(monkeypatch, desk)["vkey"]("enter", hwnd=99999)
 
 
 def test_enter_with_spaces_in_the_shortcut_asks_too(desk, monkeypatch):
@@ -369,6 +426,33 @@ def test_a_script_on_the_path_runs_but_not_with_shell_syntax(monkeypatch, tmp_pa
     assert len(opened) == 1
 
 
+def test_a_script_with_shell_syntax_is_refused_before_windows_gets_the_line(monkeypatch, tmp_path):
+    """Windows hands a .cmd to cmd.exe, which reads the & of its arguments, whoever starts it."""
+    tool = tmp_path / "build it.cmd"
+    tool.write_text("@echo off\n")
+    asked = []
+    wmi = SimpleNamespace(GetObject=lambda *a: asked.append(a) or pytest.fail("WMI got the line"))
+    monkeypatch.setitem(sys.modules, "win32com", SimpleNamespace(client=wmi))
+    monkeypatch.setitem(sys.modules, "win32com.client", wmi)
+    for line in (f'"{tool}" . & del a.txt', f"{tool} . & del a.txt"):
+        with pytest.raises(uia.GuardBlocked):
+            uia.Desk._spawn(line)
+    assert asked == []
+
+
+def test_a_shell_in_a_folder_with_spaces_asks_too(desk, tmp_path):
+    folder = tmp_path / "Program Files" / "7"
+    folder.mkdir(parents=True)
+    (folder / "pwsh.exe").write_bytes(b"")
+    (folder / "app.exe").write_bytes(b"")
+    desk._spawn = lambda *a, **k: pytest.fail("it was launched")
+    for line in (f"{folder}\\pwsh.exe -c 1", f"{folder}\\pwsh -c 1"):
+        with pytest.raises(uia.GuardBlocked):
+            desk.app(line, timeout=0)
+    assert uia.split_program(f"{folder}\\app.exe  C:\\cmd x") == (f"{folder}\\app.exe", "C:\\cmd x")
+    assert not uia.runs_commands(f"{folder}\\app.exe C:\\cmd x")
+
+
 def test_a_program_that_needs_an_admin_still_asks_the_user(monkeypatch, tmp_path):
     import subprocess
     tool = tmp_path / "setup.exe"
@@ -439,6 +523,54 @@ def test_a_region_that_shows_a_denied_window_is_refused(desk, monkeypatch):
     _screen_of(monkeypatch, [(6, "Editor", (0, 0, 490, 1080)), vault])
     with pytest.raises(PermissionError):
         desk.deny_region((0, 0, 1920, 1080))                     # all but a strip
+
+
+def test_the_invisible_border_of_a_maximized_window_does_not_count(desk, monkeypatch):
+    """GetWindowRect of a maximized window reaches 8 px into the next monitor, where nothing of it is seen."""
+    desk.deny = ["keepass"]
+    _screen_of(monkeypatch, [(5, "Base - KeePass", (0, 0, 1920, 1040)), (6, "Escritorio", (0, 0, 3840, 1080))])
+    real = uia._u32.GetWindowRect
+    monkeypatch.setattr(uia, "_frame_rect", lambda h, r: real(h, ctypes.byref(r)))
+    monkeypatch.setattr(uia._u32, "GetWindowRect", lambda h, p: (real(h, p), setattr(p._obj, "right", 1928))[0], raising=False)
+    desk.deny_region((1920, 0, 3840, 1080))
+    with pytest.raises(PermissionError):
+        desk.deny_region((1900, 0, 3840, 1080))
+
+
+def test_a_denied_window_is_not_read_by_its_handle(monkeypatch):
+    def refuse(h):
+        raise PermissionError("denylist")
+    monkeypatch.setattr(vision, "deny_window", refuse)
+    monkeypatch.setattr(vision, "ensure_window", lambda h: pytest.fail("it was touched"))
+    for look in (lambda: vision.ocr(hwnd=5), lambda: vision.make_shot(None, hwnd=5)):
+        with pytest.raises(PermissionError):
+            look()
+
+
+def test_real_keys_and_buttons_do_not_reach_a_denied_window(monkeypatch):
+    def refuse(h):
+        if h == 5:
+            raise PermissionError("denylist")
+    sent = []
+    under = [5]
+    monkeypatch.setattr(inputs, "deny", refuse)
+    monkeypatch.setattr(inputs, "real_input_block", lambda: None)
+    monkeypatch.setattr(inputs, "touch", lambda: None)
+    monkeypatch.setattr(inputs, "_mark_action", lambda: None)
+    monkeypatch.setattr(inputs, "_cursor", lambda: (1, 1))
+    monkeypatch.setattr(inputs, "_raw", lambda *a: sent.append(len(a)))
+    monkeypatch.setattr(inputs, "_u32", SimpleNamespace(WindowFromPoint=lambda p: under[0], GetForegroundWindow=lambda: under[0]))
+    down, up = inputs.key_input(0x1E), inputs.key_input(0x1E, up=True)
+    press, release = (inputs.mouse_input(flags=f) for f in inputs.BTN["left"][:2])
+    for i in (down, press, inputs.mouse_input(flags=0x0800, data=120)):
+        with pytest.raises(PermissionError):
+            inputs.send(i)
+    assert sent == []
+    for i in (up, release, inputs.mouse_input(5, 5, 0x0001)):     # letting go, and moving, always work
+        inputs.send(i)
+    under[0] = 6
+    inputs.send(down)
+    assert sent == [1, 1, 1, 1]
 
 
 def test_every_capture_of_the_screen_asks_first(monkeypatch):
@@ -517,6 +649,22 @@ def test_scroll_never_presses_what_is_in_the_middle(desk, monkeypatch):
     assert desk.did == []
 
 
+def test_scroll_is_not_refused_for_what_an_inactive_tab_holds(desk, monkeypatch):
+    pane = _nd("pane", "Texto", (0, 80, 400, 400))
+    front = _nd("document", "Activa", (0, 80, 400, 400), focused=True)
+    front["children"] = [pane]
+    link = _nd("hyperlink", "Oculto", (0, 80, 400, 400))
+    back = _nd("document", "Otra", (0, 80, 400, 400))
+    back["children"] = [link]
+    win = _nd("window", "Activa - Brave", (0, 0, 400, 400))
+    win["children"] = [back, front]
+    _covered_browser(desk, monkeypatch, [win, back, link, front, pane])
+    desk.recs[9] = pane
+    monkeypatch.setattr(uia, "_active_doc", lambda tree: front)
+    desk.scroll(9, "down")
+    assert desk.did == [("click", 200, 240), ("key", "pgdn")]
+
+
 def test_back_and_reload_are_the_browsers_and_not_the_pages(desk, monkeypatch):
     page_back = _nd("button", "Back", (300, 300, 360, 330))
     doc = _nd("document", "Wizard", (0, 80, 800, 600))
@@ -550,8 +698,10 @@ def test_paste_replaces_in_the_headless_browser(desk, monkeypatch):
     c._point = lambda rec: (5, 5)
     c._press = lambda *a, **k: None
     c.paste("x", ids[8], replace=True)
-    keys = [k for t, k in _keys_sent(c) if t != "keyUp" and k in ("a", "v")]
-    assert keys == ["a", "v"]
+    down = lambda: [k for t, k in _keys_sent(c) if t != "keyUp" and k != "Control"]
+    assert down() == ["a", "v"]
+    c.paste("", ids[8], replace=True)                            # pasting nothing would leave the old text
+    assert down()[2:] == ["a", "Delete"]
 
 
 @pytest.mark.parametrize("act", [lambda c: c.type("x", role="edit"), lambda c: c.paste("x", role="edit"),
@@ -599,6 +749,21 @@ def test_a_clipboard_too_big_to_keep_is_not_wiped(monkeypatch):
         assert not clip.emptied
 
 
+def test_a_big_copy_the_user_makes_during_a_paste_is_not_overwritten(monkeypatch):
+    def too_big():
+        raise uia.ClipboardTooBig("clipboard")
+    monkeypatch.setattr(uia, "_clip_foreign", lambda ours, h=0: True)
+    monkeypatch.setattr(uia, "_clip_save", too_big)
+    with pytest.raises(uia.ClipboardTooBig):                     # the caller stops before it writes again
+        uia._clip_keep([(8, b"before")], {"ours"})
+
+
+def test_sh_runs_scripts_that_must_start_with_their_own_first_line(desk):
+    desk.confirmed = True
+    assert desk.sh("using namespace System.IO\n[Path]::GetFileName('C:/a/b.txt')") == "b.txt"
+    assert desk.sh("# a note\nparam($x = 5)\n$x + 1") == "6"
+
+
 def test_sh_reads_any_character(desk):
     desk.confirmed = True
     assert desk.sh("[char]0xFC + 'ñ—' + [char]0x4E2D") == "üñ—中"
@@ -609,7 +774,8 @@ def test_sh_reads_any_character(desk):
 def test_show_marks_the_ids_of_a_desktop_window(desk, monkeypatch):
     got = []
     desk.reg = SimpleNamespace(current={H: {4, 5}}, rec={4: _nd("button", "Ok"), 5: _nd("text", "x")})
-    desk.observe = lambda target=None, mode="tree": {"hwnd": H, "text": "", "canvas": False}
+    desk._snap = lambda w: ([], [])
+    desk.observe = lambda *a, **k: pytest.fail("observe() would hide what the last action changed from the report")
     shot = SimpleNamespace(id=1, size=(1, 1), box=(0, 0, 1, 1))
     monkeypatch.setattr(vision, "make_shot", lambda region, edge, grid, items=None, hwnd=None:
                         (got.append(items), (shot, b""))[1])
