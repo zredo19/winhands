@@ -556,7 +556,7 @@ def test_scroll_without_an_element_scrolls_the_page_and_never_clicks(desk, monke
     monkeypatch.setattr(inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(inputs, "vclick_at", lambda *a, **k: pytest.fail("clicked the page"))
     done = []
-    pat = SimpleNamespace(VerticallyScrollable=True, Scroll=lambda *a: done.append(a))
+    pat = SimpleNamespace(VerticallyScrollable=True, Scroll=lambda *a, waitTime: done.append(a))
     doc = _node(5, "Pagina", "document", (0, 90, 1200, 800), scrollable=True)
     desk._checked = lambda i, **k: ({**desk.reg.rec[i], "hwnd": 10}, {"rect": (0, 0, 1200, 800)})
     desk._live = lambda rec: {}
