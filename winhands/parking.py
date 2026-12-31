@@ -330,6 +330,8 @@ class OcclusionKeeper:
             t.join(1.5)
 
 
+# ---------- dialogs of parked windows: keep them off the user's screen ----------
+
 class DialogParker:
     """Windows puts every new dialog on a visible monitor, so a dialog opened by a parked window (Guardar como,
     a message box) pops up on the user's screen. While there are parked windows, an out-of-context WinEvent hook
@@ -526,6 +528,8 @@ def _sane_placement(wp):
     wp.rcNorm = ctypes.wintypes.RECT(x, y, x + w, y + h)
     return wp
 
+
+# ---------- ghost journal: windows a killed winhands left off-screen get their place back ----------
 
 def _ghost_file(pid=None):
     return winapi._GHOST_DIR / f"ghosts-{pid or os.getpid()}.json"

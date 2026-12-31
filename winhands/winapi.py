@@ -2,6 +2,7 @@
 import ctypes, ctypes.wintypes, os, pathlib, sys, time
 
 from . import common, inputs, watchdog
+
 _W = ctypes.wintypes
 _ENUM_PROC = ctypes.WINFUNCTYPE(ctypes.c_bool, _W.HWND, _W.LPARAM)
 
@@ -270,7 +271,7 @@ _mu.PeekMessageW.argtypes = (ctypes.POINTER(_W.MSG), _W.HWND, _W.UINT, _W.UINT, 
 _mu.PeekMessageW.restype = _W.BOOL
 
 
-# ---------- dialogs of parked windows: keep them off the user's screen ----------
+# ---------- what the hooks and the hidden windows of winhands need ----------
 
 _WINEVENTPROC = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_long,
                                    ctypes.c_long, ctypes.c_uint, ctypes.c_uint)
@@ -665,7 +666,7 @@ def _mouse_on(h):
     return bool(p and _u32.GetWindowRect(h, ctypes.byref(r)) and r.left <= p[0] < r.right and r.top <= p[1] < r.bottom)
 
 
-# ---------- ghost journal: windows a killed winhands left off-screen get their place back ----------
+# ---------- other winhands processes ----------
 
 _GHOST_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home()) / "winhands"
 

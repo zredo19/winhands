@@ -1,6 +1,6 @@
 """The window tree as data: prune, collapse, name, match, compare and print it, and compare the text of fields.
 
-Nothing here touches Windows: uia.py reads the live tree and acts on it."""
+Nothing here touches Windows: desk_tree.py reads the live tree and Desk (uia.py) acts on it."""
 import difflib, re, unicodedata
 
 MAX_NAME = 60

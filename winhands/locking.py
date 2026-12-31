@@ -4,9 +4,6 @@ import atexit, json, os, pathlib, threading, time, weakref
 from . import common, winapi
 from .tree import _clip
 
-
-# ---------- cross-process multi-agent window coordination ----------
-
 LOCK_TIMEOUT = float(os.environ.get("WINHANDS_LOCK_TIMEOUT", "15"))
 CLAIM_TTL = float(os.environ.get("WINHANDS_CLAIM_TTL", "35"))
 

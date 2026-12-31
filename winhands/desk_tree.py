@@ -6,7 +6,6 @@ from .tree import (CONTAINERS, _clip, _fold, _needs_wake, _prune_list, _top_docs
                    collapse_lists, diff, flatten, is_exact, is_loose, loose_hits, node_line, render, role_name,
                    similar_nodes, stale_reason, trim_browser_chrome)
 
-
 SHOW_LINES = int(os.environ.get("WINHANDS_SHOW_LINES", "180"))
 FIND_LINES = 100  # lines find() prints
 
@@ -29,7 +28,6 @@ class TreeMixin:
                         out.append(p)
         return out
 
-    # --- snapshot ---
     @staticmethod
     def _v(e, pid, default):
         try:

@@ -83,8 +83,7 @@ def runs_commands(cmd):
     return bool(rest) and re.sub(r"\.(exe|com)$", "", re.split(r"[\\/]", exe)[-1].lower()) in SHELLS
 
 
-# ---------- live desktop ----------
-
+# UI Automation property ids
 P_RID, P_RECT, P_TYPE, P_NAME, P_FOCUS, P_ENABLED = 30000, 30001, 30003, 30005, 30008, 30010
 P_INVOKE, P_EXPAND_OK, P_SCROLL_OK, P_SEL_OK, P_TOGGLE_OK, P_VALUE_OK, P_LEGACY_OK = 30031, 30028, 30034, 30036, 30041, 30043, 30090
 P_VALUE, P_READONLY, P_EXPAND, P_SELECTED, P_TOGGLE = 30045, 30046, 30070, 30079, 30086

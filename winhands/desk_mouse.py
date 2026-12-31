@@ -227,7 +227,6 @@ class MouseMixin:
                 raise common.StaleTarget(f"id {i} {why}; observe again")
         return inputs.in_user_pause(f"click {rec['name']!r}", act, again)
 
-    # --- actions (REPL helpers) ---
     def click(self, id=None, name=None, role=None, button="left", double=False, real=False):
         """Act on an element in background via UIA patterns (Win32/WPF) or the agent's own virtual mouse cursor
         (Chromium/web — zero focus steal; real=True forces foreground + physical SendInput)."""

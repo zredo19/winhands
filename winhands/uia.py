@@ -1,5 +1,8 @@
 """UI Automation: Codex-style window trees, live (the tree as data is in tree.py).
 
+Desk is here with what every action needs: the target window, its locks and the guards. The desk_*.py files hold the
+rest of its methods, one file per job, and use the ones here through `self`.
+
 One BuildUpdatedCache call fetches the whole window subtree (TreeScope=Subtree, filtered to
 the control view and on-screen elements); pure functions prune, collapse and render it.
 Element ids are bound to the latest snapshot of their window: acting on an id re-reads the
