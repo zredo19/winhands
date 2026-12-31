@@ -517,7 +517,7 @@ class TextMixin:
         stealing focus, saving and restoring all clipboard formats."""
         self.stop()
         self.acted = True
-        h, rec, live = hwnd, None, None
+        h, rec, live, clicked = hwnd, None, None, None
         if id is not None or name is not None or role is not None:
             rec, live = self._checked(self._id(id, name, role))
             h = rec["hwnd"]
@@ -532,6 +532,7 @@ class TextMixin:
                         return
                 else:
                     inputs.vclick_at(cx, cy, hwnd=h)
+                    clicked = (cx, cy)
                     time.sleep(0.04)
             else:
                 self._front(self._top_of(rec))
@@ -546,7 +547,8 @@ class TextMixin:
             rec, live = _retry_rec
         self._reset_wake(h)
         is_chr = winapi._class_name(h).startswith("Chrome_WidgetWin_") if inputs.virtual else False
-        edit = inputs.plain_edit_at(h) if inputs.virtual and not is_chr else 0
+        edit = ((inputs.plain_edit_at(h, clicked) if clicked else inputs.plain_edit_at(h))
+                if inputs.virtual and not is_chr else 0)
         if edit:
             inputs.edit_insert(edit, str(text), replace)
             return
@@ -635,10 +637,15 @@ class TextMixin:
                 if twice:  # the read can be of the first Ctrl+V, only late: the second one comes after it, in a field
                     time.sleep(TWICE_SETTLE)  # that was emptied again, and must not find the user's old clipboard
             finally:
-                try:
-                    clipboard._clip_give_back(prev, {str(text)}, h)
-                except Exception:
-                    pass
+                end_back = time.monotonic() + 2.0
+                for attempt in range(100):
+                    try:
+                        clipboard._clip_give_back(prev, {str(text)}, h)
+                        break
+                    except Exception:
+                        if attempt == 99 or time.monotonic() >= end_back:
+                            break
+                        time.sleep(0.02)
 
     _is_address_bar = staticmethod(is_address_bar)
 

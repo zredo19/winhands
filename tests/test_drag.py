@@ -151,16 +151,21 @@ def test_a_stop_during_the_clean_up_of_a_drag_does_not_leave_the_button_down(mon
     assert u.sent[-1][0] == 0x0202 and not u.held and not u.attached
 
 
-def _real(monkeypatch, stop_at, held=(), fronts=(1, 1)):
+def _real(monkeypatch, stop_at, held=(), fronts=(1, 1), ole=True, under=0, parents=None):
     did, left = [], [stop_at]
+    parents = parents or {}
 
     def sleep(s):
         if left[0] is not None:
             left[0] -= 1
             if left[0] < 0:
                 raise Stopped
-    monkeypatch.setattr(inputs, "_u32", type("U", (), {"WindowFromPoint": lambda s, p: 0,
-                                                       "GetAsyncKeyState": lambda s, vk: 0x8000 if vk in held else 0})())
+    monkeypatch.setattr(inputs, "_u32", type("U", (), {
+        "WindowFromPoint": lambda s, p: under,
+        "GetAncestor": lambda s, h, kind: parents.get(h, h),
+        "GetAsyncKeyState": lambda s, vk: 0x8000 if vk in held else 0,
+    })())
+    monkeypatch.setattr(inputs, "_ole_drag", lambda h: ole)
     front = iter(fronts)
     monkeypatch.setattr(inputs, "_foreground", lambda: next(front))
     monkeypatch.setattr(inputs, "sleep", sleep)
@@ -207,6 +212,66 @@ def test_the_keys_of_the_kill_switch_are_let_go_before_escape(monkeypatch):
     with pytest.raises(Stopped):
         inputs.drag([(0, 0), (400, 300)], real=True)
     assert did[-5:] == ["ctrl up", "alt up", "esc", "esc up", "up"]
+
+
+def test_real_drag_uses_root_window_under_start_point(monkeypatch):
+    """Before mouse_down finishes activating the target, foreground can still be the old window."""
+    did = _real(monkeypatch, 5, under=101, parents={101: 100, 102: 100, 200: 200}, fronts=(102,))
+    with pytest.raises(Stopped):
+        inputs.drag([(0, 0), (400, 300)], real=True)
+    assert did[-3:] == ["esc", "esc up", "up"]
+    did = _real(monkeypatch, 5, under=101, parents={101: 100, 102: 100, 200: 200}, fronts=(200,))
+    with pytest.raises(Stopped):
+        inputs.drag([(0, 0), (400, 300)], real=True)
+    assert "esc" not in did and did[-1] == "up"
+
+
+def test_escape_drag_does_not_press_escape_without_ole_drag(monkeypatch):
+    """On a slider or text selection, Escape could close a dialog of the user's."""
+    did = _real(monkeypatch, 5, ole=False)
+    with pytest.raises(Stopped):
+        inputs.drag([(0, 0), (400, 300)], real=True)
+    assert "esc" not in did and did[-1] == "up"
+
+
+def test_watch_marks_watched_only_after_thread_starts(monkeypatch):
+    d = inputs._Drag(CARD, WIN, "left", 0x0202, 1, [True])
+
+    class FailingThread:
+        def __init__(self, **kw):
+            pass
+
+        def start(self):
+            assert not d.watched and d.held[0]
+            raise Stopped
+    monkeypatch.setattr(inputs.threading, "Thread", FailingThread)
+    with pytest.raises(Stopped):
+        d.watch()
+    assert not d.watched and d.held[0]
+
+
+def test_button_held_refuses_when_user_holds_button_in_same_browser(monkeypatch):
+    u = _app(monkeypatch)
+    u.GetAsyncKeyState = lambda vk: 0x8000 if vk == 0x01 else 0
+    monkeypatch.setattr(inputs, "_beside_front", lambda root, fg=None: True)
+    monkeypatch.setattr(inputs.time, "sleep", lambda s: None)
+    now = [0.0]
+    monkeypatch.setattr(inputs.time, "monotonic", lambda: now.__setitem__(0, now[0] + 0.2) or now[0])
+    with pytest.raises(inputs.UserInFront, match="holding the left mouse button"):
+        with inputs._button_held(CARD, "left"):
+            pytest.fail("entered drag while user held button")
+    assert not u.attached and not u.held
+
+
+def test_button_held_keeps_button_down_if_user_is_holding_it_at_exit(monkeypatch):
+    u = _app(monkeypatch)
+    user_down = [False]
+    u.GetAsyncKeyState = lambda vk: 0x8000 if (vk == 0x01 and user_down[0]) else 0
+    monkeypatch.setattr(inputs, "_beside_front", lambda root, fg=None: False)
+    with inputs._button_held(CARD, "left"):
+        assert u.held
+        user_down[0] = True
+    assert u.held and not u.attached
 
 
 def test_a_stuck_app_keeps_the_button_down_until_its_drag_is_cancelled(monkeypatch):
@@ -261,16 +326,43 @@ def test_one_session_at_a_time_holds_the_button_of_a_thread(monkeypatch):
     assert turns == [WIN]
 
 
-def _edit(monkeypatch, style, answers=True):
-    sent = []
+def _edit(monkeypatch, style, answers=True, limit=30000, text="", sel=(0, 0), truncate=None):
+    sent, state = [], [text]
 
     class U:
         def GetWindowLongW(self, h, i):
             return style
 
-        def SendMessageTimeoutW(self, h, msg, wp, lp, *a):
-            sent.append((msg, ctypes.wstring_at(lp)) if msg == 0xC2 else (msg, wp, lp))
-            return int(answers)
+        def SendMessageTimeoutW(self, h, msg, wp, lp, fl, ms, res):
+            if not answers:
+                return 0
+            if msg == 0x00D5:
+                if res is not None:
+                    res._obj.value = limit
+                return 1
+            if msg == 0x000E:
+                if res is not None:
+                    res._obj.value = len(state[0].encode("utf-16-le")) // 2
+                return 1
+            if msg == 0x00B0:
+                ctypes.cast(wp, ctypes.POINTER(ctypes.wintypes.DWORD))[0] = sel[0]
+                ctypes.cast(lp, ctypes.POINTER(ctypes.wintypes.DWORD))[0] = sel[1]
+                return 1
+            if msg == 0x00B1:
+                sent.append((msg, wp, lp))
+                state[0] = "" if (wp, lp) == (0, -1) else state[0]
+                return 1
+            if msg == 0x00C2:
+                val = ctypes.wstring_at(lp)
+                sent.append((msg, val))
+                if truncate is not None:
+                    val = val[:truncate]
+                elif limit:
+                    val = val[:max(0, limit - len(state[0]))]
+                state[0] = state[0] + val
+                return 1
+            sent.append((msg, wp, lp))
+            return 1
 
         def __getattr__(self, name):
             return lambda *a: 1
@@ -285,9 +377,64 @@ def test_text_goes_into_a_classic_edit_without_the_clipboard(monkeypatch):
     assert sent == [(0xB1, 0, -1), (0xC2, "a\r\nb")]
 
 
-@pytest.mark.parametrize("style, text", [(0x0804, "a"), (0, "a\nb")])
-def test_a_read_only_or_one_line_edit_is_not_written(monkeypatch, style, text):
-    sent = _edit(monkeypatch, style)
+def test_multiline_text_goes_into_a_one_line_classic_edit(monkeypatch):
+    sent = _edit(monkeypatch, 0)
+    inputs.edit_insert(5, "a\nb", replace=True)
+    assert sent == [(0xB1, 0, -1), (0xC2, "a\r\nb")]
+
+
+def test_a_read_only_edit_is_not_written(monkeypatch):
+    sent = _edit(monkeypatch, 0x0804)
     with pytest.raises(inputs.InputNotDelivered, match="nothing was written"):
-        inputs.edit_insert(5, text, replace=True)
+        inputs.edit_insert(5, "a", replace=True)
     assert sent == []
+
+
+def test_edit_insert_checks_limit_before_and_length_after(monkeypatch):
+    sent = _edit(monkeypatch, 4, limit=5)
+    with pytest.raises(inputs.InputNotDelivered, match="limit 5"):
+        inputs.edit_insert(5, "123456", replace=True)
+    assert sent == []
+
+    sent = _edit(monkeypatch, 4, limit=5, text="abc", sel=(0, 0))
+    with pytest.raises(inputs.InputNotDelivered, match="limit 5"):
+        inputs.edit_insert(5, "def", replace=False)
+    assert sent == []
+
+    sent = _edit(monkeypatch, 4, limit=5, text="abcde", sel=(1, 4))
+    inputs.edit_insert(5, "xyz", replace=False)
+    assert sent == [(0xC2, "xyz")]
+
+    _edit(monkeypatch, 4, limit=100, truncate=3)
+    with pytest.raises(inputs.InputNotDelivered, match="kept 3 of 6"):
+        inputs.edit_insert(5, "abcdef", replace=True)
+
+
+@pytest.mark.parametrize("cls, ok", [
+    ("Edit", True), ("WindowsForms10.EDIT.app.0.1234", True), ("TEdit", True), ("TMemo", True),
+    ("TSynEdit", False), ("CustomEdit", False), ("RICHEDIT50W", False),
+])
+def test_only_classic_edit_classes_use_edit_insert_and_control_chars(monkeypatch, cls, ok):
+    sent = []
+    u = _app(monkeypatch)
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: WIN)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, *a: CARD)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: cls)
+    assert inputs.plain_edit_at(WIN) == (CARD if ok else 0)
+
+    u.SendMessageTimeoutW = lambda h, msg, wp, lp, *a: sent.append((msg, wp)) or 1
+    u.GetForegroundWindow = lambda: WIN
+    u.GetWindowThreadProcessId = lambda h, p: 99
+    monkeypatch.setattr(inputs, "_k32", type("K", (), {"GetCurrentThreadId": lambda s: 1})())
+    monkeypatch.setattr(inputs, "_vk_of", lambda k: (0x56, 0x2F))
+    inputs._vkey_at(WIN, "ctrl+v", 1, activate=False)
+    assert ((0x0102, 0x16) in sent) is ok
+
+
+def test_plain_edit_at_uses_focus_not_last_click_unless_point_given(monkeypatch):
+    monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: WIN)
+    monkeypatch.setattr(inputs, "_child_target", lambda h, x=None, y=None: 11 if (x, y) == (10, 10) else 22)
+    monkeypatch.setattr(inputs, "_class_name", lambda h: "Edit")
+    monkeypatch.setattr(inputs, "vpos", [(10, 10)])
+    assert inputs.plain_edit_at(WIN) == 22
+    assert inputs.plain_edit_at(WIN, (10, 10)) == 11

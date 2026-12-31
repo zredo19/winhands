@@ -213,3 +213,50 @@ def test_paste_into_a_classic_edit_does_not_use_the_clipboard(monkeypatch):
     d._reset_wake = lambda h=None: None
     d.paste("a\nb", hwnd=9, replace=True)
     assert got == [(77, "a\nb", True)]
+
+
+def test_paste_passes_point_only_when_it_just_clicked_the_field(monkeypatch):
+    calls, got = [], []
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, hwnd=None: None)
+    monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: 77)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Notepad")
+    monkeypatch.setattr(uia.inputs, "plain_edit_at", lambda *a: calls.append(a) or 77)
+    monkeypatch.setattr(uia.inputs, "edit_insert", lambda *a: got.append(a))
+    monkeypatch.setattr(uia.time, "sleep", lambda s: None)
+    d = _desk()
+    rec = {"hwnd": 9, "role": "edit", "name": "Note", "rect": (40, 50, 60, 70)}
+    d._id, d._checked = lambda *a: 1, lambda i: (rec, {"rect": rec["rect"]})
+    d.paste("no target", hwnd=9)
+    d.paste("with target", id=1)
+    assert calls == [(9,), (9, (50, 60))] and got == [(77, "no target", False), (77, "with target", False)]
+
+
+def test_clip_restore_retries_until_clipboard_opens(monkeypatch):
+    opens, written = iter([False, False, True]), []
+    now = [0.0]
+    monkeypatch.setattr(winhands.clipboard, "_open_clip", lambda: next(opens))
+    monkeypatch.setattr(winhands.clipboard, "_clip_put_bytes", lambda fmt, raw: written.append((fmt, raw)) or True)
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(EmptyClipboard=lambda: None, CloseClipboard=lambda: None))
+    monkeypatch.setattr(winhands.clipboard.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    monkeypatch.setattr(winhands.clipboard.time, "monotonic", lambda: now[0])
+    winhands.clipboard._clip_restore([(13, b"h\x00i\x00\x00\x00")])
+    assert written == [(13, b"h\x00i\x00\x00\x00")]
+
+    monkeypatch.setattr(winhands.clipboard, "_open_clip", lambda: False)
+    with pytest.raises(OSError, match="restore"):
+        winhands.clipboard._clip_restore([(13, b"h\x00i\x00\x00\x00")], wait=0.05)
+
+
+def test_paste_retries_give_back_on_transient_error(clip, monkeypatch):
+    tries = []
+
+    def give_back(prev, ours, h=0):
+        tries.append(1)
+        if len(tries) == 1:
+            raise OSError("busy")
+        clip.data = prev[1]
+    monkeypatch.setattr(winhands.clipboard, "_clip_give_back", give_back)
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: None)
+    _desk().paste("formula", hwnd=9)
+    assert len(tries) == 2 and clip.data == "de antes"

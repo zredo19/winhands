@@ -890,17 +890,27 @@ def _ole_drag(ch):
 
 
 @contextlib.contextmanager
-def _button_held(ch, btn):
+def _button_held(ch, btn, check_user=True):
     """The UI thread of ch sees the button down, as with a real mouse. Windows' own drag and drop looks at it, and not at
     the messages: it dropped at once, wherever the user's cursor was, what a background drag had just picked up."""
     vk = {"left": 0x01, "right": 0x02, "middle": 0x04}.get(btn, 0x01)
+    get_async = getattr(_u32, "GetAsyncKeyState", None)
+    if check_user and get_async and _beside_front(_root_of(ch)) and (get_async(vk) & 0x8000):
+        end_wait = time.monotonic() + 0.5
+        while (get_async(vk) & 0x8000) and time.monotonic() < end_wait:
+            if check:
+                check()
+            time.sleep(0.02)
+        if get_async(vk) & 0x8000:
+            raise UserInFront(f"the user is holding the {btn} mouse button in another window of this app: "
+                              "the drag was not started")
     me = other = 0
     release = [True]
 
     def hold(down):
         kb = (ctypes.c_ubyte * 256)()
         _u32.GetKeyboardState(kb)
-        kb[vk] = 0x80 if down else 0
+        kb[vk] = 0x80 if (down or (get_async and (get_async(vk) & 0x8000))) else 0
         _u32.SetKeyboardState(kb)
     attached = False
     try:
@@ -977,11 +987,10 @@ class _Drag:
         outside. Whoever asked for the drag does not wait for it."""
         if self.watched:
             return
-        self.watched, self.end, ready = True, None, threading.Event()
-        self.held[0] = False  # whoever started the drag leaves the button as it is
+        self.end, ready = None, threading.Event()
 
         def run():
-            with _button_held(self.ch, self.btn):
+            with _button_held(self.ch, self.btn, check_user=False):
                 ready.set()
                 try:
                     end = time.monotonic() + 600
@@ -990,6 +999,8 @@ class _Drag:
                 except Exception:
                     pass
         threading.Thread(target=run, daemon=True, name="winhands-drag").start()
+        self.watched = True
+        self.held[0] = False  # whoever started the drag leaves the button as it is
         ready.wait(2.0)
 
 
@@ -1139,6 +1150,13 @@ def _plain_edit(cls):
     return "edit" in cls.lower() and "rich" not in cls.lower()
 
 
+def _classic_edit(cls):
+    """Is it a Win32 Edit control itself (Edit, WindowsForms10.EDIT.*, TEdit, TMemo)? Other editors with 'edit' in
+    their class name (such as TSynEdit) ignore EM_REPLACESEL and control characters."""
+    low = cls.lower()
+    return low in ("edit", "tedit", "tmemo") or low.startswith("windowsforms10.edit.")
+
+
 def vkey(spec, times=1, hwnd=None, activate=True):
     """Send key or shortcut ('enter', 'ctrl+t', 'ctrl+w', 'pgdn', etc.) directly to the target window
     in the background via PostMessageW (+ AttachThreadInput/SetKeyboardState for modifiers)."""
@@ -1213,7 +1231,7 @@ def _vkey_at(h, spec, times, activate=True):
     get_anc = getattr(_u32, "GetAncestor", None)
     is_chr = _class_name(ch).startswith("Chrome_WidgetWin_")
     char = 0 if mod_vks else _char_of(main_k, vk)
-    if set(mod_vks) == {0x11, 0xA2} and vk in (0x41, 0x43, 0x56, 0x58, 0x5A) and _plain_edit(_class_name(ch)):
+    if set(mod_vks) == {0x11, 0xA2} and vk in (0x41, 0x43, 0x56, 0x58, 0x5A) and _classic_edit(_class_name(ch)):
         char = vk & 0x1F  # a classic Edit does Ctrl+A/C/V/X/Z at this character, not at the key
     if is_chr:
         _flush_posted(ch, repr(spec))
@@ -1310,11 +1328,18 @@ def _one_break(s):
     return s.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def plain_edit_at(hwnd):
-    """The classic Edit of window hwnd that takes the keys, or 0."""
+def _send_val(ch, msg, wp=0, lp=0):
+    res = ctypes.c_size_t(0)
+    ok = _u32.SendMessageTimeoutW(ch, msg, wp, lp, 0x0002, SYNC_WAIT_MS, ctypes.byref(res))
+    return res.value if ok else None
+
+
+def plain_edit_at(hwnd, point=None):
+    """The classic Edit of window hwnd that takes the keys, or 0. Uses `point` only when the caller just clicked there;
+    otherwise asks where the keyboard focus is (not the last virtual cursor position)."""
     h = _resolve_hwnd_at(hwnd=hwnd)
-    ch = _child_target(h, *(vpos[0] if vpos[0] else (None, None))) if h else 0
-    return ch if ch and _plain_edit(_class_name(ch)) else 0
+    ch = _child_target(h, *point) if (h and point) else (_child_target(h) if h else 0)
+    return ch if ch and _classic_edit(_class_name(ch)) else 0
 
 
 def edit_insert(ch, s, replace=False):
@@ -1325,16 +1350,37 @@ def edit_insert(ch, s, replace=False):
     s, style = _one_break(s), _u32.GetWindowLongW(ch, -16)
     if style & 0x0800:  # ES_READONLY: the message below would write in it
         raise InputNotDelivered("the field is read-only: nothing was written")
-    if "\n" in s and not style & 0x0004:  # ES_MULTILINE
-        raise InputNotDelivered("the field takes one line and the text has several: nothing was written")
     _mark_action()
-    buf = ctypes.create_unicode_buffer(s.replace("\n", "\r\n"))
+    ins = s.replace("\n", "\r\n")
+    ins_len = len(ins.encode("utf-16-le")) // 2
+    buf = ctypes.create_unicode_buffer(ins)
     with _ui_turn(ch):
+        limit = _send_val(ch, 0x00D5)  # EM_GETLIMITTEXT
+        if limit is None:
+            raise InputNotDelivered("the app is too busy: nothing was written")
+        if replace:
+            expected = ins_len
+        else:
+            before = _send_val(ch, 0x000E)  # WM_GETTEXTLENGTH
+            if before is None:
+                raise InputNotDelivered("the app is too busy: nothing was written")
+            start, end, sel_len = W.DWORD(0), W.DWORD(0), 0
+            if (_u32.SendMessageTimeoutW(ch, 0x00B0, ctypes.addressof(start), ctypes.addressof(end),
+                                         0x0002, SYNC_WAIT_MS, None) and end.value >= start.value):  # EM_GETSEL
+                sel_len = end.value - start.value
+            expected = max(0, before - sel_len) + ins_len
+        if ins_len and limit and expected > limit:
+            raise InputNotDelivered(f"the text is too long for the field (limit {limit}, would be {expected}): "
+                                    "nothing was written")
         if replace and not _u32.SendMessageTimeoutW(ch, 0x00B1, 0, -1, 0x0002, SYNC_WAIT_MS, None):  # EM_SETSEL: all
             raise InputNotDelivered("the app is too busy: nothing was written")
         if not _u32.SendMessageTimeoutW(ch, 0x00C2, 1, ctypes.addressof(buf), 0x0002, SYNC_WAIT_MS, None):  # EM_REPLACESEL
             raise InputNotDelivered(f"the app is too busy: the field did not confirm the text in {SYNC_WAIT_MS / 1000:g} s "
                                     "and may still take it; observe() and check the field before trying again")
+        after = _send_val(ch, 0x000E)  # WM_GETTEXTLENGTH
+        if after is not None and after < expected:
+            raise InputNotDelivered(f"the field kept {after} of {expected} characters: it may have a length limit "
+                                    "or reject part of the text; observe() and check the field")
 
 
 def _vtext_at(h, s):
@@ -1533,6 +1579,13 @@ def wheel(clicks, real=False, x=None, y=None):
     send(mouse_input(flags=0x0800, data=120 * clicks))
 
 
+def _root_of(h):
+    if not h:
+        return 0
+    get_anc = getattr(_u32, "GetAncestor", None)
+    return (get_anc(h, 2) or h) if get_anc else h
+
+
 def drag(path, btn="left", duration=0.3, max_step=8, real=False):
     """Press at path[0], move through every point (densified), release at the end. Uses the agent's
     virtual cursor by default (real=True forces physical SendInput)."""
@@ -1541,10 +1594,12 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
     pts = interpolate(path, max_step)
     _allow_point(*pts[0])
     _allow_point(*pts[-1])
+    under = _u32.WindowFromPoint(W.POINT(*pts[0]))
+    front = _root_of(under) if under else _root_of(_foreground())
     move(*pts[0], real=True)
     sleep(0.03)
     mouse_down(btn)
-    front, done = _foreground(), False
+    done = False
     try:
         dt = duration / max(1, len(pts) - 1)
         for p in pts[1:]:
@@ -1564,9 +1619,11 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
 
 
 def _escape_drag(front):
-    """A real drag is stopped: releasing drops what is held right there, half-way. Escape cancels it first, but only in
-    the window where it started: the user can have gone to another one."""
-    if _foreground() != front:
+    """A real drag is stopped: releasing drops what is held right there, half-way. Escape cancels it first, but only
+    while Windows' own drag and drop is going on in the window where it started: on a slider or a selection it could
+    close a dialog of the user's, and the user can have gone to another window."""
+    fg = _foreground()
+    if not fg or _root_of(fg) != _root_of(front) or not _ole_drag(fg):
         return
     for vk, name in ((0x11, "ctrl"), (0x12, "alt"), (0x10, "shift")):
         if _u32.GetAsyncKeyState(vk) & 0x8000:  # Ctrl+Alt+Q stopped it: with them Escape opens the Start menu

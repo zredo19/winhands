@@ -184,7 +184,7 @@ def _clip_save():
         winapi._mu.CloseClipboard()
 
 
-def _clip_restore(snap):
+def _clip_restore(snap, wait=2.0):
     """Restore a snapshot returned by _clip_save() atomically inside one OpenClipboard transaction."""
     if snap is None:
         return
@@ -192,8 +192,13 @@ def _clip_restore(snap):
         if snap[1] is not None:
             _clip_set(snap[1])
         return
-    if not _open_clip():
-        return
+    end = time.monotonic() + wait
+    for attempt in range(100):
+        if _open_clip():
+            break
+        if attempt == 99 or time.monotonic() >= end:
+            raise OSError("could not open Windows clipboard to restore it")
+        time.sleep(0.02)
     try:
         winapi._mu.EmptyClipboard()
         for fmt, raw in snap:
