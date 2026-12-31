@@ -260,3 +260,20 @@ def test_paste_retries_give_back_on_transient_error(clip, monkeypatch):
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: None)
     _desk().paste("formula", hwnd=9)
     assert len(tries) == 2 and clip.data == "de antes"
+
+
+def test_holds_all_restores_user_clipboard_even_when_first_copy_answers_late(clip, monkeypatch):
+    """Chrome answers a timed-out Ctrl+C with CRLF after copy() #1 returned; copy() #2 then sees it as prev."""
+    calls = []
+    monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: None)
+    d = _desk()
+
+    def copy(hwnd=None, _wait=0, _reply_wait=0.55):
+        calls.append(_wait)
+        if len(calls) == 1:
+            clip.data, clip.owner = "a\r\nb", 9  # late answer from first Ctrl+C after copy() #1 restored
+            return None
+        return clip.data  # copy() #2 reads the late CRLF text as prev and leaves it behind
+    d.copy = copy
+    assert d._holds_all(9, "a\nb") is True
+    assert clip.data == "de antes"

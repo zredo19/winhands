@@ -5900,6 +5900,10 @@ def test_clear_field_repeats_a_lost_ctrl_a_and_never_writes_over_old_text(monkey
 def test_long_text_is_compared_whole_not_only_the_first_500_characters(monkeypatch):
     import pytest
     keys = []
+    import contextlib
+    monkeypatch.setattr(winhands.clipboard, "_clip_lock", lambda **k: contextlib.nullcontext())
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: "prev")
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda s: None)
     d = _paged_field(monkeypatch, [""], keys.append)
     text = "Set(a; 1);\n" * 1000
     d._steady_front = lambda: True

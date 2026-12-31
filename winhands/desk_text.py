@@ -275,16 +275,38 @@ class TextMixin:
                                "the new one was not written, and the old one may have lost its last characters. The page "
                                "is busy or the field is read-only: check it and try again")
 
+    @staticmethod
+    def _give_back(prev, ours, h):
+        end_back = time.monotonic() + 2.0
+        for attempt in range(100):
+            try:
+                clipboard._clip_give_back(prev, ours, h)
+                return
+            except Exception:
+                if attempt == 99 or time.monotonic() >= end_back:
+                    return
+                time.sleep(0.02)
+
     def _holds_all(self, h, text):
         """Compare the whole text of the focused editor (the accessible value stops at 500 characters: old text left
         below went unseen). True / False / None when it does not let us copy. Leaves the cursor at the end."""
         want, seen = _squash(text), None
-        for wait in (0.10, 0.4, 0.9):  # a busy editor selects late: copying too early only gives one line
-            got = self.copy(hwnd=h, _wait=wait)
-            if got:
-                seen = _squash(got) == want
-                if seen:
-                    break
+        ours = {text, text.replace("\n", "\r\n")}
+        with clipboard._clip_lock(stop=self.stop):
+            prev = clipboard._clip_save()
+            try:
+                for wait in (0.10, 0.4, 0.9):  # a busy editor selects late: copying too early only gives one line
+                    try:
+                        got = self.copy(hwnd=h, _wait=wait, _reply_wait=1.5)
+                    except TypeError:
+                        got = self.copy(hwnd=h, _wait=wait)
+                    if got:
+                        ours.add(got)
+                        seen = _squash(got) == want
+                        if seen:
+                            break
+            finally:
+                self._give_back(prev, ours, h)
         inputs.vkey("ctrl+end", hwnd=h)  # never leave everything selected: the next key would replace it
         return seen
 
@@ -323,7 +345,7 @@ class TextMixin:
                            f"{_clip(text)!r} after 3 tries. The page may reformat what is typed: check the field "
                            "before saving")
 
-    def copy(self, id=None, name=None, role=None, hwnd=None, _wait=0.05):
+    def copy(self, id=None, name=None, role=None, hwnd=None, _wait=0.05, _reply_wait=0.55):
         """Read full text from a code editor, long field, or browser document (where UIA caps ValuePattern at
         500 chars or stores only the URL on document nodes) via background Ctrl+A + Ctrl+C, preserving all
         clipboard formats."""
@@ -449,7 +471,7 @@ class TextMixin:
                     inputs.press("ctrl+a")
                     time.sleep(0.05)
                     inputs.press("ctrl+c")
-                end = time.monotonic() + 0.55
+                end = time.monotonic() + _reply_wait
                 while time.monotonic() < end:
                     time.sleep(0.04)
                     got = clipboard._clip_get()
@@ -637,15 +659,7 @@ class TextMixin:
                 if twice:  # the read can be of the first Ctrl+V, only late: the second one comes after it, in a field
                     time.sleep(TWICE_SETTLE)  # that was emptied again, and must not find the user's old clipboard
             finally:
-                end_back = time.monotonic() + 2.0
-                for attempt in range(100):
-                    try:
-                        clipboard._clip_give_back(prev, {str(text)}, h)
-                        break
-                    except Exception:
-                        if attempt == 99 or time.monotonic() >= end_back:
-                            break
-                        time.sleep(0.02)
+                self._give_back(prev, {str(text)}, h)
 
     _is_address_bar = staticmethod(is_address_bar)
 
