@@ -39,6 +39,8 @@ FONTS = "C:/Windows/Fonts/"
 HOME = os.path.join(os.path.expanduser("~"), ".winhands")
 check = None          # set by the server: raises on kill switch / user interrupt
 cover = None          # set by the server: region -> hwnd of a covered target window holding it, else None
+deny = None           # set by the server: deny(region) raises when the screen shows a denylisted window there
+deny_window = None    # set by the server: deny_window(hwnd) raises when that window is on the denylist
 ensure_window = None  # set by the server: hwnd -> ghost-unminimize if iconic so PrintWindow works
 pending = []          # (jpeg bytes, caption) queued by show() for the current run
 SHOTS = {}            # shot id -> Shot (recent only)
@@ -237,8 +239,12 @@ def _box(region):
 
 
 def _screen(region=None):
+    box = _box(region)
+    if deny:
+        x, y = box["left"], box["top"]
+        deny((x, y, x + box["width"], y + box["height"]) if region else None)
     Image, _, _, _ = _pil()
-    raw = _sct().grab(_box(region))
+    raw = _sct().grab(box)
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
 
@@ -262,6 +268,8 @@ def grab_window(hwnd):
     """(PIL image, window rect) via PrintWindow(PW_RENDERFULLCONTENT): works while the window is
     covered or ghost-minimized and never changes focus. Black result (exclusive fullscreen, some
     GL/DX games) -> falls back to the on-screen pixels of the rect."""
+    if deny_window:
+        deny_window(hwnd)
     Image, _, _, _ = _pil()
     u, g = _u32, _gdi
     if ensure_window:
@@ -452,8 +460,21 @@ def ocr(region=None, scale=None, lang=None, hwnd=None, pixel=False):
     return format_ocr(lines, origin)
 
 
-def match_ocr_text(lines, text, origin=(0, 0)):
-    """Centre (x, y) of the best match for text in OCR `lines` (exact word first, then substring), or None."""
+def _label_at(lines, box):
+    """The words written together with the one at `box`: a whole button label, but not the label of the next button."""
+    ws = next((sorted(ws, key=lambda w: w[1][0]) for _, ws in lines if any(b is box for _, b in ws)), [])
+    i = j = next((k for k, (_, b) in enumerate(ws) if b is box), 0)
+    near = 0.8 * (box[3] - box[1])  # a space is about a third of the height
+    while i > 0 and ws[i][1][0] - ws[i - 1][1][2] <= near:
+        i -= 1
+    while j + 1 < len(ws) and ws[j + 1][1][0] - ws[j][1][2] <= near:
+        j += 1
+    return " ".join(w for w, _ in ws[i:j + 1])
+
+
+def match_ocr_text(lines, text, origin=(0, 0), label=None):
+    """Centre (x, y) of the best match for text in OCR `lines` (exact word first, then substring), or None.
+    label: a list that gets the whole label the match belongs to."""
     t = text.lower()
     words = [(w, b) for _, ws in lines for w, b in ws]
     hit = next((b for w, b in words if w.lower() == t), None)
@@ -468,14 +489,16 @@ def match_ocr_text(lines, text, origin=(0, 0)):
                     break
     if hit is None:
         return None
+    if label is not None:
+        label.append(_label_at(lines, hit))
     ox, oy = origin
     return round((hit[0] + hit[2]) / 2 + ox), round((hit[1] + hit[3]) / 2 + oy)
 
 
-def find_text(text, region=None, scale=None, hwnd=None, pixel=False):
+def find_text(text, region=None, scale=None, hwnd=None, pixel=False, label=None):
     """Screen centre of the best match for text (exact word first, then substring), or None."""
     lines, origin = _ocr_raw(region, scale, None, hwnd, pixel)
-    return match_ocr_text(lines, text, origin)
+    return match_ocr_text(lines, text, origin, label)
 
 
 # ---------- template / color ----------

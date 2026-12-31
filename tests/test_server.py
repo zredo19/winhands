@@ -408,6 +408,32 @@ def test_ghost_minimized_ignores_idle_observe_and_done_tasks(monkeypatch):
     assert ghosted == [77]
 
 
+def test_a_parked_window_minimized_after_the_task_opens_in_its_place(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    back = []
+    d = SimpleNamespace(_is_internal_min=lambda h: False, _glock=threading.RLock, ghosts={77: None},
+                        ensure_ghost=lambda h: back.append("parked"), put_away=back.append)
+    monkeypatch.setattr(server._u32, "IsWindow", lambda h: 1)
+    monkeypatch.setattr(server._u32, "IsIconic", lambda h: 1)
+    for rest in ({"done": True, "task_active": True}, {"done": False, "task_active": False}):
+        monkeypatch.setattr(server, "state", {**server.state, "desk": d, "overlay": None, **rest})
+        server._ghost_minimized(77)
+        server._ghost_minimized(78)                              # not one of ours
+    assert back == [77, 77]
+
+
+def test_a_sliver_of_a_parked_window_that_the_user_picked_comes_to_the_screen(monkeypatch):
+    from types import SimpleNamespace
+    did = []
+    d = SimpleNamespace(ghosts={5: None}, show_on_screen=lambda h: did.append(("show", h)))
+    monkeypatch.setattr(server, "state", {**server.state, "desk": d})
+    monkeypatch.setattr(server, "_unpark_picked", lambda h: did.append(("unpark", h)))
+    server._show_stray(5)
+    server._show_stray(6)
+    assert did == [("unpark", 5), ("show", 6)]
+
+
 def test_route_copy_delegates_target_to_cdp_copy(monkeypatch):
     from types import SimpleNamespace
     seen = []
@@ -483,7 +509,7 @@ def test_click_text_passes_resolved_hwnd_to_click_at(monkeypatch):
         **{m: (lambda *a, **k: None) for m in server.DESK_HELPERS},
     )
     monkeypatch.setattr(server, "state", {**server.state, "desk": d, "cdp": None})
-    monkeypatch.setattr(server.vision, "find_text", lambda text, region=None, hwnd=None: (120, 240) if hwnd == 777 else None)
+    monkeypatch.setattr(server.vision, "find_text", lambda text, region=None, hwnd=None, **k: (120, 240) if hwnd == 777 else None)
     monkeypatch.setattr(server.inputs, "click_at", lambda x, y, btn="left", count=1, **kw: clicked.append((x, y, btn, count, kw)))
     ns = server._namespace(d, None)
     assert ns["click_text"]("Buscar") == (120, 240)

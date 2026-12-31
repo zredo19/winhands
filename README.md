@@ -202,8 +202,9 @@ winhands exo                       # or just run it
 - The low-level keyboard/mouse hooks behind both features exist only while a `run` is acting. Nothing hooks
   system input while the server idles in a Claude Code session.
 - Keys are only sent to a verified foreground target. All held keys and buttons are released on any abort.
-- `sh()` and clicks on elements named like Send, Buy, Pay, Delete, Install or Allow require `run(..., confirm=True)`.
-- Denylisted windows (password managers, banking) are refused.
+- `sh()`, `app()` with a command for a shell (`cmd /c ...`), clicks on elements named like Send, Buy, Pay, Delete,
+  Install or Allow, and Enter in chat apps require `run(..., confirm=True)`.
+- Denylisted windows (password managers, banking) are refused, and so are screen captures that show one.
 - `run` executes arbitrary Python: the same privilege as Claude Code's shell tool, gated by the client's permission prompts.
 - Online games with anti-cheat: automation may violate their terms and risk a ban. winhands makes
   no attempt to hide or evade detection.

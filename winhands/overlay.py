@@ -273,9 +273,19 @@ def _prev_non_overlay(target_hwnd, skip):
     return 0
 
 
+def _is_above(hwnd, target_hwnd):
+    """Is `hwnd` anywhere above `target_hwnd` in Z-order?"""
+    cur = _u.GetWindow(target_hwnd, GW_HWNDPREV)
+    for _ in range(4096):
+        if not cur or cur == hwnd:
+            break
+        cur = _u.GetWindow(cur, GW_HWNDPREV)
+    return cur == hwnd
+
+
 def _stack_above_target(hwnds_bottom_to_top, target_hwnd, all_overlay_hwnds):
     """Place `hwnds_bottom_to_top` immediately above `target_hwnd` in Z-order without stealing focus
-    and without ever promoting non-topmost windows to WS_EX_TOPMOST."""
+    and without ever leaving them WS_EX_TOPMOST over a window that is not."""
     if not hwnds_bottom_to_top or not target_hwnd or not _u.IsWindow(target_hwnd):
         return
     # Fast-path: already stacked in the exact order right above target_hwnd (ignoring invisible IME windows)
@@ -308,17 +318,14 @@ def _stack_above_target(hwnds_bottom_to_top, target_hwnd, all_overlay_hwnds):
         for h in top_to_bottom:
             _u.SetWindowPos(h, anchor, 0, 0, 0, 0, flags)
             anchor = h
-        if not target_top and not prev:
-            above = _u.GetWindow(target_hwnd, GW_HWNDPREV)
-            while above and not _u.IsWindowVisible(above):
-                above = _u.GetWindow(above, GW_HWNDPREV)
-            if above != hwnds_bottom_to_top[0]:
-                # WS_EX_NOACTIVATE windows can remain below an active non-topmost window on HWND_TOP:
-                # cycle our OWN overlay HWNDs TOPMOST -> NOTOPMOST (never touching target_hwnd).
-                for h in hwnds_bottom_to_top:
-                    _u.SetWindowPos(h, -1, 0, 0, 0, 0, flags)
-                for h in hwnds_bottom_to_top:
-                    _u.SetWindowPos(h, -2, 0, 0, 0, 0, flags)
+        if not target_top and not _is_above(hwnds_bottom_to_top[0], target_hwnd):
+            # The target is the window in front: Windows puts what another process sends to HWND_TOP under it, and the
+            # border was hidden just while the user looked at that window (the taskbar, always on top, is `prev` then).
+            # Cycle our OWN overlay HWNDs TOPMOST -> NOTOPMOST (never touching target_hwnd).
+            for h in hwnds_bottom_to_top:
+                _u.SetWindowPos(h, -1, 0, 0, 0, 0, flags)
+            for h in hwnds_bottom_to_top:
+                _u.SetWindowPos(h, -2, 0, 0, 0, 0, flags)
 
 
 # ---------- pure renderers (lazy numpy + PIL) ----------

@@ -6,7 +6,7 @@ vision and memory helpers; returns output + images + a UI diff.
 Safety: Ctrl+LeftAlt+Q kill switch, shared mode, window-scoped AI overlay (non-TOPMOST, click-through,
 capture-excluded), held-input release, Guardian-lite confirmations, window denylist.
 """
-import ast, atexit, builtins, ctypes, ctypes.wintypes as wt, functools, io, json, os, pathlib, re, subprocess, sys, threading, time, traceback
+import ast, atexit, builtins, ctypes, ctypes.wintypes as wt, functools, inspect, io, json, os, pathlib, re, subprocess, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
 
 from mcp.server.mcpserver import Context, Image, MCPServer
@@ -14,7 +14,7 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 from . import inputs, memory, vision
 from .tabwatch import TabWatch
 from .uia import (BROWSERS, INTERACTIVE, ROLE_NAMES, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
-                  _popup_owner, _title, free_children, is_gone, recover_ghosts)
+                  _popup_owner, _title, free_children, is_gone, presses_enter, recover_ghosts, risky)
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
 LINGER = float(os.environ.get("WINHANDS_LINGER", "90"))           # s overlay stays in "thinking" between steps
@@ -145,6 +145,7 @@ def _init():
     inputs.on_action = _on_input_action
     d.on_target = _target_used
     vision.cover = lambda region: _covered_target(d, region)
+    vision.deny, vision.deny_window, inputs.deny = d.deny_region, d.deny_window, d.deny_window
     vision.ensure_window = d.ensure_ready
     if SHARED:
         inputs.guard = _guard
@@ -634,7 +635,7 @@ def _namespace(d, c=None):
         if hwnd is not None:
             return d.paste(text, replace=replace, hwnd=d.resolve(hwnd).NativeWindowHandle)  # checks the denylist
         if _cdp_on():
-            return _cdp().paste(text, id, name, role)
+            return _cdp().paste(text, id, name, role, replace=replace)
         return d.paste(text, id, name, role, replace=replace)
 
     def _route_copy(id=None, name=None, role=None):
@@ -698,6 +699,8 @@ def _namespace(d, c=None):
     def _route_wheel(clicks, x=None, y=None, real=False):
         if isinstance(x, bool):  # wheel(3, True)
             x, real = None, x
+        if abs(clicks) > 99:  # it can only mean pixels, as in scroll(): 100 are one notch
+            clicks = round(clicks / 100)
         if _cdp_on() and not real:
             return _cdp().wheel(clicks, x, y) if x is not None else _cdp().wheel(clicks)
         return inputs.wheel(clicks, real, x, y)
@@ -725,8 +728,13 @@ def _namespace(d, c=None):
                                              f"{shot.box}{'; ' + caption if caption else ''}"))
                 return shot.id
             lost = not what and getattr(d, "_target_lost", lambda: False)()
+            items = None
+            if marks:
+                w = d.resolve()
+                d._snap(w)  # fresh ids; observe() would hide what the last action changed from the report of this run
+                items = _mark_items(d, w.NativeWindowHandle)
             h = None if what else d.resolve().NativeWindowHandle
-            shot, jpeg = vision.make_shot(tuple(what) if what else None, max_edge, grid, hwnd=h)
+            shot, jpeg = vision.make_shot(tuple(what) if what else None, max_edge, grid, items, hwnd=h)
             shot.lost = lost
             vision.pending.append((jpeg, f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} of screen "
                                          f"{shot.box}{'; ' + caption if caption else ''}"))
@@ -769,19 +777,27 @@ def _namespace(d, c=None):
             inputs.click_at(sx, sy, button, count, real=real)
         return sx, sy
 
+    def _ask_if_risky(*texts):
+        for text in texts:
+            if risky(text) and not d.confirmed:
+                raise GuardBlocked(f"clicking {text!r} is risky: ask the user, then run(..., confirm=True)")
+
     def click_text(text, region=None, button="left", count=1):
+        label = []  # the whole text of what was found: "account" can be the end of "Delete account"
         if _cdp_on():
-            p = _cdp().find_text(text, region)
+            p = _cdp().find_text(text, region, label=label)
             if p is None:
                 raise LookupError(f"text {text!r} not found in tab")
+            _ask_if_risky(text, *label)
             _cdp().click_at(*p, button, count)
             return p
         if not region:
             d._target_there()
         target_h = None if region else d.resolve().NativeWindowHandle
-        p = vision.find_text(text, region, hwnd=target_h)
+        p = vision.find_text(text, region, hwnd=target_h, label=label)
         if p is None:
             raise LookupError(f"text {text!r} not found on screen")
+        _ask_if_risky(text, *label)
         inputs.click_at(*p, button, count, hwnd=target_h)
         return p
 
@@ -851,6 +867,31 @@ def _namespace(d, c=None):
     )
     for meth in ("tabs", "tab", "new_tab", "close_tab", "navigate", "reload", "back", "forward", "js", "hover", "dialog"):
         ns[meth] = _cdp_call(meth)
+
+    def _enter_guarded(name, fn):
+        """key() and type() ask before an Enter in a chat app; so do the helpers that send keys to a window as they are."""
+        def goes_to(hwnd):
+            if hwnd or name in ("vkey", "vtext"):
+                return inputs._resolve_hwnd_at(hwnd=hwnd)  # (a window that was closed gives way to the target)
+            try:
+                return inputs._background_target() or inputs._foreground()
+            except inputs.ForegroundBlocked:
+                return 0  # it is refused anyway
+
+        asked = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrap(*a, **k):
+            got = asked.bind(*a, **k).arguments
+            keys = next(iter(got.values()))
+            if ("\n" in keys or "\r" in keys) if name in ("vtext", "type_keys") else (
+                    presses_enter(keys) or keys in ((0x0D,) if name == "vkey" else (0x1C, 0xE01C))):
+                d.enter_guard(goes_to(got.get("hwnd")))
+            return fn(*a, **k)
+        return wrap
+
+    for name in ("press", "hold", "key_down", "vkey", "vtext", "type_keys"):
+        ns[name] = _enter_guarded(name, ns[name])
 
     def _stamped(fn):
         """The next step waits for what this one opens, counted from its end: a slow page load is an action too."""
@@ -987,7 +1028,9 @@ def _has_bg(d):
 def _show_stray(h):
     """The user picked a browser window that showed only a sliver at the side of the screen."""
     d = state.get("desk")
-    if d and h not in d.ghosts:
+    if d and h in d.ghosts:  # one of the parked ones: Windows or Chromium brought it back to the corner
+        _unpark_picked(h)
+    elif d:
         d.show_on_screen(h)
 
 
@@ -1045,9 +1088,14 @@ def _reveal_unoccluded(h):
 
 
 def _ghost_minimized(h):
-    """The user minimized a window winhands is actively driving: park off-screen immediately so work continues."""
+    """The user minimized a window winhands is actively driving: park off-screen immediately so work continues.
+    With no task going on, one that is still parked goes back to its place, minimized."""
     d = state.get("desk")
-    if not d or state.get("done") or not state.get("task_active") or d._is_internal_min(h):
+    if not d or d._is_internal_min(h):
+        return
+    if state.get("done") or not state.get("task_active"):
+        if h in getattr(d, "ghosts", ()):
+            d.put_away(h)
         return
     end = time.monotonic() + 0.3
     while time.monotonic() < end and _u32.IsWindow(h) and not _u32.IsIconic(h):
@@ -1080,6 +1128,11 @@ def _ghost_reaper():
         left = max(0.5, GHOST_IDLE - (time.monotonic() - d.last_ghost_use))
         _ghost_wake.wait(timeout=min(left, 2.0))
         _ghost_wake.clear()
+        try:
+            for h in d.picked_slivers():  # whatever happened to the event that should have told
+                GHOST_EXEC.submit(_unpark_picked, h)
+        except Exception:
+            pass
         try:
             if _has_bg(d) and not state.get("busy") and time.monotonic() - d.last_ghost_use > GHOST_IDLE:
                 EXEC.submit(d.release_idle, GHOST_IDLE)
@@ -1289,6 +1342,8 @@ def _submit(fn, *a, timeout=60):
         raise
     try:
         return fut.result(timeout=timeout)
+    except (Killed, UserInterrupt, RunTimeout) as e:  # the MCP library does not catch these: the server would end
+        return [f"ERROR: {type(e).__name__}: {e}"]
     except FutTimeout:
         need_interrupt = False
         with _submit_lock:
@@ -1301,6 +1356,8 @@ def _submit(fn, *a, timeout=60):
             return fut.result(timeout=5)
         except RunTimeout:
             return [f"ERROR: run timed out after {timeout}s"]
+        except (Killed, UserInterrupt) as e:
+            return [f"ERROR: {type(e).__name__}: {e}"]
         except FutTimeout:
             return [f"ERROR: run timed out after {timeout}s (aborting in background; retry in a moment)"]
 
@@ -1382,7 +1439,7 @@ def _overlay_on(d):
 
 
 def _observe(target, mode, region, grid, marks, frames, interval, scale):
-    state["done"] = False
+    state.update(done=False, killed=False, user=False, timed_out=False)  # what stopped the last run does not stop this
     _overlay_warm()
     FOCUS.arm()
     try:
@@ -1416,6 +1473,12 @@ def _observe_cdp(c, mode, reg, grid, marks, scale):
             cap += "\n(if offloaded to disk, call read_file on the image path before click_xy)"
         return [p for p in (head, cap) if p] + [Image(data=jpeg, format="jpeg")]
     return [head]
+
+
+def _mark_items(d, h):
+    """(id, rect) of what can be used in window h, for a shot with its ids drawn on it."""
+    recs = [(i, d.reg.rec[i]) for i in sorted(d.reg.current.get(h, ()))]
+    return [(i, r["rect"]) for i, r in recs if r["role"] in INTERACTIVE and r["rect"][2] > r["rect"][0]][:60]
 
 
 def _observe_body(target, mode, region, grid, marks, frames, interval, scale, whole=None):
@@ -1465,12 +1528,7 @@ def _observe_body(target, mode, region, grid, marks, frames, interval, scale, wh
         img, note = vision.burst(reg, max(2, min(frames, 16)), interval, hwnd=h)
         return [note, Image(data=vision._jpeg(img), format="jpeg")]
     if mode in ("shot", "both") or (mode == "auto" and info and info["canvas"]):
-        items = None
-        if marks:
-            wh = info["hwnd"]
-            recs = [(i, d.reg.rec[i]) for i in sorted(d.reg.current.get(wh, ()))]
-            items = [(i, r["rect"]) for i, r in recs
-                     if r["role"] in INTERACTIVE and r["rect"][2] > r["rect"][0]][:60]
+        items = _mark_items(d, info["hwnd"]) if marks else None
         shot, jpeg = vision.make_shot(reg, scale, grid, items, hwnd=h)
         shot.lost = bool(h and lost)
         cap = (f"shot {shot.id}: {shot.size[0]}x{shot.size[1]} image of screen {shot.box} "

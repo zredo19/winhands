@@ -79,7 +79,7 @@ SCAN = {
     "esc": 0x01, "escape": 0x01, "-": 0x0C, "=": 0x0D, "backspace": 0x0E, "back": 0x0E, "tab": 0x0F,
     "[": 0x1A, "]": 0x1B, "enter": 0x1C, "return": 0x1C, "ctrl": 0x1D, "lctrl": 0x1D, ";": 0x27,
     "'": 0x28, "`": 0x29, "shift": 0x2A, "lshift": 0x2A, "\\": 0x2B, ",": 0x33, ".": 0x34, "/": 0x35,
-    "rshift": 0x36, "alt": 0x38, "lalt": 0x38, "space": 0x39, "capslock": 0x3A, "numlock": 0x45,
+    "rshift": 0x36, "control": 0x1D, "alt": 0x38, "lalt": 0x38, "space": 0x39, "capslock": 0x3A, "numlock": 0x45,
     "scrolllock": 0x46, "f11": 0x57, "f12": 0x58,
     "rctrl": 0xE01D, "ralt": 0xE038, "altgr": 0xE038, "win": 0xE05B, "lwin": 0xE05B, "rwin": 0xE05C,
     "apps": 0xE05D, "up": 0xE048, "down": 0xE050, "left": 0xE04B, "right": 0xE04D, "home": 0xE047,
@@ -106,6 +106,7 @@ VK = {
 }
 TAP = 0.04          # games poll key state per frame: taps shorter than ~30 ms get lost
 check = None        # set by the server: raises on kill switch / user interrupt
+deny = None         # set by the server: deny(hwnd) raises when that window is on the denylist
 held = set()        # ("key", scan) / ("btn", name) currently pressed by us
 last = [0.0]        # monotonic time of our latest real input or focus steal
 last_at = [None]    # screen point of our latest mouse input; None after keys (they land in the foreground window)
@@ -379,7 +380,7 @@ def scan_of(k):
 
 def combo(spec):
     """'ctrl+shift+s' -> [scan, ...] in press order."""
-    return [scan_of(p) for p in spec.split("+")] if isinstance(spec, str) else [scan_of(spec)]
+    return [scan_of(p.strip() or p) for p in spec.split("+")] if isinstance(spec, str) else [scan_of(spec)]
 
 
 def key_input(scan, up=False):
@@ -411,6 +412,8 @@ def send(*inputs):
     why = real_input_block()
     if why:
         raise ForegroundBlocked(why + BLOCK_HINT)
+    if deny:
+        _allow_real(inputs)
     touch()
     _mark_action()
     _raw(*inputs)
@@ -466,6 +469,33 @@ def _class_name(h):
 def _resolve_hwnd_at(x=None, y=None, hwnd=None):
     """Find the top-level window to receive background input at screen (x, y). Prefers explicit hwnd,
     then the current target window (even when covered or ghost-minimized!) if (x, y) is inside its rect."""
+    h = _find_hwnd_at(x, y, hwnd)
+    if h and deny:
+        deny(h)
+    return h
+
+
+def _allow_point(x, y):
+    """Real input lands in whatever window is at that point: refuse one on the denylist."""
+    h = _u32.WindowFromPoint(W.POINT(round(x), round(y))) if deny else 0
+    if h:
+        deny(h)
+
+
+def _allow_real(events):
+    """The same for what is about to be sent: keys land in the window in front, buttons and the wheel under the cursor.
+    Letting go of a key or a button is always allowed."""
+    if any(i.type == 1 and not i.u.ki.dwFlags & 0x2 for i in events):  # KEYEVENTF_KEYUP
+        h = _foreground()
+        if h:
+            deny(h)
+    if any(i.type == 0 and i.u.mi.dwFlags & (0x0002 | 0x0008 | 0x0020 | 0x0080 | 0x0800) for i in events):  # downs, wheel
+        p = _cursor()
+        if p:
+            _allow_point(*p)
+
+
+def _find_hwnd_at(x, y, hwnd):
     if hwnd and _u32.IsWindow(hwnd):
         return hwnd
     th = target_hwnd() if target_hwnd else 0
@@ -811,12 +841,19 @@ def vwheel(clicks, x=None, y=None, hwnd=None):
             vkey("pgup" if clicks > 0 else "pgdn", times=max(1, (abs(clicks) + 2) // 3), hwnd=h)
             return
         lp = ((round(y) & 0xFFFF) << 16) | (round(x) & 0xFFFF)  # WM_MOUSEWHEEL lParam is screen coords
-        wp = ((int(clicks * 120) & 0xFFFF) << 16)
-        _u32.PostMessageW(ch, 0x020A, wp, lp)
+        left = int(clicks * 120)
+        while left:  # the delta is a signed 16-bit number: a larger one would scroll the other way
+            part = max(-32760, min(32760, left))
+            _u32.PostMessageW(ch, 0x020A, (part & 0xFFFF) << 16, lp)
+            left -= part
+
+
+_OUTSIDE = 0xFFF6FFF6  # client point (-10, -10) as the lParam of a mouse message
 
 
 def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
-    """Drag along `path` using the agent's virtual cursor (WM_LBUTTONDOWN + WM_MOUSEMOVE(MK_LBUTTON) + WM_LBUTTONUP)."""
+    """Drag along `path` using the agent's virtual cursor (WM_LBUTTONDOWN + WM_MOUSEMOVE(MK_LBUTTON) + WM_LBUTTONUP).
+    One that is stopped half-way ends outside the window: nothing is dropped, nor is what was held clicked."""
     pts = interpolate(path, max_step)
     x0, y0 = pts[0]
     h = _resolve_hwnd_at(x0, y0, hwnd)
@@ -830,6 +867,7 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     if ch:
         _posted(ch, 1)  # the move above
         _press(ch, down_m, mk, _client_lp(ch, x0, y0))
+    end = _OUTSIDE
     try:
         dt = duration / max(1, len(pts) - 1)
         for px, py in pts[1:]:
@@ -841,10 +879,12 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
                 _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
             if dt:
                 sleep(dt)
+        end = _client_lp(ch, *pts[-1]) if ch else 0
     finally:
-        ex, ey = pts[-1]
         if ch:
-            _u32.PostMessageW(ch, up_m, 0, _client_lp(ch, ex, ey))
+            if end == _OUTSIDE:
+                _u32.PostMessageW(ch, 0x0200, mk, end)
+            _u32.PostMessageW(ch, up_m, 0, end)
             _posted(ch, len(pts))
 
 
@@ -952,13 +992,31 @@ def _own_bubble(h):
         return 0
 
 
+def _mod_vks(mods, spec):
+    """Virtual keys of a shortcut's modifiers. One that cannot be held is an error: the bare letter would be typed."""
+    out = []
+    for m in mods:
+        ml = m.lower()
+        if ml in ("ctrl", "control", "lctrl", "rctrl"):
+            out += [0x11, 0xA2]
+        elif ml in ("shift", "lshift", "rshift"):
+            out += [0x10, 0xA0]
+        elif ml in ("alt", "lalt", "ralt", "altgr"):
+            out += [0x12, 0xA4]
+        else:
+            raise ValueError(f"modifier {m!r} in {spec!r} cannot be sent to a window in the background: only ctrl, shift "
+                             "and alt; nothing was sent")
+    return out
+
+
 def _vkey_at(h, spec, times, activate=True):
     # Escape closes the open bubble, as it does for the user. Its window never hears a key sent to the browser's one
     bubble = _own_bubble(h) if isinstance(spec, str) and spec.strip().lower() in ("esc", "escape") else 0
-    if activate and not bubble:
-        _page_focus(h)
     parts = [p.strip() for p in spec.split("+")] if isinstance(spec, str) else [spec]
     mods, main_k = parts[:-1], parts[-1]
+    mod_vks = _mod_vks(mods, spec)
+    if activate and not bubble:
+        _page_focus(h)
     if not mods and isinstance(main_k, str) and main_k.lower() in ("enter", "return") and _class_name(h) == "#32770":
         for _ in range(times):
             _dialog_default(h)
@@ -969,15 +1027,6 @@ def _vkey_at(h, spec, times, activate=True):
     sc_b = (sc & 0xFF) << 16
     lp_down = 1 | sc_b | ext
     lp_up = 1 | sc_b | ext | (1 << 30) | (1 << 31)
-    mod_vks = []
-    for m in mods:
-        ml = m.lower()
-        if ml in ("ctrl", "lctrl", "rctrl"):
-            mod_vks += [0x11, 0xA2]
-        elif ml in ("shift", "lshift", "rshift"):
-            mod_vks += [0x10, 0xA0]
-        elif ml in ("alt", "lalt", "ralt", "altgr"):
-            mod_vks += [0x12, 0xA4]
     sys_key = any(v == 0x12 for v in mod_vks) and not any(v == 0x11 for v in mod_vks)
     down_msg = 0x0104 if sys_key else 0x0100  # WM_SYSKEYDOWN vs WM_KEYDOWN
     up_msg = 0x0105 if sys_key else 0x0101    # WM_SYSKEYUP vs WM_KEYUP
@@ -1079,7 +1128,13 @@ def vtext(s, hwnd=None):
         _vtext_at(h, s)
 
 
+def _one_break(s):
+    """Text whose line breaks are all \n: the \r of a Windows one would be typed as an Enter of its own."""
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _vtext_at(h, s):
+    s = _one_break(s)
     _page_focus(h)
     ch_hwnd = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
     is_chr = _class_name(h).startswith("Chrome_") or _class_name(ch_hwnd).startswith("Chrome_")
@@ -1157,7 +1212,7 @@ def text(s):
     if h:
         return vtext(s, hwnd=h)
     batch = []
-    for ch in s:
+    for ch in _one_break(s):
         if check:
             check()
         if ch == "\n":
@@ -1180,7 +1235,7 @@ def type_keys(s, gap=0.02):
     h = _background_target()
     if h:
         return vtext(s, hwnd=h)
-    for ch in s:
+    for ch in _one_break(s):
         if ch == "\n":
             press("enter")
             continue
@@ -1246,6 +1301,7 @@ def click_at(x, y, btn="left", count=1, hold=0.03, real=False, hwnd=None):
     (real=True forces physical hardware SendInput)."""
     if virtual and not real:
         return vclick_at(x, y, btn, count, min(hold, 0.02), hwnd=hwnd)
+    _allow_point(x, y)
     move(x, y, real=True)
     for i in range(count):
         mouse_down(btn)
@@ -1280,6 +1336,8 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
     if virtual and not real:
         return vdrag(path, btn, min(duration, 0.2), max(max_step, 10))
     pts = interpolate(path, max_step)
+    _allow_point(*pts[0])
+    _allow_point(*pts[-1])
     move(*pts[0], real=True)
     sleep(0.03)
     mouse_down(btn)

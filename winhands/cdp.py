@@ -16,7 +16,7 @@ import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess,
 
 from . import vision
 from .uia import (ACTED_LATELY, BLANK_WAIT, EXACT_WAIT, OPEN_WAIT, SHOW_UP, is_exact, is_loose, loose_hits, same_element, similar_nodes, GuardBlocked, INTERACTIVE, NON_RISKY_CLICK_ROLES, Registry, StaleTarget, _clip, collapse_lists,
-                  all_nodes, diff, flatten, is_chat, node_line, render, risky)
+                  all_nodes, diff, flatten, is_chat, node_line, presses_enter, render, risky)
 
 KINDS = ("brave", "chrome", "edge")
 BROWSER_EXES = {
@@ -1780,6 +1780,8 @@ class CDPDesk:
         if isinstance(i, str) and i.strip().isdigit():
             i = int(i)
         if i is None:
+            if not name and not role:
+                raise ValueError("say which element: an id, name= or role= (the id given was None)")
             ids = self.find(role=role, name=name, raw=True)
             t, t0 = self.__dict__.get("_acted_before"), time.perf_counter()
             if t is not None and t0 - t < ACTED_LATELY:  # as Desk._being_opened()
@@ -2133,7 +2135,7 @@ class CDPDesk:
             steps += [(ax + (bx - ax) * i / n, ay + (by - ay) * i / n) for i in range(1, n + 1)]
         dt = min(0.03, duration / max(1, len(steps)))
         dropped = []
-        prev = cli.on_event
+        prev, stop = cli.on_event, getattr(cli, "stop", None)
         stage = "start"  # -> "pressed" -> "end" (the drop / the release: what the drag meant to do)
 
         def watch(ev):
@@ -2148,8 +2150,8 @@ class CDPDesk:
             except CDPError:
                 pass
             self._mouse("mouseMoved", *pts[0])
+            stage = "pressed"  # said first: a stop can come while the press waits for its answer
             self._mouse("mousePressed", *pts[0], btn, 1, mask)
-            stage = "pressed"
             for x, y in steps:
                 self.stop()
                 if dropped:
@@ -2170,16 +2172,34 @@ class CDPDesk:
                 raise
             return self._answered()
         finally:
-            cli.on_event = prev
-            if stage == "pressed" and not self.dlg:  # never leave the button held down (kill switch, errors)
+            def end(method, **params):
                 try:
-                    self._mouse("mouseReleased", *pts[-1], btn, 1, 0)
+                    cli.call(method, params, session_id=sid, timeout=5)
                 except Exception:
                     pass
+
+            def let_go():
+                if stage == "pressed" and not self.dlg:  # never leave the button held down (kill switch, errors)
+                    # outside the page: neither the drop nor, as at the start point, a click on what was held
+                    out = {"x": -10, "y": -10}
+                    end("Input.dispatchMouseEvent", type="mouseMoved", button=btn, buttons=mask, **out)
+                    try:
+                        cli.pump(0.15)  # the news that an HTML5 drag started can come after the answer to the move
+                    except Exception:
+                        pass
+                    if dropped:  # an HTML5 drag goes on, and takes every later click, until it is dropped or cancelled
+                        end("Input.dispatchDragEvent", type="dragCancel", data=dropped[0], **out)
+                    end("Input.dispatchMouseEvent", type="mouseReleased", button=btn, buttons=0, clickCount=1, **out)
+                end("Input.setInterceptDrags", enabled=False)
             try:
-                cli.call("Input.setInterceptDrags", {"enabled": False}, session_id=sid, timeout=3)
-            except Exception:
-                pass
+                cli.stop = lambda: None  # what stopped the drag would stop this too
+                try:
+                    let_go()
+                except BaseException:  # a stop also arrives by itself, at any point (server._interrupt): do it all again
+                    let_go()
+                    raise
+            finally:
+                cli.on_event, cli.stop = prev, stop
 
     @_acting
     def wheel(self, clicks, x=None, y=None):
@@ -2202,7 +2222,7 @@ class CDPDesk:
         cli, sid = self._act()
         _, _, vw, vh = self._metrics(sid)
         x, y = vw / 2, vh / 2
-        if id is not None or name is not None:
+        if id is not None or name is not None or role is not None:
             rec = self._rec(id, name, role)
             self._verify(rec)
             x, y = self._point(rec)
@@ -2309,7 +2329,7 @@ class CDPDesk:
         the browser's own (ctrl+t/w/l, f5) do nothing here: new_tab(), close_tab(), navigate(), reload()."""
         self.stop()
         self.acted = True
-        if str(spec).lower().split("+")[-1] in ("enter", "return"):
+        if presses_enter(spec):
             self._chat_guard()
         self._act()
         try:
@@ -2370,12 +2390,12 @@ class CDPDesk:
         Without: insert at the current caret. keys=True types key by key (fields that need key events)."""
         self.stop()
         self.acted = True
-        if enter:
+        text = str(text)
+        if enter or keys and "\n" in text:  # typed key by key, a line break is an Enter
             self._chat_guard()
         self._act()
-        text = str(text)
         sid = None
-        if id is not None or name is not None:
+        if id is not None or name is not None or role is not None:
             rec = self._rec(id, name, role)
             self._verify(rec)
             sid = self._focus(rec)
@@ -2473,16 +2493,17 @@ class CDPDesk:
         return "" if val is None else str(val)
 
     @_acting
-    def paste(self, text, id=None, name=None, role=None):
+    def paste(self, text, id=None, name=None, role=None, replace=False):
         """Paste text with Ctrl+V from the invisible browser's OWN clipboard (never the user's) into the focused
-        element or the given one: big formulas, YAML of Power Apps controls onto the canvas."""
+        element or the given one: big formulas, YAML of Power Apps controls onto the canvas. replace=True: instead of
+        what the field holds."""
         self.stop()
         self.acted = True
         if self.visible():
             raise RuntimeError("paste() needs the invisible browser: a visible one shares the user's clipboard "
                                "(browser(show=False) first, or type())")
         cli, sid = self._act()
-        if id is not None or name is not None:
+        if id is not None or name is not None or role is not None:
             rec = self._rec(id, name, role)
             self._verify(rec)
             sid = self._sid(rec)
@@ -2490,8 +2511,23 @@ class CDPDesk:
                 self._press(*self._point(rec))
             except Covered:
                 cli.call("DOM.focus", {"backendNodeId": rec["backend_id"]}, session_id=sid, timeout=3)
-        if not self._clip_write(str(text), sid):
+        text = str(text)
+        if replace and not text:
+            try:
+                self._keys("ctrl+a")
+                self._keys("delete")
+            except Interrupted as e:
+                if not e.sent:
+                    raise
+                return self._answered()
+            return
+        if not self._clip_write(text, sid):
             raise RuntimeError("could not write the browser's clipboard (page blocks it): use type()")
+        if replace:
+            try:
+                self._keys("ctrl+a")
+            except Interrupted as e:
+                raise Interrupted(e.method, sent=False) from None  # nothing was pasted
         try:
             self._keys("ctrl+v")
         except Interrupted as e:
@@ -2680,9 +2716,9 @@ class CDPDesk:
         lines, box = self._ocr_lines(region, pixel)
         return vision.format_ocr(lines, box[:2])
 
-    def find_text(self, text, region=None, pixel=False):
+    def find_text(self, text, region=None, pixel=False, label=None):
         lines, box = self._ocr_lines(region, pixel)
-        return vision.match_ocr_text(lines, text, box[:2])
+        return vision.match_ocr_text(lines, text, box[:2], label)
 
     def site(self):
         """Host of the attached tab (memory notes key)."""

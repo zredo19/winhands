@@ -167,6 +167,38 @@ def risky(name):
     return bool(name) and bool(RISKY.search(name)) and not DISMISS.fullmatch(name)
 
 
+def presses_enter(spec):
+    """Is the last key of this shortcut Enter? "ctrl + enter" too."""
+    key = spec.lower().split("+")[-1] if isinstance(spec, str) else ""
+    return key in ("\r", "\n") or key.strip() in ("enter", "return")
+
+
+# programs that run what comes after their name: app() asks first, as sh() does
+SHELLS = frozenset({"cmd", "powershell", "powershell_ise", "pwsh", "bash", "sh", "wsl", "wt", "conhost", "wscript", "cscript",
+                    "mshta", "rundll32", "regsvr32"})
+
+
+def split_program(cmd):
+    """Program and arguments of a command line: '"C:/a b/x.exe" -y' -> ("C:/a b/x.exe", "-y"). Without quotes, a path
+    with spaces ends where Windows ends it: at the first part of the line that is a file."""
+    m = re.match(r'\s*(?:"([^"]*)"|(\S+))\s*(.*)', cmd, re.S)
+    if not m:
+        return "", ""
+    if m[2] and re.search(r"[\\/]", m[2]):
+        line = cmd.strip()
+        for gap in re.finditer(r"\s+|$", line):
+            path = line[:gap.start()]
+            if os.path.isfile(path) or os.path.isfile(path + ".exe"):
+                return path, line[gap.end():]
+    return m[1] or m[2] or "", m[3].strip()
+
+
+def runs_commands(cmd):
+    """Does this command line hand something to run to a shell or a script host?"""
+    exe, rest = split_program(cmd)
+    return bool(rest) and re.sub(r"\.(exe|com)$", "", re.split(r"[\\/]", exe)[-1].lower()) in SHELLS
+
+
 def is_gone(err):
     """UIA's "element not available": the window or element was closed. Windows words it as a failed event."""
     return type(err).__name__ == "COMError" and bool(err.args) and err.args[0] == -2147220991
@@ -744,6 +776,22 @@ def _top_hwnds():
     return out
 
 
+_ATTRIBUTE = r"\[[^\[\]]*\]"
+for _ in range(3):  # [OutputType([Collections.Generic.List[string]])]
+    _ATTRIBUTE = rf"\[(?:[^\[\]]|{_ATTRIBUTE})*\]"
+# A PowerShell script with a using or param block, after blanks, comments and attributes
+_FIRST_STATEMENT = re.compile(rf"(?:\s|#[^\n]*\n|<#(?:(?!#>).)*#>|{_ATTRIBUTE})*(?:using|param)\b", re.I | re.S)
+
+
+def _console_text(raw):
+    """What a console program wrote: UTF-8, or the console's own code page when it does not follow the one asked for."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("oem", errors="replace")
+    return text.replace("\r\n", "\n")
+
+
 def _title(h):
     buf = ctypes.create_unicode_buffer(512)
     _u32.GetWindowTextW(h, buf, 512)
@@ -870,8 +918,8 @@ def _slot_behind(h, after, x=0, y=0, w=0, hp=0, flags=0x0013):
 _CLIP_STANDARD_HGLOBAL = frozenset({1, 7, 8, 13, 15, 16, 17})  # TEXT, OEMTEXT, DIB, UNICODETEXT, HDROP, LOCALE, DIBV5
 _CLIP_SKIP_NAMES = frozenset({"DataObject", "Ole Private Data", "Embed Source", "Embedded Object",
                               "Link Source", "ObjectLink", "OwnerLink"})
-_CLIP_MAX_FORMAT_BYTES = 32 * 1024 * 1024
-_CLIP_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_CLIP_MAX_FORMAT_BYTES = 256 * 1024 * 1024  # a screenshot of two 4K monitors is 66 MB, in two formats
+_CLIP_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 _CLIP_MUTEX_NAME = "Local\\winhands-clipboard"
 PASTE_READ_TIMEOUT = 3.0  # s paste() waits for the app to read the clipboard before restoring the user's
 _CLIP_HISTORY_FORMATS = None
@@ -1004,9 +1052,14 @@ def _clip_set_transient(text):
         _mu.CloseClipboard()
 
 
+class ClipboardTooBig(RuntimeError):
+    pass
+
+
 def _clip_save():
     """Snapshot all copyable HGLOBAL clipboard formats (text, DIB/DIBV5 screenshots, HDROP files, HTML,
-    RTF, PNG, custom registered formats) so copy()/paste() never wipes non-text user clipboard content."""
+    RTF, PNG, custom registered formats) so copy()/paste() never wipes non-text user clipboard content.
+    Raises when something is too big to keep: using the clipboard would lose it."""
     if _clip_get is not _CLIP_GET_ORIG or _clip_set is not _CLIP_SET_ORIG:
         return ("__text__", _clip_get())
     if not _open_clip():
@@ -1022,7 +1075,11 @@ def _clip_save():
                 h = _mu.GetClipboardData(fmt)
                 if h:
                     sz = _mk.GlobalSize(h)
-                    if 0 < sz <= _CLIP_MAX_FORMAT_BYTES and total + sz <= _CLIP_MAX_TOTAL_BYTES:
+                    if sz > _CLIP_MAX_FORMAT_BYTES or total + sz > _CLIP_MAX_TOTAL_BYTES:
+                        raise ClipboardTooBig(f"the user's clipboard holds {sz >> 20} MB, too much to keep and put back: "
+                                              "nothing was done. Ask the user to copy something smaller, then try "
+                                              "again")
+                    if sz > 0:
                         p = _mk.GlobalLock(h)
                         if p:
                             try:
@@ -1085,7 +1142,11 @@ def _clip_same_app(h):
 def _clip_keep(prev, ours, h=0):
     """What to give back at the end: a newer copy of the user's when there is one, else `prev`."""
     if _clip_foreign(ours, h):
-        new = _clip_save()
+        try:
+            new = _clip_save()
+        except ClipboardTooBig:  # the user's copy stays where it is
+            raise ClipboardTooBig("the user copied something too big to keep while winhands was using the clipboard, so it "
+                                  "stopped half-way: check the field before trying again") from None
         return prev if new is None else new
     return prev
 
@@ -1824,6 +1885,34 @@ def _chromium_box(rect, zoomed):
     return max(rect[0], vx0), max(rect[1], vy0), min(rect[2], vx1), min(rect[3], vy1)
 
 
+def _see_through(x):
+    """Does this window let see what is behind it, or can we not tell? Click-through, layered unless it is fully opaque
+    without a color key, not a rectangle, or cloaked."""
+    ex = getattr(_u32, "GetWindowLongW", lambda *a: 0)(x, -20) & 0xFFFFFFFF
+    if ex & 0x20:                                    # WS_EX_TRANSPARENT
+        return True
+    if ex & 0x80000:                                 # WS_EX_LAYERED
+        alpha, flags = ctypes.c_ubyte(0), _W.DWORD(0)
+        get_attr = getattr(_u32, "GetLayeredWindowAttributes", None)
+        try:
+            ok = bool(get_attr and get_attr(x, None, ctypes.byref(alpha), ctypes.byref(flags)))
+        except Exception:
+            ok = False
+        if not ok or (flags.value & 2 and alpha.value < 255) or flags.value & 1:  # LWA_ALPHA < 255 / LWA_COLORKEY
+            return True
+    rgn_box = getattr(_u32, "GetWindowRgnBox", None)
+    if rgn_box:
+        try:
+            if rgn_box(x, ctypes.byref(ctypes.wintypes.RECT())) == 3:  # COMPLEXREGION
+                return True
+        except Exception:
+            pass
+    try:
+        return _is_cloaked(x)
+    except Exception:
+        return False
+
+
 def _occluder_rect(x):
     """(l, t, r, b) that top-level window x occludes for Chromium's NativeWindowOcclusionTrackerWin, else None.
     Mirrors gfx::IsWindowVisibleAndFullyOpaque, so a ghost slot winhands calls uncovered is one where Blink keeps
@@ -1838,35 +1927,11 @@ def _occluder_rect(x):
         return None
     get_long = getattr(_u32, "GetWindowLongW", lambda *a: 0)
     ex = get_long(x, -20) & 0xFFFFFFFF
-    if ex & 0x20:                                    # WS_EX_TRANSPARENT
-        return None
     if ex & 0x80 and cls != "Shell_TrayWnd":         # WS_EX_TOOLWINDOW
         return None
-    if ex & 0x80000:                                 # WS_EX_LAYERED
-        alpha, flags = ctypes.c_ubyte(0), _W.DWORD(0)
-        get_attr = getattr(_u32, "GetLayeredWindowAttributes", None)
-        try:
-            ok = bool(get_attr and get_attr(x, None, ctypes.byref(alpha), ctypes.byref(flags)))
-        except Exception:
-            ok = False
-        if not ok or (flags.value & 2 and alpha.value < 255) or flags.value & 1:  # LWA_ALPHA < 255 / LWA_COLORKEY
-            return None
+    if _see_through(x):
+        return None
     r = ctypes.wintypes.RECT()
-    rgn_box = getattr(_u32, "GetWindowRgnBox", None)
-    if rgn_box:
-        try:
-            if rgn_box(x, ctypes.byref(r)) == 3:     # COMPLEXREGION
-                return None
-        except Exception:
-            pass
-    dwm_get = getattr(_dwm, "DwmGetWindowAttribute", None)
-    if dwm_get:
-        cloaked = ctypes.c_int(0)
-        try:
-            if dwm_get(x, 14, ctypes.byref(cloaked), 4) == 0 and cloaked.value:  # DWMWA_CLOAKED
-                return None
-        except Exception:
-            pass
     if not _u32.GetWindowRect(x, ctypes.byref(r)) or r.right <= r.left or r.bottom <= r.top:
         return None
     if (get_long(x, -16) & 0x80000000 and not cls.startswith("Chrome_WidgetWin_")    # WS_POPUP
@@ -1929,6 +1994,46 @@ def _rect_covered(box, target_hwnd=0, stop_after=0, only=None, hwnds=None):
 
 
 _RECT_COVERED_ORIG = _rect_covered
+
+
+def _uncovered(h, box):
+    """Is some part of the screen box, all of it on window h, not under the windows in front of h? Any of them counts, a
+    borderless game too (_rect_covered only knows what Chromium takes as a cover)."""
+    left = [box]
+    for x in _top_hwnds():
+        if x == h:
+            break
+        r = ctypes.wintypes.RECT()
+        if _u32.IsIconic(x) or _see_through(x) or not _frame_rect(x, r):
+            continue
+        parts = []
+        for a, b, c, d in left:
+            u0, v0, u1, v1 = max(a, r.left), max(b, r.top), min(c, r.right), min(d, r.bottom)
+            parts += [(a, b, c, d)] if u1 <= u0 or v1 <= v0 else [
+                p for p in ((a, b, c, v0), (a, v1, c, d), (a, v0, u0, v1), (u1, v0, c, v1)) if p[0] < p[2] and p[1] < p[3]]
+        left = parts
+        if not left:
+            return False
+    return True
+
+
+def _in_sight(h, box):
+    """Does any part of the screen box show window h? By the windows in front of it, and also point by point: one of
+    them can let see through without saying so."""
+    x0, y0, x1, y1 = box
+    if x1 <= x0 or y1 <= y0:
+        return False
+    if _uncovered(h, box):
+        return True
+    xs, ys = ((*range(a, b, max(8, (b - a) // 40)), b - 1) for a, b in ((x0, x1), (y0, y1)))
+    root = lambda w: _u32.GetAncestor(w, 2) or w  # GA_ROOT
+    return any(root(_u32.WindowFromPoint(_W.POINT(x, y))) == h for y in ys for x in xs)
+
+
+def _is_cloaked(h):
+    """Is it hidden by Windows: on another virtual desktop, or a suspended store app?"""
+    get, cloaked = getattr(_dwm, "DwmGetWindowAttribute", None), ctypes.c_int(0)
+    return bool(get and get(h, 14, ctypes.byref(cloaked), 4) == 0 and cloaked.value)  # DWMWA_CLOAKED
 
 
 def _is_occluded(h, ghost=False):
@@ -2206,6 +2311,17 @@ def free_children():
         pass  # the parked windows matter more
 
 
+def _left_away(h):
+    """Did a parked window stay off-screen or as a sliver at the side of a monitor, or will it open there? One that was
+    minimized while it was parked does: Windows took the parking place for its normal one."""
+    if _u32.IsIconic(h):
+        wp = _WP(ctypes.sizeof(_WP))
+        n = wp.rcNorm
+        return bool(_u32.GetWindowPlacement(h, ctypes.byref(wp))) and not _on_screen((n.left, n.top, n.right, n.bottom))
+    r = ctypes.wintypes.RECT()
+    return bool(_u32.GetWindowRect(h, ctypes.byref(r))) and (_is_parked_rect(r, h) or _is_stray(h))
+
+
 def recover_ghosts():
     """Put back the windows that a dead winhands left parked off-screen at (-16000, 0), minimized where they were.
     A window the user already moved back on screen is left alone. Returns how many were restored."""
@@ -2224,15 +2340,19 @@ def recover_ghosts():
             rows = {}
         for hs, v in rows.items():
             h = int(hs)
-            r = ctypes.wintypes.RECT()
-            if not _u32.IsWindow(h) or not _u32.GetWindowRect(h, ctypes.byref(r)) or not _is_parked_rect(r, h):
+            if not _u32.IsWindow(h) or not _left_away(h):
                 continue
             if WindowLocks().other_active(h):
                 continue  # another live winhands session took over this window: do not minimize under it
             P = ctypes.wintypes.POINT
-            was_vis = v[1] in (1, 3)
-            wp = _WP(ctypes.sizeof(_WP), v[0], 4 if was_vis else 7, P(v[2], v[3]), P(v[4], v[5]), ctypes.wintypes.RECT(*v[6:10]))
+            iconic = bool(_u32.IsIconic(h))  # the user minimized it since: it stays so
+            opened = not iconic and getattr(_u32, "GetForegroundWindow", lambda: 0)() == h and _is_stray(h)
+            was_vis = v[1] in (1, 3) and not iconic and not opened
+            wp = _WP(ctypes.sizeof(_WP), v[0] | (2 if v[1] == 3 else 0), 4 if was_vis else 7, P(v[2], v[3]), P(v[4], v[5]),
+                     ctypes.wintypes.RECT(*v[6:10]))
             _sane_placement(wp)
+            if opened:  # the user has it in front, as a sliver: now they see it
+                wp.showCmd = 3 if wp.flags & 2 else 9  # SW_SHOWMAXIMIZED else SW_RESTORE
             style = getattr(_u32, "GetWindowLongW", lambda *a: 0)(h, -16)
             if style & 0x40000000:  # marked as a child window by a session that died meanwhile (inputs._as_child)
                 _u32.SetWindowLongW(h, -16, style & ~0x40000000)
@@ -2240,7 +2360,7 @@ def recover_ghosts():
                 _u32.SetWindowPos(dlg, 0, wp.rcNorm.left + 60, wp.rcNorm.top + 60, 0, 0, 0x0015)  # NOSIZE|NOZORDER|NOACTIVATE
             for dlg in _owned(h):
                 _restore_alpha(dlg)
-            if not was_vis:
+            if not was_vis and not opened:
                 _u32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE: back to the taskbar, never steals focus
             _u32.SetWindowPlacement(h, ctypes.byref(wp))
             if was_vis:
@@ -2592,6 +2712,7 @@ class FocusGuard:
         self._kbd_switch_t = 0.0
         self._switch_click_t = -9.0  # when the user last pressed the mouse on the taskbar or a thumbnail
         self._user_min_t = 0.0     # when the user last minimized the window they had in front
+        self._user_min_h = 0       # which one it was
         self.done_grace = False    # True only during the short post-done() tail, NEVER between active steps
         self._retry_t = 0.0        # when to try again to give the front back (0: nothing pending)
         self._outside = 0          # last window in front that this session does not drive
@@ -2773,8 +2894,10 @@ class FocusGuard:
             self._hand_over(hwnd, "user picked a parked window that had the foreground")
             return
         if hwnd == self.user:
-            self._user_min_t = time.monotonic()
+            self._user_min_t, self._user_min_h = time.monotonic(), hwnd
         if time.monotonic() > self.until:
+            if d and hwnd in (getattr(d, "ghosts", None) or ()) and self.on_minimize:
+                self.on_minimize(hwnd)  # still parked: left like this, Windows would open it off-screen
             return
         self._notify_visibility(hwnd)
         win_h = getattr(d, "_win_hwnd", 0) if d else 0
@@ -2982,8 +3105,11 @@ class FocusGuard:
         if not d or not (root in (getattr(d, "ghosts", None) or ())
                          or (root in self._live_hwnds() and _parked_far(root))):
             return 0
-        if time.monotonic() - self._user_min_t < 0.5:
-            return 0  # the user minimized their window and Windows activated the next one by itself
+        if (time.monotonic() - self._user_min_t < 0.5
+                and not (root == self._user_min_h and self._switch_click_t > self._user_min_t)):
+            # the user minimized their window and Windows activated the next one by itself. The same one is a pick only
+            # with a new click on the taskbar: the one before put it away
+            return 0
         if self.user and not (_u32.IsWindow(self.user) and getattr(_u32, "IsWindowVisible", lambda _: 1)(self.user)):
             return 0  # same when they closed it (from its taskbar thumbnail, say)
         if h != root or _class_name(h) == "#32770":
@@ -3921,6 +4047,28 @@ class Desk:
             _give_foreground(h)
         return self._seen(h)
 
+    def picked_slivers(self):
+        """Parked windows that show only a sliver at the corner of a monitor: Windows and Chromium move them there when
+        they restore them. -> the one in front, when the user opened it and wants to see it. The others go off-screen
+        again. One that activated itself is left to the guard, which gives the front back."""
+        picked = []
+        with self._glock():
+            fg = _u32.GetForegroundWindow()
+            if not fg:
+                return picked  # the front is changing hands, maybe to one of these: look the next time
+            front = _root_owner(fg) or fg
+            for h in list(self.ghosts):
+                if not _is_stray(h):
+                    continue
+                if h == front:
+                    if inputs.user_idle() < 3 or _told_picked(h):  # (it is looked at every 2 s)
+                        picked.append(h)
+                    continue
+                r = ctypes.wintypes.RECT()
+                _u32.GetWindowRect(h, ctypes.byref(r))
+                _u32.SetWindowPos(h, 1, self._offscreen_slot(h, r.right - r.left), 0, 0, 0, 0x0011)  # NOSIZE|NOACTIVATE
+        return picked
+
     def reveal_unoccluded(self, _hwnd=0):
         """Called when the user minimizes/moves/closes their covering front window: restore any occlusion-shielded
         browser whose original screen rect is no longer 100% covered by the windows that were originally above it."""
@@ -4223,6 +4371,26 @@ class Desk:
                     self.parker.start()
         return failed
 
+    def _back_minimized(self, h):
+        """Parked window h will go back minimized, also one that was found open."""
+        if h in self.__dict__.get("_occluded_ghosts", ()):
+            self._occluded_ghosts.discard(h)
+            self.__dict__.get("_occluded_rects", {}).pop(h, None)
+            self.__dict__.get("_occluded_above", {}).pop(h, None)
+        wp0 = self.ghosts.get(h)
+        if isinstance(wp0, _WP) and wp0.showCmd != 2:  # also one that another session found open
+            if wp0.showCmd == 3:
+                wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
+            wp0.showCmd = 2
+            self.ghosts[h] = wp0
+
+    def put_away(self, h):
+        """The user minimized parked window h and no task needs it: it stays minimized, and opens in its place."""
+        with self._glock():
+            if h in self.ghosts:
+                self._back_minimized(h)
+                self.unghost(h, minimize=True)
+
     def minimize(self, target=None):
         """Put a window into background Ghost Mode (minimized/invisible to the user, active for winhands)."""
         self.acted = True
@@ -4231,16 +4399,7 @@ class Desk:
         w = self.resolve(target)
         h = w.NativeWindowHandle
         with self._glock():
-            if h in self.__dict__.get("_occluded_ghosts", ()):
-                self._occluded_ghosts.discard(h)
-                self.__dict__.get("_occluded_rects", {}).pop(h, None)
-                self.__dict__.get("_occluded_above", {}).pop(h, None)
-            wp0 = self.ghosts.get(h)
-            if isinstance(wp0, _WP) and wp0.showCmd != 2:  # also one that another session found open
-                if wp0.showCmd == 3:
-                    wp0.flags |= 2  # WPF_RESTORETOMAXIMIZED
-                wp0.showCmd = 2
-                self.ghosts[h] = wp0
+            self._back_minimized(h)
             if h not in self.ghosts:
                 if not _u32.IsIconic(h):
                     wp0 = _WP(ctypes.sizeof(_WP))
@@ -4313,6 +4472,28 @@ class Desk:
         nm = self._win_name(w)
         if any(d in nm.lower() for d in self.deny):
             raise PermissionError(f"window {nm!r} is on the denylist")
+
+    def deny_window(self, h):
+        """For input that names no element, only a point or a handle: refuse a denylisted window."""
+        nm = _title(_u32.GetAncestor(h, 2) or h)  # GA_ROOT
+        if any(d in nm.lower() for d in self.deny):
+            raise PermissionError(f"window {nm!r} is on the denylist: nothing was sent to it")
+
+    def deny_region(self, region=None):
+        """For a capture of the screen, which shows whatever is there: refuse one with a denylisted window in view."""
+        x0, y0, x1, y1 = region or _virtual_bounds()
+        for h in _top_hwnds():
+            nm = _title(h)
+            if not any(d in nm.lower() for d in self.deny) or _u32.IsIconic(h):
+                continue
+            r = ctypes.wintypes.RECT()
+            if not _frame_rect(h, r):  # (without the invisible border, which reaches the next monitor)
+                continue
+            seen = (max(x0, r.left), max(y0, r.top), min(x1, r.right), min(y1, r.bottom))
+            if _is_cloaked(h) or not _in_sight(h, seen):
+                continue
+            raise PermissionError(f"window {nm!r} is on the denylist and is in view there: use a region without it, or "
+                                  "observe(target=...) the window to work in")
 
     def resolve(self, target=None):
         """hwnd int, title substring, or None (current target, else foreground window)."""
@@ -4430,9 +4611,29 @@ class Desk:
         tgt = self._info(w or self.resolve())
         infos = (tgt,) if (inputs.virtual and not real) else (self.foreground_info(), tgt)
         for i in infos:
-            if i and _class_name(i["hwnd"]) != "#32770" and is_chat(i["exe"], i["title"]):
-                raise GuardBlocked(f"Enter would go to chat app {i['title']!r} ({i['exe']}): "
-                                   "ask the user, then run(..., confirm=True)")
+            if i:
+                self._enter_asks(i["hwnd"], i["exe"], i["title"])
+
+    @staticmethod
+    def _enter_asks(h, exe, title):
+        if _class_name(h) != "#32770" and is_chat(exe, title):
+            raise GuardBlocked(f"Enter would go to chat app {title!r} ({exe}): "
+                               "ask the user, then run(..., confirm=True)")
+
+    def enter_guard(self, h):
+        """_chat_guard for the helpers that send keys to a window without naming an element (press, vkey, vtext...)."""
+        if h and not self.confirmed:
+            h = _u32.GetAncestor(h, 2) or h  # GA_ROOT
+            self._enter_asks(h, _exe(_pid(h)), _title(h))
+
+    def _break_guard(self, text, w=None, real=False):
+        """A line break that is typed is an Enter: in a chat app it sends what came before it."""
+        if "\n" in text or "\r" in text:
+            self._chat_guard(w, real=real)
+
+    def _risky_guard(self, rec):
+        if risky(rec["name"]) and rec.get("role") not in NON_RISKY_CLICK_ROLES and not self.confirmed:
+            raise GuardBlocked(f"clicking {rec['name']!r} is risky: ask the user, then run(..., confirm=True)")
 
     def windows(self):
         """Top-level windows: hwnd, title, exe, bounds, state (pure Win32, zero COM calls)."""
@@ -5210,9 +5411,11 @@ class Desk:
             d["_acted_at"] = None  # nothing was done, and the wait is over: the next missing name fails at once
         return ids
 
-    def _id(self, i, name, role):
+    def _id(self, i, name, role, anything=False):
         if i is not None:
             return i
+        if not name and not role and not anything:
+            raise ValueError("say which element: an id, name= or role= (the id given was None)")
         closed = None
         try:
             ids = self.find(role=role, name=name, raw=True)
@@ -5658,8 +5861,7 @@ class Desk:
         self.acted = True
         i = self._id(id, name, role)
         rec, live = self._checked(i)
-        if risky(rec["name"]) and rec.get("role") not in NON_RISKY_CLICK_ROLES and not self.confirmed:
-            raise GuardBlocked(f"clicking {rec['name']!r} is risky: ask the user, then run(..., confirm=True)")
+        self._risky_guard(rec)
         if (rec.get("frame") and rec["role"] == "button" and rec["name"].strip().lower() in _BTN["close"]
                 and not self.confirmed and self._is_strip_tab(rec["hwnd"], live["rect"][1])):
             raise GuardBlocked(f"id {i} {rec['name']!r} is the browser's own button: it closes the tab or the whole window, "
@@ -5820,6 +6022,35 @@ class Desk:
                 return None
             time.sleep(0.03)
         return False
+
+    def _quiet_point(self, rec, live):
+        """Where a click on this element presses nothing that the last snapshot showed: the middle of what is in view of
+        it, or a point around that, in a text field only when there is no other place; None when there is none."""
+        lx0, ly0, lx1, ly1 = live["rect"]
+        x0, y0 = (rec.get("rect") or live["rect"])[:2]
+        dx, dy = lx0 - x0, ly0 - y0  # the page moved since the snapshot; a fixed panel over it did not
+
+        def cut(a, b, lo, hi):  # (all of it when they do not meet: the snapshot is from before it moved there)
+            return (max(a, lo), min(b, hi)) if max(a, lo) < min(b, hi) else (a, b)
+        if rec.get("clip_y"):
+            ly0, ly1 = cut(ly0, ly1, *self._viewport_y(rec, live))
+        w = ctypes.wintypes.RECT()
+        if _frame_rect(rec["hwnd"], w):
+            (lx0, lx1), (ly0, ly1) = cut(lx0, lx1, w.left, w.right), cut(ly0, ly1, w.top, w.bottom)
+        near, fields = [], []
+        for n in (rec, *_active_nodes(self.__dict__.get("flat", {}).get(rec["hwnd"], ()))):
+            if n["role"] == "edit":
+                fields.append(n["rect"])
+            elif n["role"] != "document" and (
+                    n["role"] in INTERACTIVE or any(n.get(k) for k in ("invoke", "toggle_ok", "sel_ok", "expand_ok"))):
+                near.append(n["rect"])
+
+        def free(x, y, taken):
+            return not any(a <= u < c and b <= v < e for a, b, c, e in taken for u, v in ((x, y), (x - dx, y - dy)))
+        parts = (0.5, 0.25, 0.75, 0.1, 0.9, 0.02, 0.98)
+        spots = sorted(((px, py) for px in parts for py in parts), key=lambda p: abs(p[0] - 0.5) + abs(p[1] - 0.5))
+        spots = [(lx0 + int((lx1 - lx0) * px), ly0 + int((ly1 - ly0) * py)) for px, py in spots]
+        return next((p for taken in (near + fields, near) for p in spots if free(*p, taken)), None)
 
     def _free_x(self, rec, live, y):
         """Where to click at height y, just below this thin field, without pressing another control that the last
@@ -6687,7 +6918,7 @@ class Desk:
             self._require_focus(rec, live, h)  # let Chromium process posted click + move DOM focus before Ctrl+A
 
             def write():
-                if value and ("\n" in value or len(value) > 20 or any(c in value for c in "({[\"'")):
+                if value and ("\n" in value or "\r" in value or len(value) > 20 or any(c in value for c in "({[\"'")):
                     # Always replace=True (ctrl+a + backspace + ctrl+v on initial try & retry) so formulas never append
                     self.paste(value, hwnd=h, replace=True, _retry_rec=(rec, live))
                     return
@@ -6732,6 +6963,9 @@ class Desk:
         i = self._id(id, name, role)
         rec, live = self._checked(i)
         h = rec["hwnd"]
+        if what in ("invoke", "toggle", "select") or (  # (in a browser the other two can be a plain click)
+                what in ("expand", "collapse") and _class_name(h).startswith("Chrome_WidgetWin_")):
+            self._risky_guard(rec)
         self._reset_wake(h)
         c = self._ctl(rec)
         x0, y0, x1, y1 = live["rect"]
@@ -6843,7 +7077,7 @@ class Desk:
         """True when Chromium text entry should use atomic Ctrl+V paste instead of WM_CHAR:
         non-BMP chars (emojis would split into unpaired UTF-16 surrogates), newlines, or longer captions
         that Lexical/Draft.js/WhatsApp/Meta Business Suite rich-text editors drop under raw WM_CHAR."""
-        return "\n" in text or len(text) > 20 or any(ord(c) > 0xFFFF for c in text)
+        return "\n" in text or "\r" in text or len(text) > 20 or any(ord(c) > 0xFFFF for c in text)
 
     def type(self, text, id=None, name=None, role=None, enter=False, real=False):
         """With a target: SetValue if settable (instant, background) else background virtual click + WM_CHAR/paste.
@@ -6874,6 +7108,11 @@ class Desk:
                     if enter and inputs.virtual and not real:
                         inputs.vclick_at(cx, cy, hwnd=h)
                     self._set_text(rec, text)
+                except inputs.InputNotDelivered:
+                    raise  # the app may still take that text: typing it as well would write it twice
+                except Exception:
+                    pass  # this field cannot be set: type into it below
+                else:
                     if enter:
                         if inputs.virtual and not real:
                             time.sleep(0.03)
@@ -6882,8 +7121,6 @@ class Desk:
                             self._front(w)
                             inputs.press("enter")
                     return
-                except Exception:
-                    pass
             if inputs.virtual and not real:
                 self._reset_wake(h)
                 if is_chrome and self._is_address_bar(rec):
@@ -6960,6 +7197,7 @@ class Desk:
                     else:
                         inputs.vtext(text, hwnd=h)
                 else:
+                    self._break_guard(text, w)
                     inputs.vclick_at(cx, cy, hwnd=h)
                     time.sleep(0.04)
                     inputs.vtext(text, hwnd=h)
@@ -6979,10 +7217,12 @@ class Desk:
             if _class_name(h).startswith("Chrome_WidgetWin_") and self._needs_paste(text):
                 self.paste(text, hwnd=h)
             else:
+                self._break_guard(text, w)
                 inputs.vtext(text, hwnd=h)
             if enter:
                 inputs.vkey("enter", hwnd=h)
             return
+        self._break_guard(text, w, real=True)
         self._front(w)
         inputs.text(text)
         if enter:
@@ -6995,7 +7235,7 @@ class Desk:
         self.acted = True
         if not real:
             self._target_there()
-        if isinstance(spec, str) and spec.lower().split("+")[-1] in ("enter", "return"):
+        if presses_enter(spec):
             self._chat_guard(real=real)
         if inputs.virtual and not real:
             w = self.resolve()
@@ -7018,14 +7258,17 @@ class Desk:
         center = lambda n: ((n["rect"][0] + n["rect"][2]) // 2, (n["rect"][1] + n["rect"][3]) // 2)
         def step(k):
             """One shortcut. False: its button or tab was not found."""
-            nodes = flatten(self._tree(w, h in self.ghosts))
+            tree = self._tree(w, h in self.ghosts)
+            page = {id(n) for doc in _top_docs(tree) for n in all_nodes(doc)}  # its own "Back" is not the browser's
+            nodes = flatten(tree)
             all_tabs = [n for n in nodes if n["role"] == "tab item"]
             strip_tabs = [n for n in all_tabs if self._is_strip_tab(h, n["rect"][1])]
             tabs = strip_tabs or all_tabs
             sel = next((i for i, t in enumerate(tabs) if t.get("selected")), None)
             target = None
             if kind == "button":
-                target = next((n for n in nodes if n["role"] == "button" and n["name"].strip().lower() in _BTN[arg]), None)
+                target = next((n for n in nodes if n["role"] == "button" and id(n) not in page
+                               and n["name"].strip().lower() in _BTN[arg]), None)
             elif kind == "close_tab" and sel is not None:
                 r = tabs[sel]["rect"]
                 target = next((n for n in nodes if n["role"] == "button" and n["name"].strip().lower() in _BTN["close"]
@@ -7116,7 +7359,7 @@ class Desk:
             raise ValueError(f"scroll(): dir={dir!r} is not possible here, only 'up' or 'down'")
         page = id is None and name is None and role is None
         self.acted = True
-        i = self._id(id, name, role)
+        i = self._id(id, name, role, anything=True) if page else self._id(id, name, role)
         try:
             rec, live = self._checked(i, allow_container_rename=True)
         except TypeError:
@@ -7182,7 +7425,11 @@ class Desk:
                             pass
                 if page:  # the click below would press whatever is in the middle of the page
                     raise LookupError("scroll(): nothing here scrolls as a whole; say what to scroll: scroll(id, 'down')")
-                inputs.vclick_at(cx, cy, hwnd=h)
+                spot = self._quiet_point(rec, live)
+                if spot is None:
+                    raise LookupError("scroll(): this does not scroll by itself, and a click to give it the keyboard would "
+                                      "press something in it; scroll() the page or a list that holds it")
+                inputs.vclick_at(*spot, hwnd=h)
                 self._wait_focus(rec, timeout=0.35)
                 time.sleep(0.08)
                 key = ("pgup" if dir == "up" else "pgdn") if abs(n) >= 3 else ("up" if dir == "up" else "down")
@@ -7454,14 +7701,23 @@ class Desk:
 
     def app(self, cmd, title=None, timeout=15.0, background=False):
         """Launch a program / path / URI (e.g. shell:AppsFolder\\<AUMID>) and target its window."""
+        ok, exists = bool(self.__dict__.get("confirmed")), os.path.exists(cmd)
+        if not exists:  # %LOCALAPPDATA%\x.exe, as cmd.exe reads it (os.path.expandvars also takes PowerShell's $path)
+            cmd = re.sub(r"%([^%]+)%", lambda m: os.environ.get(m[1], m[0]), cmd)
+            exists = os.path.exists(cmd)
+        if not ok and not exists and runs_commands(cmd):
+            raise GuardBlocked(f"app({cmd!r}) would run commands: ask the user, then run(..., confirm=True)")
+        if re.match(r"\s*https?:", cmd, re.I):
+            raise ValueError("app() does not open web pages: open_url('https://...') opens one in the background")
         self.acted = True
         before = set(_top_hwnds()) - self.hidden
         fg0 = _u32.GetForegroundWindow()
         keep = inputs.virtual and not inputs.consent and _user_window(fg0)  # the user's game/video/work stays in front
-        if re.match(r"^[a-z][a-z0-9+.-]*:(?![\\/])", cmd, re.I):
+        if re.match(r"^[a-z][a-z0-9+.-]+:", cmd, re.I):  # (one letter is a drive)
             os.startfile(cmd)  # URI / shell: activation runs outside our process tree
         else:
-            self._spawn(f'"{cmd}"' if os.path.exists(cmd) else cmd, show=7 if background else 4 if keep else None)
+            self._spawn(f'"{cmd}"' if exists else cmd, show=7 if background else 4 if keep else None,
+                        **({"shell": True} if ok else {}))
         end = time.time() + timeout
         transient = None
         tl = title.lower() if title else None
@@ -7820,12 +8076,18 @@ class Desk:
         return cmd
 
     @staticmethod
-    def _spawn(cmd, show=None):
+    def _spawn(cmd, show=None, shell=False):
         """Launch outside our process tree: MCP clients put the server in a kill-on-close job, so
         a plain child app would die (unsaved work included) when the session ends. Never inherit
         our stdio either: under MCP stdio it would corrupt/hold the protocol pipe.
-        show: nCmdShow for the app's first window (4 SW_SHOWNOACTIVATE, 7 SW_SHOWMINNOACTIVE); apps may ignore it."""
+        show: nCmdShow for the app's first window (4 SW_SHOWNOACTIVATE, 7 SW_SHOWMINNOACTIVE); apps may ignore it.
+        shell=True lets cmd.exe read a line that is not a program ("start x", "a & b"): only with the user's yes."""
         cmd = Desk._resolve_app_cmd(cmd)
+        exe, rest = split_program(cmd)
+        found = exe if os.path.isfile(exe) else shutil.which(exe)
+        if not shell and found and found.lower().endswith((".cmd", ".bat")) and re.search(r"[&|<>^%\r\n]", rest):
+            # Windows runs these through cmd.exe, which reads the arguments too, whoever starts them
+            raise GuardBlocked(f"app({cmd!r}) has shell syntax: ask the user, then run(..., confirm=True)")
         try:  # WMI (WmiPrvSE) creates it in this session, outside any job we are in (nested
             # jobs make CREATE_BREAKAWAY_FROM_JOB silently keep the child in the inner job)
             import win32com.client
@@ -7841,16 +8103,35 @@ class Desk:
         except Exception:
             pass
         io = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
-        try:  # shell syntax WMI can't run: best effort breakaway
-            subprocess.Popen(cmd, shell=True, **io, creationflags=subprocess.DETACHED_PROCESS
+        if found and rest and not shell and not found.lower().endswith((".exe", ".com", ".cmd", ".bat")):
+            os.startfile(found, "open", rest, "", 1 if show is None else show)  # a script or document, with its program
+            return
+        if found and not shell:
+            if not rest:  # one path and nothing else: cmd.exe opens a document, and asks for a program that needs an admin
+                cmd, shell = f'"{found}"', True
+            else:
+                cmd = f'"{found}" {rest}'
+        try:  # what WMI can't run: best effort breakaway
+            subprocess.Popen(cmd, shell=shell, **io, creationflags=subprocess.DETACHED_PROCESS
                              | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_BREAKAWAY_FROM_JOB)
         except OSError:
-            subprocess.Popen(cmd, shell=True, **io, creationflags=subprocess.DETACHED_PROCESS)
+            try:
+                subprocess.Popen(cmd, shell=shell, **io, creationflags=subprocess.DETACHED_PROCESS)
+            except FileNotFoundError:
+                raise FileNotFoundError(f"no program {exe!r}: give a path, a program on the PATH or an address like "
+                                        "ms-settings:display") from None
+            except OSError as e:
+                if getattr(e, "winerror", 0) != 740 or not found:  # ERROR_ELEVATION_REQUIRED: Windows asks the user
+                    raise
+                os.startfile(found, "open", rest)
 
     def sh(self, cmd, timeout=30, confirm=None):
         """confirm is not a value of sh(): run(..., confirm=True) is what the user's yes allows."""
         if not self.confirmed:
             raise GuardBlocked("sh() runs shell commands: ask the user, then run(..., confirm=True)")
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=timeout)
-        return (r.stdout + r.stderr).strip()[:2000]
+        utf8 = "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}\n"
+        if _FIRST_STATEMENT.match(cmd):
+            utf8 = ""  # PowerShell takes these only as the first statement of a script
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", utf8 + cmd], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=timeout)
+        return (_console_text(r.stdout) + _console_text(r.stderr)).strip()[:2000]

@@ -554,6 +554,7 @@ def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, t
         return 1
     moved = []
     monkeypatch.setattr(uia, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetWindowRect=rect,
+                                                       IsIconic=lambda h: 0, IsWindowVisible=lambda h: 1,
                                                        ShowWindow=lambda h, c: 1,
                                                        SetWindowPlacement=lambda h, wp: placed.append(h) or 1,
                                                        SetWindowPos=lambda h, *a: moved.append((h, a[1], a[2])) or 1))
@@ -570,6 +571,57 @@ def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, t
     assert moved == [(9, 70, 80)]  # the dialog goes back on screen, near where its owner returns
     assert restored == [9]
     assert not (tmp_path / "ghosts-111.json").exists() and (tmp_path / "ghosts-222.json").exists()
+
+
+def _dead_session(monkeypatch, tmp_path, rect, norm, iconic, front=0, row=None):
+    """Window 5, parked by a winhands that died, is at `rect` now and `norm` is where Windows would restore it."""
+    from types import SimpleNamespace
+    from winhands import uia
+    monkeypatch.setattr(uia, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(uia, "_alive_pid", lambda pid: False)
+    monkeypatch.setattr(uia, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(uia, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(uia, "_screen_area", lambda r: (-1920, 0, 0, 1032) if r[0] < 0 else (0, 0, 1920, 1032))
+    monkeypatch.setattr(uia, "_owned_offscreen", lambda h: [])
+    monkeypatch.setattr(uia, "_owned", lambda h: [])
+    monkeypatch.setattr(uia, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    placed, moved = [], []
+
+    def fill(r, v):
+        r.left, r.top, r.right, r.bottom = v
+        return 1
+
+    def place(h, p):
+        n = p._obj.rcNorm
+        placed.append((p._obj.showCmd, p._obj.flags & 2, (n.left, n.top, n.right, n.bottom)))
+        return 1
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+        IsWindow=lambda h: 1, IsWindowVisible=lambda h: 1, IsIconic=lambda h: iconic, ShowWindow=lambda h, c: 1,
+        GetForegroundWindow=lambda: front, GetWindowRect=lambda h, p: fill(p._obj, rect),
+        GetWindowPlacement=lambda h, p: fill(p._obj.rcNorm, norm), SetWindowPlacement=place,
+        SetWindowPos=lambda *a: moved.append(a) or 1))
+    (tmp_path / "ghosts-111.json").write_text(uia.json.dumps({"5": row or [0, 2, 0, 0, 0, 0, 10, 20, 810, 620]}),
+                                              encoding="utf-8")
+    return uia.recover_ghosts(), placed, moved
+
+
+GONE, HOME_RECT, CORNER = (-32000, -32000, -31800, -31960), (10, 20, 810, 620), (-2690, 0, -1874, 600)
+
+
+def test_a_parked_window_that_was_minimized_opens_in_its_place_after_its_session_died(monkeypatch, tmp_path):
+    parked = (-16000, 0, -15200, 600)
+    for row, big in (([0, 2, 0, 0, 0, 0, *HOME_RECT], 0), ([0, 3, 0, 0, 0, 0, *HOME_RECT], 2)):
+        n, placed, _ = _dead_session(monkeypatch, tmp_path, GONE, parked, iconic=1, row=row)
+        assert n == 1 and placed == [(7, big, HOME_RECT)]                # still minimized: only where it opens changes
+    n, placed, _ = _dead_session(monkeypatch, tmp_path, GONE, (100, 100, 900, 700), iconic=1)
+    assert n == 0 and placed == []                                       # it opens on the screen already
+
+
+def test_a_sliver_left_by_a_dead_session_is_put_back(monkeypatch, tmp_path):
+    n, placed, _ = _dead_session(monkeypatch, tmp_path, CORNER, CORNER, iconic=0)
+    assert n == 1 and placed == [(7, 0, HOME_RECT)]
+    n, placed, moved = _dead_session(monkeypatch, tmp_path, CORNER, CORNER, iconic=0, front=5)
+    assert n == 1 and placed == [(9, 0, HOME_RECT)] and moved == []      # the user opened it: they get to see it
 
 
 def test_window_entry_picks_the_original_browser_window():
@@ -1552,6 +1604,7 @@ def test_recover_ghosts_also_restores_edge_parked_chromium(monkeypatch, tmp_path
         return 1
     monkeypatch.setattr(uia, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, GetWindowRect=rect, ShowWindow=lambda h, c: 1,
+        IsIconic=lambda h: 0, IsWindowVisible=lambda h: 1,
         SetWindowPlacement=lambda h, wp: placed.append(h) or 1, SetWindowPos=lambda *a: 1))
     monkeypatch.setattr(uia, "_dwm", SimpleNamespace(
         DwmSetWindowAttribute=lambda h, attr, val, sz: attrs.append((h, attr, val._obj.value)) or 0))
@@ -5518,6 +5571,80 @@ def test_parked_window_activated_by_windows_after_a_minimize_is_not_a_pick(monke
     g._min_event(0, 0x16, 77, 0, 0, 0, 0)                                # the user minimized their own window
     g.check(9)
     assert summoned == [] and g.user == 0
+
+
+def test_picking_the_window_right_after_minimizing_it_is_a_pick(monkeypatch):
+    g, gave, summoned = _pick_guard(monkeypatch, fg_user=9, idle=0.05)
+    minimized = []
+    g.on_minimize, g.desk._win_hwnd = minimized.append, 9
+    g.desk.ghosts = {}
+    g._min_event(0, 0x16, 9, 0, 0, 0, 0)
+    assert minimized == [9]
+    g.desk.ghosts = {9: None}                                            # winhands parked it
+    g.user, g.prev = 0, 1
+    g.check(9)                                                           # it came up by itself: that click put it away
+    assert summoned == []
+    _clicked_taskbar(g)
+    g.prev = 1
+    g.check(9)                                                           # and now they want it back at once
+    assert summoned == [9]
+
+
+def test_a_parked_window_minimized_while_the_guard_rests_is_not_forgotten(monkeypatch):
+    g, gave, summoned = _pick_guard(monkeypatch, idle=9.0)
+    minimized = []
+    g.on_minimize, g.until = minimized.append, 0.0
+    g._min_event(0, 0x16, 9, 0, 0, 0, 0)
+    assert minimized == [9]                                              # or Windows would open it off-screen
+    g._min_event(0, 0x16, 78, 0, 0, 0, 0)
+    assert minimized == [9] and summoned == []
+
+
+def test_a_parked_window_that_shows_a_sliver_is_given_to_the_user_or_put_away(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    d, moved, front = object.__new__(uia.Desk), [], [5]
+    d._ghost_lock, d.ghosts = uia.threading.RLock(), {5: None, 6: None}
+    monkeypatch.setattr(uia, "_is_stray", lambda h: h == 5)
+    d._offscreen_slot = lambda h, w: -16000
+
+    def rect(h, p):
+        p._obj.left, p._obj.right = CORNER[0], CORNER[2]
+        return 1
+    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: front[0], GetWindowRect=rect,
+                                                     GetAncestor=lambda h, k: h,
+                                                     SetWindowPos=lambda *a: moved.append(a) or 1))
+    idle, told = [0.5], []
+    monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle[0])
+    monkeypatch.setattr(uia, "_told_picked", lambda h, secs=5.0: h in told)
+    assert d.picked_slivers() == [5] and moved == []                     # in front: they opened it
+    idle[0] = 60.0
+    assert d.picked_slivers() == [] and moved == []                      # nobody is there: it activated itself
+    told.append(5)
+    assert d.picked_slivers() == [5] and moved == []
+    front[0], idle[0] = 0, 0.5
+    assert d.picked_slivers() == [] and moved == []                      # the front is changing hands: look later
+    front[0] = 77
+    assert d.picked_slivers() == []
+    assert moved == [(5, 1, -16000, 0, 0, 0, 0x0011)]                    # nobody did: off-screen, without the focus
+
+
+def test_a_covered_window_that_the_user_minimized_stays_minimized(monkeypatch):
+    from types import SimpleNamespace
+    from winhands import uia
+    for cmd, big in ((1, 0), (3, 2)):
+        d, shown = object.__new__(uia.Desk), []
+        d._ghost_lock, d.ghosts = uia.threading.RLock(), {9: _placement((10, 20, 810, 620), cmd)}
+        d._occluded_ghosts, d._occluded_rects, d._occluded_above = {9}, {9: (10, 20, 810, 620)}, {9: {77}}
+        d._other_session, d._unpark, d._leave_popups = (lambda h: None), (lambda h: None), (lambda h: None)
+        monkeypatch.setattr(uia, "_u32", SimpleNamespace(
+            IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77, ShowWindow=lambda h, c: shown.append(c),
+            SetWindowPlacement=lambda h, p: shown.append((p._obj.showCmd, p._obj.flags & 2)),
+            SetWindowPos=lambda *a: shown.append("moved")))
+        d.put_away(9)
+        assert shown == [7, (7, big)] and not d.ghosts and not d._occluded_ghosts
+        d.put_away(9)
+        assert len(shown) == 2                                           # not parked: nothing to do
 
 
 def test_taskbar_click_that_minimizes_a_parked_foreground_window_shows_it(monkeypatch):

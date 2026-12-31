@@ -136,7 +136,7 @@ def test_browser_shortcuts_wait_too(monkeypatch):
     d, sent, _ = _desk(monkeypatch, "", "button")
     bar = [{"role": "button", "name": "Volver a cargar", "rect": RECT}]
     monkeypatch.setattr(uia, "flatten", lambda t: bar)
-    monkeypatch.setattr(d, "_tree", lambda *a: None, raising=False)
+    monkeypatch.setattr(d, "_tree", lambda *a: {"role": "window", "children": []}, raising=False)
     monkeypatch.setattr(uia, "_exe", lambda p: "brave.exe")
     w = SimpleNamespace(NativeWindowHandle=B, ProcessId=1)
     c = Clock(monkeypatch, lambda t: t)
