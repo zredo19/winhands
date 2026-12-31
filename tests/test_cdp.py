@@ -2,6 +2,7 @@ import json, socket, struct, threading, sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import pytest
+import winhands
 from winhands import cdp, server, uia, vision
 
 
@@ -252,7 +253,7 @@ def test_build_ax_tree_maps_roles_prunes_redundant_text_and_unwraps_ignored():
         _ax("6", "StaticText", "Ready"),
     ]
     tree = cdp.build_ax_tree(raw, session_id="s1", frame_id="f1")
-    flat = uia.flatten(tree)
+    flat = winhands.tree.flatten(tree)
     roles = [(n["role"], n["name"], n["value"]) for n in flat]
     assert roles[0] == ("document", "Power Apps Studio", "")
     assert ("button", "Publish", "") in roles and ("edit", "Formula", "If(x, 1, 2)") in roles
@@ -270,11 +271,11 @@ def test_build_ax_tree_budget_and_frame_placeholders():
     sub = cdp.build_ax_tree([_ax("a", "RootWebArea", "Studio", ["b"], bid=2), _ax("b", "button", "Save", bid=3)],
                             "S2", "F1")
     cdp.splice_frames(tree, {20: sub})
-    assert [(n["role"], n["name"]) for n in uia.flatten(tree)] == [
+    assert [(n["role"], n["name"]) for n in winhands.tree.flatten(tree)] == [
         ("document", "Shell"), ("document", "Studio"), ("button", "Save"), ("button", "Main")]
     many = [_ax("1", "RootWebArea", "Big", [str(i) for i in range(2, 50)], bid=1)] + \
            [_ax(str(i), "button", f"b{i}", bid=i) for i in range(2, 50)]
-    assert len(uia.flatten(cdp.build_ax_tree(many, max_nodes=10))) <= 11
+    assert len(winhands.tree.flatten(cdp.build_ax_tree(many, max_nodes=10))) <= 11
 
 
 # ---------- the browser desk, on a scripted CDP ----------
@@ -372,12 +373,12 @@ def test_click_refuses_a_covered_element_and_names_the_cover():
 def test_click_refuses_an_element_that_changed_since_the_snapshot():
     nodes = [_node(7, "button", "Screen2")]
     c, ids = _desk({"Accessibility.getPartialAXTree": {"nodes": [_ax("x", "button", "Screen3", bid=7)]}}, nodes)
-    with pytest.raises(uia.common.StaleTarget, match="Screen3"):
+    with pytest.raises(winhands.common.StaleTarget, match="Screen3"):
         c.click(ids[7])
     c.cli.handlers["Accessibility.getPartialAXTree"] = {"nodes": [_ax("x", "button", "Screen2", bid=7, ignored=True)]}
-    with pytest.raises(uia.common.StaleTarget, match="hidden"):
+    with pytest.raises(winhands.common.StaleTarget, match="hidden"):
         c.click(ids[7])
-    with pytest.raises(uia.common.StaleTarget):
+    with pytest.raises(winhands.common.StaleTarget):
         c.click(12345)                                            # not an id of the latest snapshot
     assert c.cli.mouse() == []
 
@@ -459,7 +460,7 @@ def test_multiline_text_is_pasted_from_the_browsers_own_clipboard():
 
 def test_type_refuses_a_field_that_does_not_take_the_focus():
     c, ids, seen = _typing_desk(0, {"DOM.getContentQuads": {"quads": []}})
-    with pytest.raises(uia.common.StaleTarget):                          # not rendered: nothing typed
+    with pytest.raises(winhands.common.StaleTarget):                          # not rendered: nothing typed
         c.type("x", id=ids[8])
     c.cli.handlers["DOM.getContentQuads"] = _quad(0, 0, 10, 10)
     c.cli.handlers["Page.getLayoutMetrics"] = _metrics(0, 0)
@@ -485,18 +486,18 @@ def test_guards_denylist_risky_clicks_chat_enter_and_dialogs():
                    url="https://web.whatsapp.com")
     with pytest.raises(PermissionError):
         c._guard_tab("Bitwarden Vault", "https://vault.bitwarden.com")
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         c.click(ids[1])
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         c.type("hello", enter=True)
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         c.key("ctrl+enter")
     assert c.cli.mouse() == [] and c.cli.sent("Input.dispatchKeyEvent") == []
     c.dlg = {"type": "beforeunload", "message": "Leave?", "_session": "S1"}
     with pytest.raises(RuntimeError, match="beforeunload"):       # a waiting dialog blocks every other action
         c.key("esc")
     assert "beforeunload" in c.observe()["text"]                  # ... but observe() reports it
-    with pytest.raises(uia.common.GuardBlocked):                         # leaving loses unsaved edits: ask first
+    with pytest.raises(winhands.common.GuardBlocked):                         # leaving loses unsaved edits: ask first
         c.dialog(True)
     assert c.dialog(False).endswith("dismissed") and c.dlg is None
     c.dlg = {"type": "confirm", "message": "Delete?", "_session": "S1"}
@@ -613,7 +614,7 @@ def test_attaching_again_invalidates_old_ids():
     c, ids = _desk({"Target.attachToTarget": {"sessionId": "S2"}}, nodes)
     c.detach_active()
     c.attach({"targetId": "T1", "title": "Studio", "url": "https://make.powerapps.com/e/x"})
-    with pytest.raises(uia.common.StaleTarget):
+    with pytest.raises(winhands.common.StaleTarget):
         c._rec(ids[7])
 
 
@@ -696,7 +697,7 @@ def test_observe_targets_route_to_winhands_tabs_only_by_name(monkeypatch):
 
 
 def test_risky_names_include_publish():
-    assert uia.risky("Publish") and uia.risky("Publicar") and not uia.risky("Save")
+    assert winhands.tree.risky("Publish") and winhands.tree.risky("Publicar") and not winhands.tree.risky("Save")
 
 
 def test_a_sign_in_page_is_not_work_at_risk():
@@ -790,7 +791,7 @@ def test_cdp_click_allows_non_risky_roles_and_blocks_risky_buttons():
     }, nodes)
     c.click(ids[7])                                                # edit role is non-risky
     assert c.cli.mouse() == [(140, 215)]
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         c.click(ids[8])                                            # button "Publish" still blocked
 
 

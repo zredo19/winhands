@@ -3,6 +3,7 @@ import ctypes
 import threading
 from types import SimpleNamespace
 
+import winhands
 from winhands import uia, watchdog
 
 BROWSER, BUBBLE, CHILD, NOTEPAD = 5, 6, 7, 8
@@ -80,13 +81,13 @@ def test_saved_positions_survive_the_round_trip():
 
 def test_a_bubble_moved_by_the_watchdog_comes_back_with_its_window(monkeypatch):
     placed, removed = [], []
-    monkeypatch.setattr(uia.winapi, "_owned", lambda owner: [BUBBLE, CHILD])
-    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_owned", lambda owner: [BUBBLE, CHILD])
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(
         GetPropW=lambda h, n: watchdog.pack(-1920, 90) if h == BUBBLE else None,
         RemovePropW=lambda h, n: removed.append(h)))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, SetWindowPos=lambda h, a, x, y, *r: placed.append((h, x, y))))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     d = object.__new__(uia.Desk)
     d.parked, d._park_lock = {}, threading.Lock()
     d._unpark(BROWSER)

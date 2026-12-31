@@ -1,6 +1,7 @@
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import winhands
 from winhands import server
 
 
@@ -769,7 +770,7 @@ def test_an_idle_browser_object_does_not_allow_starting_one_unasked(monkeypatch)
     c = SimpleNamespace(active=None, running=lambda: False, browser=lambda *a: "started", **dict.fromkeys(
         ("tabs", "tab", "new_tab", "close_tab", "navigate", "reload", "back", "forward", "js", "hover", "dialog")))
     monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         server._namespace(d, c)["browser"]("https://x")
     c.running = lambda: True
     assert server._namespace(d, c)["browser"]("https://x") == "started"
@@ -784,7 +785,7 @@ def test_new_tab_never_starts_a_browser_unasked_even_with_an_idle_browser_object
     c = SimpleNamespace(active=None, running=lambda: False, new_tab=lambda *a: "started")
     monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
     ns = server._namespace(d, c)
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         ns["new_tab"]("https://x")
     d.confirmed = True
     assert ns["new_tab"]("https://x") == "started"

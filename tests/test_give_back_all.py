@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import winhands
 from winhands import inputs, server, uia, watchdog
 
 USER, DRIVEN = 77, 5
@@ -17,10 +18,10 @@ def refuse(*events):
 def guard(monkeypatch):
     """A driven window holds the front and Windows does not let the user's one come back."""
     monkeypatch.setattr(inputs, "_raw", refuse)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: DRIVEN, GetAncestor=lambda h, f: h, IsWindow=lambda h: 1, IsIconic=lambda h: 0,
         SetForegroundWindow=lambda h: 0, GetWindowThreadProcessId=lambda h, p: 0, GetWindowRect=lambda h, r: 0))
-    g = uia.focus.FocusGuard(SimpleNamespace(ghosts={DRIVEN: object()}, detached={}, win=None))
+    g = winhands.focus.FocusGuard(SimpleNamespace(ghosts={DRIVEN: object()}, detached={}, win=None))
     g.hk_vk, g.user = 0x87, USER
     g.thread = SimpleNamespace(is_alive=lambda: True, ident=-1)  # no hook thread here
     yield g
@@ -121,13 +122,13 @@ def test_a_window_still_away_keeps_its_dialogs_off_screen_and_is_tried_again_lat
 
 
 def test_a_window_that_could_not_go_back_is_still_in_the_journal(tmp_path, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
-    book = uia.parking.GhostBook()
-    wp = uia.winapi._WP(showCmd=1)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
+    book = winhands.parking.GhostBook()
+    wp = winhands.winapi._WP(showCmd=1)
     book[9] = wp
     book.pop(9)
     book.setdefault(9, wp)
-    assert uia.parking._ghost_file().exists() and book.setdefault(9, None) is wp
+    assert winhands.parking._ghost_file().exists() and book.setdefault(9, None) is wp
 
 
 def test_done_closes_the_windows_of_open_url_also_after_the_headless_browser(guard, monkeypatch):
@@ -148,35 +149,35 @@ def test_done_closes_the_windows_of_open_url_also_after_the_headless_browser(gua
 def test_bubbles_go_back_after_their_window(monkeypatch):
     """While it is still off-screen the watchdog sends them away again."""
     d, log = uia.Desk.__new__(uia.Desk), []
-    d.ghosts, d._ghost_lock = {9: uia.winapi._WP(showCmd=2)}, uia.threading.RLock()
+    d.ghosts, d._ghost_lock = {9: winhands.winapi._WP(showCmd=2)}, uia.threading.RLock()
     d._unpark = lambda h: log.append("bubbles")
     d._other_session = lambda h: None
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
                                                      SetWindowPlacement=lambda h, p: log.append("window")))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     d.unghost(9, minimize=False)
     assert log == ["window", "bubbles"]
 
 
 def test_bubbles_stay_with_a_window_that_another_session_uses(monkeypatch):
     d, props, moved = uia.Desk.__new__(uia.Desk), {}, []
-    d.ghosts, d._ghost_lock, d._park_lock = {9: uia.winapi._WP(showCmd=2)}, uia.threading.RLock(), uia.threading.Lock()
+    d.ghosts, d._ghost_lock, d._park_lock = {9: winhands.winapi._WP(showCmd=2)}, uia.threading.RLock(), uia.threading.Lock()
     d.parked, d._other_session = {40: (9, 100, 50)}, lambda h: 222
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, SetWindowPos=lambda *a: moved.append(a)))
-    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(GetPropW=lambda h, n: 0, SetPropW=lambda h, n, v: props.update({h: v})))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, SetWindowPos=lambda *a: moved.append(a)))
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(GetPropW=lambda h, n: 0, SetPropW=lambda h, n, v: props.update({h: v})))
     d.unghost(9)
     assert moved == [] and d.parked == {} and watchdog.unpack(props[40]) == (100, 50)  # the last one puts it back
 
 
 def test_a_maximized_window_parked_by_another_session_comes_back_whole(monkeypatch):
     d, slots = uia.Desk.__new__(uia.Desk), []
-    d.ghosts, d._ghost_lock = {9: uia.winapi._WP(showCmd=3)}, uia.threading.RLock()
+    d.ghosts, d._ghost_lock = {9: winhands.winapi._WP(showCmd=3)}, uia.threading.RLock()
     d._unpark, d._other_session = (lambda h: None), (lambda h: None)
-    monkeypatch.setattr(uia.winapi, "_screen_area", lambda r: (0, 0, 1920, 1040))
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [77, 9])
-    monkeypatch.setattr(uia.winapi, "_slot_behind", lambda *a: slots.append(a))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
+    monkeypatch.setattr(winhands.winapi, "_screen_area", lambda r: (0, 0, 1920, 1040))
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [77, 9])
+    monkeypatch.setattr(winhands.winapi, "_slot_behind", lambda *a: slots.append(a))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
                         GetSystemMetrics=lambda i: 4, SetWindowPlacement=lambda h, p: 1))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     d.unghost(9)
     assert slots[-1][2:6] == (-8, -8, 1936, 1056)

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import winhands
 from winhands import uia
 
 
@@ -45,7 +46,7 @@ def _list(monkeypatch, names, value, disabled=(), opens=True, enabled=True, text
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vkey", vkey)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
     return d, box, keys
@@ -95,7 +96,7 @@ def test_no_key_is_sent_when_the_list_does_not_open(monkeypatch):
 
 def test_a_risky_option_needs_confirm(monkeypatch):
     d, box, keys = _list(monkeypatch, ["Ver", "Eliminar"], "Ver")
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         d.set_value(10, "Eliminar")
     assert box["v"] == "Ver" and not box["open"]
     d.confirmed = True
@@ -121,24 +122,25 @@ def test_a_click_on_an_option_goes_to_the_window_of_the_list(monkeypatch):
     d._id, d._checked = lambda i, n, r: 2, lambda i: (opt, {"rect": opt["rect"]})
     d._reset_wake, d._row_center = lambda h=None: None, lambda rec, live: (45, 50)
     d._scroll_if_clipped = lambda rec, live, cy: live
-    monkeypatch.setattr(uia, "stale_reason", lambda *a, **k: None)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.desk_tree, "stale_reason", lambda *a, **k: None)
+    monkeypatch.setattr(winhands.desk_mouse, "stale_reason", lambda *a, **k: None)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, *a, **k: sent.append((x, y, k)))
     shown = {33: (0, 20, 95, 70)}                                        # popup hwnd: rect
-    monkeypatch.setattr(uia.winapi, "_owned", lambda h: list(shown))
-    monkeypatch.setattr(uia.winapi, "_popup_owner", lambda h: 9)
+    monkeypatch.setattr(winhands.winapi, "_owned", lambda h: list(shown))
+    monkeypatch.setattr(winhands.winapi, "_popup_owner", lambda h: 9)
 
     def rect(h, p):
         p._obj.left, p._obj.top, p._obj.right, p._obj.bottom = shown[h]
         return 1
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, IsWindowVisible=lambda h: 1, GetWindowRect=rect,
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, IsWindowVisible=lambda h: 1, GetWindowRect=rect,
                                                        GetWindowLongW=lambda h, i: 0x00200080))  # a bubble, measured
     d.click(2)
     assert sent == [(45, 50, {"hwnd": 33, "activate": False})]
     shown[33] = (0, 20, 95, 45)                                          # scrolled: the option is not in sight
-    with pytest.raises(uia.common.StaleTarget, match="set_value"):
+    with pytest.raises(winhands.common.StaleTarget, match="set_value"):
         d.click(2)
     shown[33] = (30, 5, 300, 200)                                        # a bubble of the browser over a list of the page
     d.click(2)

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import winhands
 from winhands import uia
 
 URL = "https://example.com/sites/a/_api/web/lists?$select=Id,Title&$filter=Id eq 5"
@@ -56,7 +57,7 @@ def _typing(monkeypatch, name, value, paste=None, vtext=None, on_key=None, rect=
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **k: None)
     monkeypatch.setattr(uia.inputs, "vkey", fake_key)
     monkeypatch.setattr(uia.inputs, "vtext", fake_vtext)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
     return d, box, events

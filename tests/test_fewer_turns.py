@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import winhands
 from winhands import inputs, server, uia
 
 
@@ -32,15 +33,15 @@ def desk(monkeypatch):
     """A Desk over window 10 whose successive snapshots are d.screens (the last one stays)."""
     clock = Clock(monkeypatch)
     w = SimpleNamespace(NativeWindowHandle=10, Name="Studio - Brave")
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [10])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Studio - Brave")
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: False)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 1)
-    monkeypatch.setattr(uia, "canvas_like", lambda *a: False)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [10])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Studio - Brave")
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: False)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.desk_tree, "canvas_like", lambda *a: False)
     d = object.__new__(uia.Desk)
     d.win, d.ghosts, d.hidden, d.before = w, {}, set(), {10}
-    d.last, d.canvas, d.flat, d.reg, d.done_flag = {}, {}, {}, uia.Registry(), False
+    d.last, d.canvas, d.flat, d.reg, d.done_flag = {}, {}, {}, winhands.tree.Registry(), False
     d.stop = d.check_ghosts = lambda: None
     d.auto = SimpleNamespace(ControlFromHandle=lambda h: w if h == 10 else None)
     d.resolve = lambda target=None: w
@@ -88,7 +89,7 @@ def test_a_loose_name_never_picks_another_element(desk, asked, there):
     desk.screens = [[_node(i + 2, t) for i, t in enumerate(there)]]
     with pytest.raises(LookupError):
         desk._id(None, asked, None)
-    assert uia.loose_hits(desk.screens[0], asked) == [] and cdp.loose_hits is uia.loose_hits
+    assert winhands.tree.loose_hits(desk.screens[0], asked) == [] and cdp.loose_hits is winhands.tree.loose_hits
 
 
 def test_a_cut_name_with_several_candidates_lists_them(desk):
@@ -239,14 +240,16 @@ def test_wait_for_gone_does_not_trust_a_page_that_is_blank_for_a_moment(desk):
 
 
 def test_wait_for_gone_ignores_a_page_that_stays_blank(desk, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.desk_tree, "_needs_wake", lambda tree: not tree["children"])
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: not tree["children"])
     desk.screens = [[_node(2, "Cargando")]] + [[]] * 5 + [[_node(2, "Cargando")]] * 2 + [[_node(3, "Listo")]]
     assert desk.wait_for("Cargando", gone=True, timeout=5) is True and desk.snaps >= 10
 
 
 def test_wait_for_gone_on_a_page_that_never_fills_in(desk, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.desk_tree, "_needs_wake", lambda tree: True)
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: True)
     desk.screens = [[_node(2, "Cargando")], [_node(3, "Mapa")]]
     t0 = desk.clock.t
@@ -271,7 +274,7 @@ def test_the_nodes_of_an_inactive_tab_are_left_out():
     old = _node(2, "Correo", "document", (0, 90, 1200, 800), children=[lost])
     new = _node(4, "Agenda", "document", (0, 90, 1200, 800), children=[shown])
     root = _node(1, "Agenda - Brave", "window", (0, 0, 1200, 800), children=[old, new])
-    kept = uia._active_nodes([root, old, lost, new, shown])
+    kept = winhands.tree._active_nodes([root, old, lost, new, shown])
     assert [id(n) for n in kept] == [id(root), id(new), id(shown)]
 
 
@@ -292,7 +295,7 @@ def test_a_closed_window_is_told_as_closed_not_as_a_com_error(desk):
 
 
 def test_the_report_names_the_window_in_front_but_never_reads_it(desk, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77, IsWindow=lambda h: h == 77))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77, IsWindow=lambda h: h == 77))
     desk.acted, desk.snaps = True, 0
     desk._alive, desk._target_lost, desk._live_owner = (lambda w: False), (lambda: True), (lambda: 0)
     out = desk.after_action()
@@ -300,7 +303,7 @@ def test_the_report_names_the_window_in_front_but_never_reads_it(desk, monkeypat
 
 
 def test_a_closed_dialog_does_not_go_on_in_a_window_of_another_session(desk, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: True))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: True))
     desk.__dict__.update(_dialog_owners={10: 77}, _win_hwnd=10)
     desk._claimed = lambda h: True
     assert desk._live_owner() == 0
@@ -314,17 +317,17 @@ def test_a_focus_that_arrives_late_is_not_a_failure(desk):
     desk._wait_focus = lambda rec, timeout=0: timeout > 1
     desk._require_focus({"role": "edit"}, {}, 10)
     desk._wait_focus = lambda rec, timeout=0: False
-    with pytest.raises(uia.common.FocusFailed):
+    with pytest.raises(winhands.common.FocusFailed):
         desk._require_focus({"role": "edit"}, {}, 10)
 
 
 def test_closing_a_notice_is_not_risky_whatever_it_says():
-    assert not uia.risky("Cerrar notificación Publish successful") and not uia.risky("Close notification")
+    assert not winhands.tree.risky("Cerrar notificación Publish successful") and not winhands.tree.risky("Close notification")
     for name in ("Cerrar aviso y eliminar cuenta", "Close notification and delete account", "Cerrar aviso, eliminar todo",
                  "Close notification - Delete account", "Cerrar aviso para eliminar la cuenta",
                  "Dismiss notification or delete", "Close notification (delete all)"):
-        assert uia.risky(name), name
-    assert uia.risky("Cerrar y enviar") and uia.risky("Close and delete") and uia.risky("Publish")
+        assert winhands.tree.risky(name), name
+    assert winhands.tree.risky("Cerrar y enviar") and winhands.tree.risky("Close and delete") and winhands.tree.risky("Publish")
 
 
 def test_paste_takes_a_window_and_run_has_the_usual_modules(ns, monkeypatch):
@@ -355,7 +358,8 @@ def test_gone_goes_on_when_the_label_is_drawn_again_with_more_text(desk):
 
 
 def test_gone_ends_in_time_when_a_blank_page_stops_answering(desk, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.desk_tree, "_needs_wake", lambda tree: True)
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: True)
     desk.screens = [[_node(2, "Cargando")], [_node(3, "Mapa")]]
     snap = desk._snap
@@ -550,8 +554,8 @@ def test_gone_when_the_tab_of_winhands_own_browser_closes(monkeypatch):
 
 
 def test_scroll_without_an_element_scrolls_the_page_and_never_clicks(desk, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
     monkeypatch.setattr(inputs, "virtual", True)
     monkeypatch.setattr(inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(inputs, "vclick_at", lambda *a, **k: pytest.fail("clicked the page"))
@@ -560,7 +564,8 @@ def test_scroll_without_an_element_scrolls_the_page_and_never_clicks(desk, monke
     doc = _node(5, "Pagina", "document", (0, 90, 1200, 800), scrollable=True)
     desk._checked = lambda i, **k: ({**desk.reg.rec[i], "hwnd": 10}, {"rect": (0, 0, 1200, 800)})
     desk._live = lambda rec: {}
-    monkeypatch.setattr(uia, "stale_reason", lambda *a, **k: None)
+    monkeypatch.setattr(winhands.desk_tree, "stale_reason", lambda *a, **k: None)
+    monkeypatch.setattr(winhands.desk_mouse, "stale_reason", lambda *a, **k: None)
     desk._ctl = lambda rec: SimpleNamespace(GetScrollPattern=lambda: pat if rec["name"] == "Pagina" else None)
     wide = _node(7, "Ancho", "document", (0, 0, 1200, 800), scrollable=True)  # larger, but does not scroll up or down
     desk.screens = [[wide, doc, _node(6, "Lista", "list", (0, 100, 200, 300), scrollable=True)]]
@@ -691,7 +696,7 @@ def test_wheel_takes_a_point(ns, monkeypatch):
 def test_long_page_key_names():
     assert inputs._vk_of("pagedown")[0] == 0x22 and inputs._vk_of("PageUp")[0] == 0x21
     assert inputs.SCAN["pagedown"] == inputs.SCAN["pgdn"]
-    assert uia.browser.browser_action("ctrl+pagedown") == ("tab", "next") and uia.browser.browser_action("ctrl+pageup") == ("tab", "prev")
+    assert winhands.browser.browser_action("ctrl+pagedown") == ("tab", "next") and winhands.browser.browser_action("ctrl+pageup") == ("tab", "prev")
 
 
 # --- tabs of the user's browser ---
@@ -750,7 +755,7 @@ def test_observe_tabs_does_not_hide_what_the_last_action_changed(desk, monkeypat
 
 
 def test_observe_tabs_of_a_window_that_is_no_browser_says_so(desk, monkeypatch):
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "notepad.exe")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "notepad.exe")
     monkeypatch.setattr(server, "_overlay_on", lambda d: None)
     out = server._tabs_text(desk, None, 10)
     assert "not a browser" in out and desk.snaps == 0

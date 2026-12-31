@@ -1,6 +1,7 @@
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import winhands
 from winhands.tree import (Registry, canvas_like, collapse_lists, diff, flatten, prune, render, risky, role_name,
                            stale_reason)
 
@@ -182,7 +183,7 @@ def test_usable_window_skips_broken_and_shell_windows(monkeypatch):
 
     class Toast:
         NativeWindowHandle, Name, ProcessId = 6, "Nueva notificación", 1
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "ShellExperienceHost.exe")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "ShellExperienceHost.exe")
     assert uia.Desk._usable(Boom()) is False and uia.Desk._usable(Toast()) is False
 
 
@@ -196,8 +197,8 @@ def test_after_action_skips_tree_diff_on_canvas_windows(monkeypatch):
     d.ghosts, d.hidden, d.acted = {}, set(), True
     d._alive = lambda w: True
     d.observe = lambda *a, **k: (_ for _ in ()).throw(AssertionError("tree diff on a canvas window"))
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [42])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Minecraft")
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [42])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Minecraft")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     out = d.after_action()
     assert "Minecraft" in out and "skipped" in out
@@ -250,7 +251,7 @@ def _chat_desk(monkeypatch, exe, title, confirmed=False):
     class W:
         NativeWindowHandle, Name, ProcessId = 7, title, 1
     w = W()
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: exe)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: exe)
     d, sent = object.__new__(uia.Desk), []
     d.confirmed, d.win = confirmed, w
     d.resolve = lambda target=None: w
@@ -265,10 +266,10 @@ def test_enter_in_chat_app_needs_confirm(monkeypatch):
     import pytest
     from winhands import uia
     d, sent = _chat_desk(monkeypatch, "Discord.exe", "general - Discord")
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         d.type("hi", enter=True)
     for spec in ("enter", "ctrl+enter"):
-        with pytest.raises(uia.common.GuardBlocked):
+        with pytest.raises(winhands.common.GuardBlocked):
             d.key(spec)
     assert sent == []                                          # not even the text was typed
     d.type("draft")                                            # typing a draft is harmless
@@ -290,7 +291,7 @@ def test_enter_in_whatsapp_web_tab_needs_confirm(monkeypatch):
     import pytest
     from winhands import uia
     d, _ = _chat_desk(monkeypatch, "chrome.exe", "(1) WhatsApp - Google Chrome")
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         d.key("enter")
 
 
@@ -307,7 +308,7 @@ def test_app_notes_when_window_could_not_be_brought_to_front(monkeypatch):
             (lambda cmd, show=None: None), front
         d.win, d.hidden = None, set()
         return d
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [])
     monkeypatch.setattr(uia.inputs, "virtual", False)              # real input: the window is brought to front
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
@@ -362,8 +363,8 @@ class _U32:
 
 def _fake_titles(monkeypatch, titles={1: "Chrome", 2: "Abrir"}):
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [2, 1])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: titles.get(h, ""))
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [2, 1])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: titles.get(h, ""))
 
 
 def test_wins_lists_owned_dialogs_that_uia_nests_under_their_owner(monkeypatch):
@@ -379,7 +380,7 @@ def test_wins_lists_owned_dialogs_that_uia_nests_under_their_owner(monkeypatch):
     d = object.__new__(uia.Desk)
     d.auto, d.hidden = Auto(), set()
     _fake_titles(monkeypatch)
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: h == 2)
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: h == 2)
     assert d._wins() == {1: owner, 2: picker}
     d.hidden = {2}
     assert d._wins() == {1: owner}                                     # own overlay windows stay out
@@ -395,8 +396,8 @@ def test_after_action_targets_a_new_file_picker_with_its_full_tree(monkeypatch):
     d._alive = lambda w: True
     d.observe = lambda *a, **k: {"text": f'window "{d.win.Name}"\n1 edit "Nombre de archivo"'}
     _fake_titles(monkeypatch)
-    monkeypatch.setattr(uia.winapi, "_u32", _U32())
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: h == 2)
+    monkeypatch.setattr(winhands.winapi, "_u32", _U32())
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: h == 2)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     out = d.after_action()
     assert d.win is picker and 'window "Abrir"' in out and "Nombre de archivo" in out
@@ -412,8 +413,8 @@ def test_after_action_keeps_diffing_owned_menus(monkeypatch):
     d._alive = lambda w: True
     d.observe = lambda target=None, mode="tree": {"text": f"mode={mode}"}
     _fake_titles(monkeypatch, {1: "Chrome", 2: ""})
-    monkeypatch.setattr(uia.winapi, "_u32", _U32(fg=1, owner_enabled=True))
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: False)
+    monkeypatch.setattr(winhands.winapi, "_u32", _U32(fg=1, owner_enabled=True))
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: False)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     assert d.after_action() == "mode=diff" and d.win is owner
 
@@ -425,11 +426,11 @@ def test_resolve_redirects_a_blocked_target_to_its_modal_dialog(monkeypatch):
     d.win, d.deny, d.ghosts = owner, [], {}
     d._alive = lambda w: True
     d.auto = type("A", (), {"ControlFromHandle": lambda s, h: {1: owner, 2: picker}[h]})()
-    monkeypatch.setattr(uia.winapi, "_dialog_of", lambda h: 2 if h == 1 else None)
-    monkeypatch.setattr(uia.winapi, "_u32", _U32())
+    monkeypatch.setattr(winhands.winapi, "_dialog_of", lambda h: 2 if h == 1 else None)
+    monkeypatch.setattr(winhands.winapi, "_u32", _U32())
     assert d.resolve() is picker                       # the picker opened late: still found
     assert d.resolve(1) is picker                      # an explicit owner target is blocked too
-    monkeypatch.setattr(uia.winapi, "_u32", _U32(owner_enabled=True))
+    monkeypatch.setattr(winhands.winapi, "_u32", _U32(owner_enabled=True))
     assert d.resolve() is owner                        # modeless dialogs (Find) never hijack
 
 
@@ -444,8 +445,8 @@ def test_resolve_finds_the_dialog_of_a_minimized_owner(monkeypatch):
     d.auto = type("A", (), {"ControlFromHandle": lambda s, h: {1: owner, 2: picker}[h]})()
     parked = []
     d.ensure_ghost = parked.append
-    monkeypatch.setattr(uia.winapi, "_dialog_of", lambda h: 2 if h == 1 and parked else None)
-    monkeypatch.setattr(uia.winapi, "_u32", _U32())
+    monkeypatch.setattr(winhands.winapi, "_dialog_of", lambda h: 2 if h == 1 and parked else None)
+    monkeypatch.setattr(winhands.winapi, "_u32", _U32())
     assert d.resolve() is picker and parked[0] == 1
 
 def test_foreground_info_reports_a_targeted_dialog_itself(monkeypatch):
@@ -453,12 +454,12 @@ def test_foreground_info_reports_a_targeted_dialog_itself(monkeypatch):
     picker = _Win(2, "Abrir", "#32770")
     d = object.__new__(uia.Desk)
     d.win, d._alive = picker, (lambda w: True)
-    monkeypatch.setattr(uia.winapi, "_u32", _U32(fg=2))
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: {1: "Chrome", 2: "Abrir"}[h], raising=False)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 1, raising=False)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "chrome.exe")
+    monkeypatch.setattr(winhands.winapi, "_u32", _U32(fg=2))
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: {1: "Chrome", 2: "Abrir"}[h], raising=False)
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1, raising=False)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "chrome.exe")
     info = d.foreground_info()
-    assert info["hwnd"] == 2 and "MISMATCH" not in uia.route_line(d._info(picker), info)
+    assert info["hwnd"] == 2 and "MISMATCH" not in winhands.tree.route_line(d._info(picker), info)
     d.win = _Win(1, "Chrome")                       # targeting the owner: the dialog still counts as it
     assert d.foreground_info()["hwnd"] == 1
 
@@ -484,7 +485,7 @@ def _menu_desk(monkeypatch, bar):
         GetSubMenu=lambda hm, i: handle(items(hm)[i][1]) if isinstance(items(hm)[i][1], dict) else 0,
         GetMenuItemID=lambda hm, i: 0xFFFFFFFF if isinstance(items(hm)[i][1], dict) else items(hm)[i][1],
         PostMessageW=lambda h, m, wp, lp: posted.append((h, m, wp, lp)) or 1)
-    monkeypatch.setattr(uia.winapi, "_mu", fake)
+    monkeypatch.setattr(winhands.winapi, "_mu", fake)
     d = object.__new__(uia.Desk)
     d.confirmed, d.acted = False, False
     d.resolve = lambda target=None: SimpleNamespace(NativeWindowHandle=77)
@@ -521,7 +522,7 @@ def test_risky_menu_needs_confirm(monkeypatch):
     import pytest
     from winhands import uia
     d, posted = _menu_desk(monkeypatch, BAR)
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         d.menu("Archivo", "Eliminar")
     d.confirmed = True
     d.menu("Archivo", "Eliminar")
@@ -530,22 +531,22 @@ def test_risky_menu_needs_confirm(monkeypatch):
 
 def test_ghost_book_mirrors_parked_windows_to_a_file(monkeypatch, tmp_path):
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
-    book = uia.parking.GhostBook()
-    wp = uia.winapi._WP(uia.ctypes.sizeof(uia.winapi._WP), 2, 2)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
+    book = winhands.parking.GhostBook()
+    wp = winhands.winapi._WP(uia.ctypes.sizeof(winhands.winapi._WP), 2, 2)
     wp.rcNorm.left, wp.rcNorm.top, wp.rcNorm.right, wp.rcNorm.bottom = 10, 20, 810, 620
     book[5] = wp
-    saved = uia.json.loads(uia.parking._ghost_file().read_text(encoding="utf-8"))
+    saved = winhands.desk_browser.json.loads(winhands.parking._ghost_file().read_text(encoding="utf-8"))
     assert saved == {"5": [2, 2, 0, 0, 0, 0, 10, 20, 810, 620]}
     book.pop(5, None)
-    assert not uia.parking._ghost_file().exists()
+    assert not winhands.parking._ghost_file().exists()
 
 
 def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
-    monkeypatch.setattr(uia.winapi, "_alive_pid", lambda pid: pid == 222)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_alive_pid", lambda pid: pid == 222)
     left = {5: -16000, 6: 100, 7: -16000}  # 6 was already moved back by the user; 7 belongs to a live winhands
     placed = []
 
@@ -553,20 +554,20 @@ def test_recover_ghosts_puts_back_windows_left_by_a_dead_winhands(monkeypatch, t
         r._obj.left = left[h]
         return 1
     moved = []
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetWindowRect=rect,
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetWindowRect=rect,
                                                        IsIconic=lambda h: 0, IsWindowVisible=lambda h: 1,
                                                        ShowWindow=lambda h, c: 1,
                                                        SetWindowPlacement=lambda h, wp: placed.append(h) or 1,
                                                        SetWindowPos=lambda h, *a: moved.append((h, a[1], a[2])) or 1))
-    monkeypatch.setattr(uia.parking, "_owned_offscreen", lambda h: [9] if h == 5 else [])  # its parked "Guardar como"
+    monkeypatch.setattr(winhands.parking, "_owned_offscreen", lambda h: [9] if h == 5 else [])  # its parked "Guardar como"
     restored = []
-    monkeypatch.setattr(uia.winapi, "_owned", lambda h: [9] if h == 5 else [])
-    monkeypatch.setattr(uia.winapi, "_restore_alpha", restored.append)          # left transparent: visible again
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_owned", lambda h: [9] if h == 5 else [])
+    monkeypatch.setattr(winhands.winapi, "_restore_alpha", restored.append)          # left transparent: visible again
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     row = [0, 2, 0, 0, 0, 0, 10, 20, 810, 620]
-    (tmp_path / "ghosts-111.json").write_text(uia.json.dumps({"5": row, "6": row}), encoding="utf-8")
-    (tmp_path / "ghosts-222.json").write_text(uia.json.dumps({"7": row}), encoding="utf-8")
-    assert uia.parking.recover_ghosts() == 1
+    (tmp_path / "ghosts-111.json").write_text(winhands.desk_browser.json.dumps({"5": row, "6": row}), encoding="utf-8")
+    (tmp_path / "ghosts-222.json").write_text(winhands.desk_browser.json.dumps({"7": row}), encoding="utf-8")
+    assert winhands.parking.recover_ghosts() == 1
     assert placed == [5]
     assert moved == [(9, 70, 80)]  # the dialog goes back on screen, near where its owner returns
     assert restored == [9]
@@ -577,14 +578,14 @@ def _dead_session(monkeypatch, tmp_path, rect, norm, iconic, front=0, row=None):
     """Window 5, parked by a winhands that died, is at `rect` now and `norm` is where Windows would restore it."""
     from types import SimpleNamespace
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
-    monkeypatch.setattr(uia.winapi, "_alive_pid", lambda pid: False)
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_screen_area", lambda r: (-1920, 0, 0, 1032) if r[0] < 0 else (0, 0, 1920, 1032))
-    monkeypatch.setattr(uia.parking, "_owned_offscreen", lambda h: [])
-    monkeypatch.setattr(uia.winapi, "_owned", lambda h: [])
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_alive_pid", lambda pid: False)
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_screen_area", lambda r: (-1920, 0, 0, 1032) if r[0] < 0 else (0, 0, 1920, 1032))
+    monkeypatch.setattr(winhands.parking, "_owned_offscreen", lambda h: [])
+    monkeypatch.setattr(winhands.winapi, "_owned", lambda h: [])
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     placed, moved = [], []
 
     def fill(r, v):
@@ -595,14 +596,14 @@ def _dead_session(monkeypatch, tmp_path, rect, norm, iconic, front=0, row=None):
         n = p._obj.rcNorm
         placed.append((p._obj.showCmd, p._obj.flags & 2, (n.left, n.top, n.right, n.bottom)))
         return 1
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsWindowVisible=lambda h: 1, IsIconic=lambda h: iconic, ShowWindow=lambda h, c: 1,
         GetForegroundWindow=lambda: front, GetWindowRect=lambda h, p: fill(p._obj, rect),
         GetWindowPlacement=lambda h, p: fill(p._obj.rcNorm, norm), SetWindowPlacement=place,
         SetWindowPos=lambda *a: moved.append(a) or 1))
-    (tmp_path / "ghosts-111.json").write_text(uia.json.dumps({"5": row or [0, 2, 0, 0, 0, 0, 10, 20, 810, 620]}),
+    (tmp_path / "ghosts-111.json").write_text(winhands.desk_browser.json.dumps({"5": row or [0, 2, 0, 0, 0, 0, 10, 20, 810, 620]}),
                                               encoding="utf-8")
-    return uia.parking.recover_ghosts(), placed, moved
+    return winhands.parking.recover_ghosts(), placed, moved
 
 
 GONE, HOME_RECT, CORNER = (-32000, -32000, -31800, -31960), (10, 20, 810, 620), (-2690, 0, -1874, 600)
@@ -646,10 +647,10 @@ def _parking_desk(monkeypatch, owner_enabled=False, cls="#32770", left=0):
     def rect(h, r):
         r._obj.left, r._obj.top = (-16000, 0) if h == 1 else (left, 63)
         return 1
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: 1, IsWindowEnabled=lambda h: owner_enabled, GetWindowRect=rect, IsWindow=lambda h: 1,
         SetWindowPos=lambda h, after, x, y, *a: moves.append((h, x, y)) or 1))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: cls)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: cls)
     d = object.__new__(uia.Desk)
     d.ghosts, d.parked = {1: object()}, {}
     d._park_lock = uia.threading.Lock()
@@ -692,8 +693,8 @@ def _browser_desk(monkeypatch, exe="brave.exe"):
         n("button", "Nueva pestaña", rect=(400, 0, 440, 40)),
         n("button", "Volver a cargar", rect=(80, 50, 110, 80))])
     clicks = []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: exe)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: exe)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **k: clicks.append((x, y)))
     d = object.__new__(uia.Desk)
     d.ghosts, d._tree = {}, (lambda w, ghost=False: tree)
@@ -720,7 +721,7 @@ def test_focus_never_takes_the_screen_from_the_user_unasked(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     calls = []
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 99, GetAncestor=lambda h, f: h,
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 99, GetAncestor=lambda h, f: h,
                                                        IsIconic=lambda h: 0, ShowWindow=lambda *a: calls.append(a),
                                                        SetForegroundWindow=lambda h: calls.append(h) or 1))
     monkeypatch.setattr(uia.inputs, "real_input_block", lambda steal=False: "the user's window 'Juego' is in front")
@@ -743,13 +744,13 @@ def test_app_never_leaves_the_users_window_behind_the_new_one(monkeypatch):
     d._usable, d._guard, d.stop = (lambda w: True), (lambda w: None), (lambda: None)
     d._spawn = lambda cmd, show=None: (spawned.append(show), fg.__setitem__(0, 9))  # the app grabs the screen
     d.win, d.hidden = None, set()
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [])
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.parking, "_user_window", lambda h: h == 77)       # the user's game
-    monkeypatch.setattr(uia.focus, "_give_foreground", lambda h: (given.append(h), fg.__setitem__(0, h)))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: h == 77)       # the user's game
+    monkeypatch.setattr(winhands.focus, "_give_foreground", lambda h: (given.append(h), fg.__setitem__(0, h)))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: fg[0], IsWindow=lambda h: 1, IsIconic=lambda h: 0,
         SetWindowPos=lambda h, after, *a: below.append((h, after))))
     out = d.app("notepad")
@@ -773,18 +774,18 @@ def test_typing_into_a_field_never_brings_its_window_up(monkeypatch):
         SendMessageTimeoutW=lambda h, m, w, l, *a: (calls.append(("msg", h, m, l)), 1 if m == 0x00C2 else 0)[1]
     ))
     monkeypatch.setattr(uia.inputs, "vtext", lambda s, hwnd=None: calls.append(("vtext", s, hwnd)))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: fg[0]))
-    monkeypatch.setattr(uia.parking, "_user_window", lambda h: h == 77)
-    monkeypatch.setattr(uia.focus, "_give_foreground", lambda h: (calls.append(("give", h)), fg.__setitem__(0, h)))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Edit")                 # classic Win32 edit (Notepad)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: fg[0]))
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: h == 77)
+    monkeypatch.setattr(winhands.focus, "_give_foreground", lambda h: (calls.append(("give", h)), fg.__setitem__(0, h)))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Edit")                 # classic Win32 edit (Notepad)
     d._set_text({}, "hola")
     assert [c[:3] for c in calls] == [("msg", 5, 0x00B1), ("msg", 5, 0x00C2)] and fg == [77]
     calls.clear()
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Scintilla")            # Scintilla falls back to vtext
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Scintilla")            # Scintilla falls back to vtext
     d._set_text({}, "hola")
     assert calls == [("msg", 5, 0x00B1, -1), ("vtext", "hola", 5)] and fg == [77]
     calls.clear()
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "HwndWrapper")          # WPF/UWP field: UIA, then give back
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "HwndWrapper")          # WPF/UWP field: UIA, then give back
     d._set_text({}, "chao")
     assert calls == [("SetValue", "chao"), ("give", 77)] and fg == [77]
 
@@ -815,7 +816,7 @@ def test_copy_reads_win32_richedit_directly_without_spanish_ctrl_a(monkeypatch):
 
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_u32", SimpleNamespace(SendMessageTimeoutW=fake_send))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "RichEditD2DPT")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "RichEditD2DPT")
     monkeypatch.setattr(uia.inputs, "vkey", lambda *a, **k: pytest.fail("should not send Ctrl+A to Win32 RichEdit"))
     assert d.copy(1) == text
 
@@ -825,20 +826,20 @@ def _guard(monkeypatch, fg_user=77, driven_pid=500, idle=5.0, under_cursor=0, co
     from winhands import uia
     gave = []
     pids = {77: 100, 78: 300, 9: 500, 10: 500, 11: 500}    # 77 user's game, 78 another app, 9/10/11 driven (Notepad)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: pids.get(h, 0))
-    monkeypatch.setattr(uia.parking, "_user_window", lambda h: h in (77, 78, 9, 10))
-    monkeypatch.setattr(uia.focus, "_give_foreground", lambda h: gave.append(h) or True)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Shell_TrayWnd" if h == 1 else "X")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: pids.get(h, 0))
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: h in (77, 78, 9, 10))
+    monkeypatch.setattr(winhands.focus, "_give_foreground", lambda h: gave.append(h) or True)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Shell_TrayWnd" if h == 1 else "X")
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle)
     monkeypatch.setattr(uia.inputs, "consent", consent)
 
     def cursor_root(p):
         return under_cursor
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: (h if f == 2 else {10: 9}.get(h, h)), IsWindow=lambda h: 1,
         GetCursorPos=lambda p: 1, WindowFromPoint=cursor_root, SetForegroundWindow=lambda h: 0))
     d = SimpleNamespace(ghosts={9: object()}, detached={}, win=None)
-    g = uia.focus.FocusGuard(d)
+    g = winhands.focus.FocusGuard(d)
     g.user, g.until, g.hwnds = fg_user, float("inf"), {9}  # read on the run's thread, never by the hook
     g.thread = SimpleNamespace(is_alive=lambda: True, ident=-1)  # no real hook thread in unit tests
     return g, gave
@@ -884,12 +885,12 @@ def test_a_dialog_of_a_parked_window_is_faded_until_parked(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     ex, calls = {20: 0}, []
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: {3: 5, 1: 1}[f], GetDesktopWindow=lambda: 1, IsWindow=lambda h: 1,
         GetWindowLongW=lambda h, i: ex[h], SetWindowLongW=lambda h, i, v: ex.__setitem__(h, v),
         SetLayeredWindowAttributes=lambda h, k, a, f: calls.append(("alpha", a)),
         RedrawWindow=lambda *a: calls.append("redraw")))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "#32770")         # a Win32 dialog (Guardar como)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "#32770")         # a Win32 dialog (Guardar como)
     d = object.__new__(uia.Desk)
     d.ghosts, d.faded, d._park_lock = {5: object()}, set(), threading.Lock()
     d._park = lambda h: calls.append("parked")
@@ -902,10 +903,10 @@ def test_a_dialog_of_a_parked_window_is_faded_until_parked(monkeypatch):
 def test_a_driven_window_in_front_when_a_step_starts_is_never_taken_for_the_users(monkeypatch):
     from winhands import uia
     g, gave = _guard(monkeypatch)
-    monkeypatch.setattr(uia.winapi, "_fast_gil", lambda on: None)
+    monkeypatch.setattr(winhands.winapi, "_fast_gil", lambda on: None)
     g._driven = lambda: {9}
     fg = [9]
-    uia.winapi._u32.GetForegroundWindow = lambda: fg[0]
+    winhands.winapi._u32.GetForegroundWindow = lambda: fg[0]
     g.arm()                                                # Brave grabbed the screen after the last step
     assert gave == [77] and g.user == 77                   # the user's window gets it back, and stays theirs
     fg[0] = 78
@@ -929,9 +930,9 @@ def test_an_apps_own_popup_is_never_restyled(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     calls = []
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetAncestor=lambda h, f: {3: 5, 1: 1}[f], GetDesktopWindow=lambda: 1))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")  # Chromium's autofill list
-    monkeypatch.setattr(uia.winapi, "_fade", lambda h: calls.append(h) or True)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetAncestor=lambda h, f: {3: 5, 1: 1}[f], GetDesktopWindow=lambda: 1))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")  # Chromium's autofill list
+    monkeypatch.setattr(winhands.winapi, "_fade", lambda h: calls.append(h) or True)
     d = object.__new__(uia.Desk)
     d.ghosts, d.faded, d._park_lock = {5: object()}, set(), threading.Lock()
     d._fade_new(20)
@@ -1004,11 +1005,11 @@ def test_focus_guard_background_target_and_user_minimize(monkeypatch):
     # 1. Background target (not minimized, behind game 77) is included in _driven()
     d = SimpleNamespace(ghosts={}, detached={}, win=_Win(9, "Brave"), _is_internal_min=lambda h: False)
     g.desk = d
-    uia.winapi._u32.GetForegroundWindow = lambda: 77
-    uia.winapi._u32.IsIconic = lambda h: False
+    winhands.winapi._u32.GetForegroundWindow = lambda: 77
+    winhands.winapi._u32.IsIconic = lambda h: False
     assert 9 in g._driven()
     # 2. User minimizes their game (IsIconic(77) == True) -> Brave underneath becomes theirs to watch
-    uia.winapi._u32.IsIconic = lambda h: h == 77
+    winhands.winapi._u32.IsIconic = lambda h: h == 77
     g.check(9)
     assert gave == [] and g.user == 9 and 9 not in g.hwnds
     # 3. User minimizes driven Brave -> on_minimize fires unless it is an internal minimize
@@ -1039,9 +1040,9 @@ def test_focus_guard_background_target_and_user_minimize(monkeypatch):
 def test_chromium_set_value_and_paste_restore_clipboard(monkeypatch):
     from winhands import uia
     sent, clip = [], ["original"]
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: clip[0])
-    monkeypatch.setattr(uia.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: clip[0])
+    monkeypatch.setattr(winhands.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, hwnd=None: sent.append(("click", x, y, hwnd)))
@@ -1067,22 +1068,22 @@ def test_wake_page_wakes_covered_chromium_without_activating(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     calls = []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Power Apps - Brave")
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.parking, "_ghost_edge", lambda w, hp, skip_hwnd=0: (-3840 + 1, 0))
-    monkeypatch.setattr(uia.winapi, "_rect_covered", lambda box, target_hwnd=0: False)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Power Apps - Brave")
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.parking, "_ghost_edge", lambda w, hp, skip_hwnd=0: (-3840 + 1, 0))
+    monkeypatch.setattr(winhands.winapi, "_rect_covered", lambda box, target_hwnd=0: False)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     # Window 88 (other monitor) does not overlap 9; window 50 (Monitor 1) overlaps 9 -> pulse slots back behind 50!
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [88, 50, 9])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [88, 50, 9])
 
     def fake_rect(h, r):
         box = {88: (-1920, 0, 0, 1020), 50: (0, 0, 1920, 1020), 9: (0, 0, 1920, 1020)}[h]
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = box
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: 88,
         IsIconic=lambda h: 0,
         GetWindowLongW=lambda h, i: 0,
@@ -1109,7 +1110,7 @@ def test_type_into_chromium_address_bar_replaces_url_via_ctrl_a_paste(monkeypatc
     from types import SimpleNamespace
     from winhands import uia
     sent, pasted = [], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "notify_move", lambda x, y: None)
@@ -1133,8 +1134,8 @@ def test_focus_guard_give_back_slots_jumped_dialog_behind_users_window(monkeypat
     slotted = []
     g, gave = _guard(monkeypatch, fg_user=77)
     from winhands import uia
-    uia.winapi._u32.IsIconic = lambda h: False
-    uia.winapi._u32.SetWindowPos = lambda h, after, *a: slotted.append((h, after)) or 1
+    winhands.winapi._u32.IsIconic = lambda h: False
+    winhands.winapi._u32.SetWindowPos = lambda h, after, *a: slotted.append((h, after)) or 1
     g.check(10)                                            # modal dialog (#32770) owned by driven window 9
     assert gave == [77] and slotted == [(10, 77)]          # foreground back + dialog pushed behind 77
 
@@ -1143,8 +1144,8 @@ def test_background_chromium_scroll_falls_back_from_dropped_wm_mousewheel(monkey
     from types import SimpleNamespace
     from winhands import uia
     sent = []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 77))
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, hwnd=None: sent.append(("click", x, y, hwnd)))
@@ -1174,13 +1175,13 @@ def test_multi_doc_chromium_picks_active_tab_and_wakes_empty_active_doc():
     active_empty = n("document", "Power Apps", rect=(0, 144, 1920, 1021), children=[])
     win = n("window", "Power Apps - Brave", rect=(0, 0, 1920, 1080), children=[stale, active_empty])
     assert tree._active_doc(win) is active_empty
-    assert uia._needs_wake(win) is True                    # empty active doc must wake despite populated stale tab
+    assert winhands.tree._needs_wake(win) is True                    # empty active doc must wake despite populated stale tab
 
     active_loaded = n("document", "Power Apps", rect=(0, 144, 1920, 1021), children=[n("button", "Apps")])
     win2 = n("window", "Power Apps - Brave", rect=(0, 0, 1920, 1080), children=[stale, active_loaded])
     assert tree._active_doc(win2) is active_loaded
-    assert uia._needs_wake(win2) is False
-    trimmed = uia.trim_browser_chrome(win2)
+    assert winhands.tree._needs_wake(win2) is False
+    trimmed = winhands.tree.trim_browser_chrome(win2)
     doc_names = [c["name"] for c in trimmed["children"] if c["role"] == "document"]
     assert doc_names == ["Power Apps"]                     # inactive tab's stale document omitted from render
 
@@ -1190,7 +1191,7 @@ def test_click_prefers_zero_steal_vclick_on_chromium_tree_item_and_select_on_win
     from winhands import uia
     selected, vclicks = [], []
     cls = ["Chrome_WidgetWin_1"]
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: cls[0])
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: cls[0])
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "notify_click", lambda *a: None)
@@ -1224,8 +1225,8 @@ def test_copy_reads_full_monaco_text_and_restores_clipboard(monkeypatch):
     focused = [False]
     full_formula = "Set(varA; 1);;\n" * 80  # >1000 chars (beyond Monaco's 500-char UIA cap)
     monkeypatch.setattr(uia.inputs, "virtual", True)
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: clip[0])
-    monkeypatch.setattr(uia.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: clip[0])
+    monkeypatch.setattr(winhands.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: (vclicks.append((x, y)), focused.__setitem__(0, True)))
 
     def fake_vkey(spec, **kw):
@@ -1255,13 +1256,13 @@ def test_paste_replace_waits_for_focus_on_chromium(monkeypatch):
     from winhands import uia
     events = []
     checks = [0]
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **kw: events.append("click"))
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: events.append(spec))
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: "prev")
-    monkeypatch.setattr(uia.clipboard, "_clip_set", lambda s: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: "prev")
+    monkeypatch.setattr(winhands.clipboard, "_clip_set", lambda s: None)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     class _Ctl:
@@ -1288,11 +1289,11 @@ def _paste_desk(monkeypatch, offer):
     import contextlib
     from winhands import uia
     log = []
-    monkeypatch.setattr(uia.clipboard, "_clip_lock", lambda stop=None: contextlib.nullcontext())
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: "user clipboard")
-    monkeypatch.setattr(uia.clipboard, "_clip_offer", lambda text: log.append(("offer", text)) or offer(log))
-    monkeypatch.setattr(uia.clipboard, "_clip_set_transient", lambda text: log.append(("set", text)))
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda snap: log.append(("restore", snap)))
+    monkeypatch.setattr(winhands.clipboard, "_clip_lock", lambda stop=None: contextlib.nullcontext())
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: "user clipboard")
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", lambda text: log.append(("offer", text)) or offer(log))
+    monkeypatch.setattr(winhands.clipboard, "_clip_set_transient", lambda text: log.append(("set", text)))
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda snap: log.append(("restore", snap)))
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: log.append(("key", spec)))
     monkeypatch.setattr(uia.time, "sleep", lambda s: log.append(("sleep", round(s, 2))) if s >= 0.1 else None)
@@ -1343,38 +1344,38 @@ def test_paste_without_a_clipboard_owner_keeps_the_timed_paste(monkeypatch):
 def test_paste_offer_renders_the_text_only_when_an_app_reads_the_clipboard():
     from winhands import uia
 
-    with uia.clipboard._clip_lock(timeout=3.0):
-        orig = uia.clipboard._clip_save()
+    with winhands.clipboard._clip_lock(timeout=3.0):
+        orig = winhands.clipboard._clip_save()
         try:
-            read = uia.clipboard._clip_offer("Set(varGuardandoTodo; false)")
+            read = winhands.clipboard._clip_offer("Set(varGuardandoTodo; false)")
             assert read is not None and not read.is_set()          # only a promise so far
-            assert uia.clipboard._clip_get() == "Set(varGuardandoTodo; false)"  # reading it renders the real text...
+            assert winhands.clipboard._clip_get() == "Set(varGuardandoTodo; false)"  # reading it renders the real text...
             assert read.is_set()                                    # ...and tells paste() the app got it
-            history = uia.winapi._mu.RegisterClipboardFormatW("CanIncludeInClipboardHistory")
-            assert uia.winapi._mu.IsClipboardFormatAvailable(history)      # still kept out of Win+V history
+            history = winhands.winapi._mu.RegisterClipboardFormatW("CanIncludeInClipboardHistory")
+            assert winhands.winapi._mu.IsClipboardFormatAvailable(history)      # still kept out of Win+V history
         finally:
-            uia.clipboard._clip_restore(orig)
+            winhands.clipboard._clip_restore(orig)
 
 
 def test_paste_offer_survives_a_new_offer_while_it_still_owns_the_clipboard():
     from winhands import uia
 
-    with uia.clipboard._clip_lock(timeout=3.0):
-        orig = uia.clipboard._clip_save()
+    with winhands.clipboard._clip_lock(timeout=3.0):
+        orig = winhands.clipboard._clip_save()
         try:
-            uia.clipboard._clip_offer("ONE")                    # the restore after this paste was skipped (clipboard busy)
-            read = uia.clipboard._clip_offer("TWO")
+            winhands.clipboard._clip_offer("ONE")                    # the restore after this paste was skipped (clipboard busy)
+            read = winhands.clipboard._clip_offer("TWO")
             assert read is not None
-            assert uia.clipboard._clip_get() == "TWO" and read.is_set()
+            assert winhands.clipboard._clip_get() == "TWO" and read.is_set()
         finally:
-            uia.clipboard._clip_restore(orig)
+            winhands.clipboard._clip_restore(orig)
 
 
 def test_action_expand_chromium_combo_falls_back_to_sibling_button(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     vclicks = []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: vclicks.append((x, y, kw.get("hwnd"))))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
@@ -1396,8 +1397,8 @@ def test_in_page_aria_tab_vclicks_without_detaching_while_strip_tab_detaches(mon
     from types import SimpleNamespace
     from winhands import uia
     invoked, vclicks, detached = [], [], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi._u32, "IsIconic", lambda h: 0)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi._u32, "IsIconic", lambda h: 0)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "notify_click", lambda *a: None)
@@ -1431,8 +1432,8 @@ def test_browser_key_ignores_in_page_aria_tabs(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     clicked = []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: clicked.append((x, y)))
 
     d = object.__new__(uia.Desk)
@@ -1454,7 +1455,7 @@ def test_click_uses_vclick_for_chromium_expand_button_and_expand_pattern_for_win
     from winhands import uia
     calls, vclicks = [], []
     cls = ["Chrome_WidgetWin_1"]
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: cls[0])
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: cls[0])
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "notify_click", lambda *a: None)
@@ -1498,7 +1499,7 @@ def test_action_expand_combo_clicks_sibling_button_without_stealing_focus_and_is
     from types import SimpleNamespace
     from winhands import uia
     sib_expanded, vclicks = [], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **kw: vclicks.append((a[0], a[1], kw.get("hwnd"))))
     monkeypatch.setattr(uia.inputs, "notify_click", lambda *a: None)
@@ -1526,8 +1527,8 @@ def test_scroll_uses_scrollable_ancestor_when_target_not_scrollable(monkeypatch)
     from types import SimpleNamespace
     from winhands import uia
     scrolled, keys = [], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 999)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 999)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vkey", lambda *a, **kw: keys.append(a))
@@ -1564,19 +1565,19 @@ def test_ensure_ghost_parks_chromium_at_virtual_edge_and_win32_offscreen(monkeyp
         p._obj.rcNorm.left, p._obj.rcNorm.top, p._obj.rcNorm.right, p._obj.rcNorm.bottom = 0, 0, 1200, 800
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.parking, "_ghost_edge", lambda w, hp, skip_hwnd=0: (1919, 0))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.parking, "_ghost_edge", lambda w, hp, skip_hwnd=0: (1919, 0))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 1, GetWindowPlacement=get_wp,
         SetWindowPlacement=lambda h, wp: 1, ShowWindow=lambda h, c: 1,
         SetWindowPos=lambda h, after, x, y, w, hp, fl: pos.append((h, x, y, w, hp)) or 1))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(
         DwmSetWindowAttribute=lambda h, attr, val, sz: attrs.append((h, attr, val._obj.value)) or 0))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     d = object.__new__(uia.Desk)
     d.ghosts, d.parker, d.last_ghost_use = {}, None, 0.0
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1" if h == 10 else "Notepad")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1" if h == 10 else "Notepad")
     assert d.ensure_ghost(10) is True
     assert d.ensure_ghost(20) is True
     assert pos[0] == (10, 1919, 0, 1600, 1040)          # Chromium at 1px virtual edge
@@ -1588,10 +1589,10 @@ def test_ensure_ghost_parks_chromium_at_virtual_edge_and_win32_offscreen(monkeyp
 def test_recover_ghosts_also_restores_edge_parked_chromium(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
-    monkeypatch.setattr(uia.winapi, "_alive_pid", lambda pid: False)
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_alive_pid", lambda pid: False)
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
     placed, attrs = [], []
 
     def rect(h, r):
@@ -1602,17 +1603,17 @@ def test_recover_ghosts_also_restores_edge_parked_chromium(monkeypatch, tmp_path
         else:
             r._obj.left, r._obj.right = 100, 1200       # Normal on-screen window
         return 1
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, GetWindowRect=rect, ShowWindow=lambda h, c: 1,
         IsIconic=lambda h: 0, IsWindowVisible=lambda h: 1,
         SetWindowPlacement=lambda h, wp: placed.append(h) or 1, SetWindowPos=lambda *a: 1))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(
         DwmSetWindowAttribute=lambda h, attr, val, sz: attrs.append((h, attr, val._obj.value)) or 0))
-    monkeypatch.setattr(uia.parking, "_owned_offscreen", lambda h: [])
-    monkeypatch.setattr(uia.winapi, "_owned", lambda h: [])
+    monkeypatch.setattr(winhands.parking, "_owned_offscreen", lambda h: [])
+    monkeypatch.setattr(winhands.winapi, "_owned", lambda h: [])
     row = [2, 2, 0, 0, 0, 0, 0, 0, 1920, 1040]
-    (tmp_path / "ghosts-111.json").write_text(uia.json.dumps({"10": row, "11": row, "12": row}), encoding="utf-8")
-    assert uia.parking.recover_ghosts() == 2
+    (tmp_path / "ghosts-111.json").write_text(winhands.desk_browser.json.dumps({"10": row, "11": row, "12": row}), encoding="utf-8")
+    assert winhands.parking.recover_ghosts() == 2
     assert placed == [10, 12] and (10, 3, 0) in attrs and (12, 3, 0) in attrs
 
 
@@ -1620,8 +1621,8 @@ def test_copy_timeout_returns_rec_value_without_keyerror_and_retries_2px_monaco(
     from types import SimpleNamespace
     from winhands import uia
     clicks, clip = [], ["user_prev"]
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: clip[0])
-    monkeypatch.setattr(uia.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: clip[0])
+    monkeypatch.setattr(winhands.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: clicks.append((x, y)))
     monkeypatch.setattr(uia.inputs, "vkey", lambda *a, **kw: None)
@@ -1647,7 +1648,7 @@ def test_action_expand_and_collapse_chromium_tree_item_uses_aria_label_and_arrow
     from types import SimpleNamespace
     from winhands import uia
     vclicks, vkeys = [], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: vclicks.append((x, y)))
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: vkeys.append(spec))
@@ -1694,8 +1695,8 @@ def test_copy_retries_once_when_cold_monaco_only_copies_single_line(monkeypatch)
     copy_n = [0]
     full_formula = "Set(varUsuario; MyProfile());;\n" + ("Set(x; 1);;\n" * 60)
     monkeypatch.setattr(uia.inputs, "virtual", True)
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: clip[0])
-    monkeypatch.setattr(uia.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: clip[0])
+    monkeypatch.setattr(winhands.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **kw: None)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
@@ -1735,29 +1736,29 @@ def test_focus_guard_ignores_synthetic_foreground_and_preexisting_second_browser
 
 def test_ghost_edge_falls_back_to_monitor2_when_monitor1_fullscreen_covered(monkeypatch):
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
     # Monitor 1 right edge covered (e.g. fullscreen video), Monitor 2 left edge uncovered -> park at Mon2 left edge
-    monkeypatch.setattr(uia.winapi, "_rect_covered", lambda box, target_hwnd=0: box[0] >= 0)
-    assert uia.parking._ghost_edge(1600, 1040) == (-3519, 0)
+    monkeypatch.setattr(winhands.winapi, "_rect_covered", lambda box, target_hwnd=0: box[0] >= 0)
+    assert winhands.parking._ghost_edge(1600, 1040) == (-3519, 0)
     # Neither covered -> default Monitor 1 right edge
-    monkeypatch.setattr(uia.winapi, "_rect_covered", lambda box, target_hwnd=0: False)
-    assert uia.parking._ghost_edge(1600, 1040) == (1919, 0)
+    monkeypatch.setattr(winhands.winapi, "_rect_covered", lambda box, target_hwnd=0: False)
+    assert winhands.parking._ghost_edge(1600, 1040) == (1919, 0)
 
 
 def test_is_occluded_detects_borderless_fullscreen_over_maximized_window_via_dwm_bounds(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [50, 9])  # fullscreen video 50 above maximized Brave 9
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [50, 9])  # fullscreen video 50 above maximized Brave 9
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
 
     def fake_wrect(h, r):
         box = (0, 0, 1920, 1080) if h == 50 else (-9, -9, 1929, 1029)
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = box
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: 77, IsIconic=lambda h: 0, GetWindowLongW=lambda h, idx: 0,
         GetWindowRect=fake_wrect))
 
@@ -1766,8 +1767,8 @@ def test_is_occluded_detects_borderless_fullscreen_over_maximized_window_via_dwm
         r.left, r.top, r.right, r.bottom = box
         return True
 
-    monkeypatch.setattr(uia.winapi, "_frame_rect", fake_frame)
-    assert uia.winapi._is_occluded(9, ghost=False) is True
+    monkeypatch.setattr(winhands.winapi, "_frame_rect", fake_frame)
+    assert winhands.winapi._is_occluded(9, ghost=False) is True
 
 
 def test_clip_y_detects_tree_item_scrolled_above_parent_group_viewport(monkeypatch):
@@ -1802,8 +1803,8 @@ def test_chat_guard_ignores_foreground_discord_during_background_brave_enter(mon
     from winhands import uia
     sent = []
     monkeypatch.setattr(uia.inputs, "virtual", True)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: sent.append(("vkey", spec)))
     monkeypatch.setattr(uia.inputs, "press", lambda spec, *a, **kw: sent.append(("press", spec)))
 
@@ -1821,11 +1822,11 @@ def test_chat_guard_ignores_foreground_discord_during_background_brave_enter(mon
     d.key("enter")
     assert sent == [("vkey", "enter")]
     # Real foreground Enter MUST still be blocked by Discord in foreground!
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         d.key("enter", real=True)
     # Background Enter to WhatsApp Web tab MUST still be blocked!
     d.win = SimpleNamespace(NativeWindowHandle=9, Name="WhatsApp - Brave", ProcessId=1)
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         d.key("enter")
 
 
@@ -1876,15 +1877,15 @@ def test_tree_recovers_from_comerror_via_resilient_shallow_walk(monkeypatch):
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     tree = d._tree(SimpleNamespace(NativeWindowHandle=9, Element=root))
-    names = [x["name"] for x in uia.flatten(tree)]
+    names = [x["name"] for x in winhands.tree.flatten(tree)]
     assert "Power Apps - Chrome" in names and "Guardar" in names and "HungTab" not in names
 
 
 def test_ensure_ready_flushes_dirty_occluded_chromium_before_screenshot(monkeypatch):
     from winhands import uia
     pulsed = []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: True)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: True)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     d = object.__new__(uia.Desk)
@@ -1912,8 +1913,8 @@ def test_scroll_chromium_virtualized_tree_uses_scroll_into_view(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     scrolled_items, keys = [], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 999)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 999)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vkey", lambda *a, **kw: keys.append(a))
@@ -1949,68 +1950,68 @@ def test_clip_save_restore_preserves_multiformat_binary_and_text():
     import ctypes
     from winhands import uia
 
-    with uia.clipboard._clip_lock(timeout=3.0):
-        orig = uia.clipboard._clip_save()
+    with winhands.clipboard._clip_lock(timeout=3.0):
+        orig = winhands.clipboard._clip_save()
         try:
-            custom_fmt = uia.winapi._mu.RegisterClipboardFormatW("WinhandsTestCustomFormat")
+            custom_fmt = winhands.winapi._mu.RegisterClipboardFormatW("WinhandsTestCustomFormat")
             assert custom_fmt >= 0xC000
             dib_bytes = b"\x28\x00\x00\x00FAKE_DIB_IMAGE_PAYLOAD_0123456789"
             custom_bytes = b"\x89PNG\r\n\x1a\nWINHANDS_MULTI_FORMAT_TEST"
             text_bytes = ("original multi-format text\x00").encode("utf-16-le")
 
-            assert uia.clipboard._open_clip()
+            assert winhands.clipboard._open_clip()
             try:
-                uia.winapi._mu.EmptyClipboard()
-                assert uia.clipboard._clip_put_bytes(13, text_bytes)
-                assert uia.clipboard._clip_put_bytes(8, dib_bytes)           # CF_DIB (screenshot bitmap)
-                assert uia.clipboard._clip_put_bytes(custom_fmt, custom_bytes)
+                winhands.winapi._mu.EmptyClipboard()
+                assert winhands.clipboard._clip_put_bytes(13, text_bytes)
+                assert winhands.clipboard._clip_put_bytes(8, dib_bytes)           # CF_DIB (screenshot bitmap)
+                assert winhands.clipboard._clip_put_bytes(custom_fmt, custom_bytes)
             finally:
-                uia.winapi._mu.CloseClipboard()
+                winhands.winapi._mu.CloseClipboard()
 
-            snap = uia.clipboard._clip_save()
+            snap = winhands.clipboard._clip_save()
             fmts = dict(snap)
             assert 13 in fmts and 8 in fmts and custom_fmt in fmts
             assert fmts[8] == dib_bytes and fmts[custom_fmt] == custom_bytes
 
             # Transient write overwrites clipboard and attaches Win+V history exclusion flags
-            uia.clipboard._clip_set_transient("temporary Power Fx formula")
-            assert uia.clipboard._clip_get() == "temporary Power Fx formula"
-            excl_fmt = uia.winapi._mu.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
-            assert uia.winapi._mu.IsClipboardFormatAvailable(excl_fmt)
+            winhands.clipboard._clip_set_transient("temporary Power Fx formula")
+            assert winhands.clipboard._clip_get() == "temporary Power Fx formula"
+            excl_fmt = winhands.winapi._mu.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+            assert winhands.winapi._mu.IsClipboardFormatAvailable(excl_fmt)
 
             # Restore brings back text, DIB screenshot, and custom binary format byte-for-byte
-            uia.clipboard._clip_restore(snap)
-            assert uia.clipboard._clip_get() == "original multi-format text"
-            assert uia.clipboard._open_clip()
+            winhands.clipboard._clip_restore(snap)
+            assert winhands.clipboard._clip_get() == "original multi-format text"
+            assert winhands.clipboard._open_clip()
             try:
-                h_dib = uia.winapi._mu.GetClipboardData(8)
-                h_cus = uia.winapi._mu.GetClipboardData(custom_fmt)
+                h_dib = winhands.winapi._mu.GetClipboardData(8)
+                h_cus = winhands.winapi._mu.GetClipboardData(custom_fmt)
                 assert h_dib and h_cus
-                p_dib = uia.winapi._mk.GlobalLock(h_dib)
-                p_cus = uia.winapi._mk.GlobalLock(h_cus)
+                p_dib = winhands.winapi._mk.GlobalLock(h_dib)
+                p_cus = winhands.winapi._mk.GlobalLock(h_cus)
                 try:
                     assert ctypes.string_at(p_dib, len(dib_bytes)) == dib_bytes
                     assert ctypes.string_at(p_cus, len(custom_bytes)) == custom_bytes
                 finally:
-                    uia.winapi._mk.GlobalUnlock(h_dib)
-                    uia.winapi._mk.GlobalUnlock(h_cus)
+                    winhands.winapi._mk.GlobalUnlock(h_dib)
+                    winhands.winapi._mk.GlobalUnlock(h_cus)
             finally:
-                uia.winapi._mu.CloseClipboard()
+                winhands.winapi._mu.CloseClipboard()
 
             # Empty clipboard is also preserved as genuinely empty (not left with transient text)
-            assert uia.clipboard._open_clip()
+            assert winhands.clipboard._open_clip()
             try:
-                uia.winapi._mu.EmptyClipboard()
+                winhands.winapi._mu.EmptyClipboard()
             finally:
-                uia.winapi._mu.CloseClipboard()
-            empty_snap = uia.clipboard._clip_save()
+                winhands.winapi._mu.CloseClipboard()
+            empty_snap = winhands.clipboard._clip_save()
             assert empty_snap == []
-            uia.clipboard._clip_set_transient("should disappear")
-            assert uia.clipboard._clip_get() == "should disappear"
-            uia.clipboard._clip_restore(empty_snap)
-            assert uia.clipboard._clip_get() is None
+            winhands.clipboard._clip_set_transient("should disappear")
+            assert winhands.clipboard._clip_get() == "should disappear"
+            winhands.clipboard._clip_restore(empty_snap)
+            assert winhands.clipboard._clip_get() is None
         finally:
-            uia.clipboard._clip_restore(orig)
+            winhands.clipboard._clip_restore(orig)
 
 
 def test_window_locks_serialize_timeout_and_crash_recover_across_processes(tmp_path):
@@ -2023,7 +2024,7 @@ def test_window_locks_serialize_timeout_and_crash_recover_across_processes(tmp_p
     hwnd_crash = 77002
 
     py = getattr(sys, "_base_executable", sys.executable) or sys.executable
-    env = {**os.environ, "PYTHONPATH": str(uia.winapi.pathlib.Path(uia.__file__).resolve().parents[1])}
+    env = {**os.environ, "PYTHONPATH": str(winhands.winapi.pathlib.Path(uia.__file__).resolve().parents[1])}
     # 1. Real cross-process serialization + WindowBusy timeout
     holder_code = (
         "import os, time; from winhands.locking import WindowLocks\n"
@@ -2039,11 +2040,11 @@ def test_window_locks_serialize_timeout_and_crash_recover_across_processes(tmp_p
         line = proc.stdout.readline().strip()
         assert line.startswith("HELD ")
         child_pid = int(line.split()[1])
-        wl = uia.locking.WindowLocks(lock_dir=tmp_path, prefix=prefix)
+        wl = winhands.locking.WindowLocks(lock_dir=tmp_path, prefix=prefix)
         claim = wl.other_active(hwnd_busy)
         assert claim is not None and claim["pid"] == child_pid and claim["state"] == "busy"
 
-        with pytest.raises(uia.common.WindowBusy) as exc:
+        with pytest.raises(winhands.common.WindowBusy) as exc:
             wl.acquire(hwnd_busy, timeout=0.12)
         assert f"pid={child_pid}" in str(exc.value)
 
@@ -2071,7 +2072,7 @@ def test_window_locks_serialize_timeout_and_crash_recover_across_processes(tmp_p
         assert line.startswith("LOCKED ")
         # Start a waiter thread so the kernel mutex stays open when victim crashes -> WAIT_ABANDONED!
         got = {}
-        wl2 = uia.locking.WindowLocks(lock_dir=tmp_path, prefix=prefix)
+        wl2 = winhands.locking.WindowLocks(lock_dir=tmp_path, prefix=prefix)
 
         def _waiter():
             t0 = time.monotonic()
@@ -2099,7 +2100,7 @@ def test_window_locks_serialize_timeout_and_crash_recover_across_processes(tmp_p
     # 3. Dead-PID stale lease file (holder exited earlier) is pruned automatically by read_claim()
     dead_file = tmp_path / "hwnd-77003.json"
     dead_file.write_text('{"pid": 999999, "hwnd": 77003, "state": "busy", "ts": 1000000000}', encoding="utf-8")
-    wl3 = uia.locking.WindowLocks(lock_dir=tmp_path, prefix=prefix)
+    wl3 = winhands.locking.WindowLocks(lock_dir=tmp_path, prefix=prefix)
     assert wl3.read_claim(77003) is None
     assert not dead_file.exists()
 
@@ -2110,7 +2111,7 @@ def test_clip_lock_blocks_and_releases_across_processes():
     from winhands import uia
 
     py = getattr(sys, "_base_executable", sys.executable) or sys.executable
-    env = {**os.environ, "PYTHONPATH": str(uia.winapi.pathlib.Path(uia.__file__).resolve().parents[1])}
+    env = {**os.environ, "PYTHONPATH": str(winhands.winapi.pathlib.Path(uia.__file__).resolve().parents[1])}
     mname = f"Local\\winhands-clip-test-{os.getpid()}-{time.monotonic_ns()}"
     code = (
         "import time\n"
@@ -2122,10 +2123,10 @@ def test_clip_lock_blocks_and_releases_across_processes():
     p = subprocess.Popen([py, "-c", code], stdout=subprocess.PIPE, text=True, env=env)
     try:
         assert p.stdout.readline().strip() == "LOCKED"
-        with pytest.raises(uia.common.WindowBusy):
-            with uia.clipboard._clip_lock(timeout=0.1, name=mname):
+        with pytest.raises(winhands.common.WindowBusy):
+            with winhands.clipboard._clip_lock(timeout=0.1, name=mname):
                 pass
-        with uia.clipboard._clip_lock(timeout=2.0, name=mname):
+        with winhands.clipboard._clip_lock(timeout=2.0, name=mname):
             pass
     finally:
         p.wait(timeout=5)
@@ -2140,11 +2141,11 @@ def test_window_locks_windows_tag_observe_notice_and_unghost_protection(tmp_path
     (tmp_path / "hwnd-42.json").write_text(json.dumps({
         "pid": peer_pid, "hwnd": 42, "state": "idle", "ts": time.time() - 2.0, "title": "Power Apps - Brave"
     }), encoding="utf-8")
-    monkeypatch.setattr(uia.winapi, "_alive_pid", lambda pid: pid == peer_pid)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 99)
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Power Apps - Brave")
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_alive_pid", lambda pid: pid == peer_pid)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 99)
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Power Apps - Brave")
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: 77, IsWindow=lambda h: 1, IsIconic=lambda h: 0, IsZoomed=lambda h: 1,
         ShowWindow=lambda h, c: calls.append(("show", h, c)),
         SetWindowPlacement=lambda h, p: calls.append(("wp", h)),
@@ -2152,11 +2153,11 @@ def test_window_locks_windows_tag_observe_notice_and_unghost_protection(tmp_path
     calls = []
 
     d = object.__new__(uia.Desk)
-    d.locks = uia.locking.WindowLocks(lock_dir=tmp_path, prefix=f"Local\\winhands-ut-{time.monotonic_ns()}")
+    d.locks = winhands.locking.WindowLocks(lock_dir=tmp_path, prefix=f"Local\\winhands-ut-{time.monotonic_ns()}")
     d.ghosts = {}
     d.last = {}
     d.canvas = {}
-    d.reg = uia.Registry()
+    d.reg = winhands.tree.Registry()
     d.check_ghosts = lambda: None
     w = SimpleNamespace(NativeWindowHandle=42, Name="Power Apps - Brave",
                         BoundingRectangle=SimpleNamespace(left=0, top=0, right=1600, bottom=900))
@@ -2179,11 +2180,11 @@ def test_window_locks_windows_tag_observe_notice_and_unghost_protection(tmp_path
     assert f"[in use by pid={peer_pid}]" in listing
 
     # unghost(minimize=True) MUST NOT minimize a window another live winhands session claims
-    d.ghosts[42] = uia.winapi._WP()
+    d.ghosts[42] = winhands.winapi._WP()
     d.unghost(42, minimize=True)
     assert calls == [] and 42 not in d.ghosts
     # unghost(minimize=False) (user summon) still restores immediately
-    d.ghosts[42] = uia.winapi._WP()
+    d.ghosts[42] = winhands.winapi._WP()
     d.unghost(42, minimize=False)
     assert ("wp", 42) in calls
 
@@ -2202,8 +2203,8 @@ def test_a_slow_disk_is_not_reported_as_waiting_for_another_session(tmp_path, mo
 
     (tmp_path / "hwnd-42.json").write_text(json.dumps({"pid": 424242, "hwnd": 42, "state": "idle", "ts": time.time() - 2,
                                                        "title": "Brave"}), encoding="utf-8")
-    monkeypatch.setattr(uia.winapi, "_alive_pid", lambda pid: True)
-    locks = uia.locking.WindowLocks(lock_dir=tmp_path, prefix=f"Local\\winhands-ut-{time.monotonic_ns()}")
+    monkeypatch.setattr(winhands.winapi, "_alive_pid", lambda pid: True)
+    locks = winhands.locking.WindowLocks(lock_dir=tmp_path, prefix=f"Local\\winhands-ut-{time.monotonic_ns()}")
     write = locks._write_claim
     monkeypatch.setattr(locks, "_write_claim", lambda *a, **k: (time.sleep(0.08), write(*a, **k)))
     try:
@@ -2218,12 +2219,12 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
 
     snaps, sleeps = [], []
     w = SimpleNamespace(NativeWindowHandle=10, Name="Brave", ProcessId=1)
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [10])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Brave")
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: False)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 1)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [10])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Brave")
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: False)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77,
                                                      GetAncestor=lambda h, f: h))
     monkeypatch.setattr(uia.time, "sleep", lambda s: sleeps.append(s))
 
@@ -2234,7 +2235,7 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
     d.before = {10}
     d.last = {}
     d.canvas = {}
-    d.reg = uia.Registry()
+    d.reg = winhands.tree.Registry()
     d.done_flag = False
     d.check_ghosts = lambda: None
     d.auto = SimpleNamespace(ControlFromHandle=lambda h: w if h == 10 else None)
@@ -2272,9 +2273,9 @@ def test_after_action_skips_duplicate_snapshot_when_observe_ran_after_last_actio
     d.mark()
     d.acted = True
     d.observe()
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [10, 20])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Abrir" if h == 20 else "Brave")
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: h == 20)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [10, 20])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Abrir" if h == 20 else "Brave")
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: h == 20)
     d.auto = SimpleNamespace(ControlFromHandle=lambda h: picker if h == 20 else w)
     d.resolve = lambda target=None: d.win
     out3 = d.after_action()
@@ -2325,7 +2326,7 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
     assert d._focus_edit(strip, moved, 9) is True
     assert len(clicks) == 2
     d.flat = {9: [strip, below]}
-    with pytest.raises(uia.common.FocusFailed, match="nothing was clicked"):  # click() must not pass for done
+    with pytest.raises(winhands.common.FocusFailed, match="nothing was clicked"):  # click() must not pass for done
         d._require_focus(strip, {"rect": strip["rect"]}, 9, True)
     assert len(clicks) == 2
     d.flat = {9: [strip, {**below, "rect": (1000, 265, 1200, 290)}]}  # only its middle is taken: click beside it
@@ -2356,8 +2357,9 @@ def test_focus_edit_clicks_below_the_strip_of_a_code_editor_that_already_has_the
 def test_a_page_that_goes_blank_again_with_the_same_title_is_woken_again(monkeypatch):
     from winhands import uia
     now, pulses = [100.0], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(winhands.desk_tree, "_needs_wake", lambda tree: tree == "blank")
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: tree == "blank")
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
     d = object.__new__(uia.Desk)
@@ -2383,15 +2385,18 @@ def test_snap_remembers_that_the_pulse_filled_the_page_so_it_can_be_woken_again(
     now, pulses = [100.0], []
     page = {"rid": 1, "role": "window", "name": "", "rect": (0, 0, 100, 100), "children": []}
     trees = iter(["blank", page, "blank", page])
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Power Apps Studio")
+    monkeypatch.setattr(winhands.desk_tree, "_needs_wake", lambda tree: tree == "blank")
     monkeypatch.setattr(uia, "_needs_wake", lambda tree: tree == "blank")
-    monkeypatch.setattr(uia, "_top_docs", lambda tree: [])
-    monkeypatch.setattr(uia, "flatten", lambda tree: [])
+    monkeypatch.setattr(winhands.desk_tree, "_top_docs", lambda tree: [])
+    monkeypatch.setattr(winhands.desk_browser, "_top_docs", lambda tree: [])
+    monkeypatch.setattr(winhands.desk_tree, "flatten", lambda tree: [])
+    monkeypatch.setattr(winhands.desk_browser, "flatten", lambda tree: [])
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     d = object.__new__(uia.Desk)
-    d.reg, d.flat = uia.Registry(), {}
+    d.reg, d.flat = winhands.tree.Registry(), {}
     d.ensure_ghost = d._is_ghost = lambda h: False
     d._popups = lambda w: []
     d._tree = lambda w, g: next(trees)
@@ -2406,8 +2411,8 @@ def test_focus_edit_wakes_occluded_chromium_and_rearms_active_on_retry(monkeypat
     from winhands import uia
     events = []
     attempts = [0]
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: True)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: True)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     monkeypatch.setattr(uia.inputs, "fake_active", {9})
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: events.append(("click", x, y, 9 in uia.inputs.fake_active)))
@@ -2448,10 +2453,10 @@ def test_app_handles_transient_single_instance_window_without_comerror(monkeypat
     tw.alive = False  # appears only after _spawn()
     calls = [0]
 
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [1509376, 9999] if tw.alive else [1509376])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "SoloTodo - Brave" if h == 1509376 else "")
-    monkeypatch.setattr(uia.parking, "_user_window", lambda h: True)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [1509376, 9999] if tw.alive else [1509376])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "SoloTodo - Brave" if h == 1509376 else "")
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: True)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: 5178978,
         IsWindow=lambda h: 1 if (h == 1509376 or (h == 9999 and tw.alive)) else 0,
     ))
@@ -2483,10 +2488,10 @@ def test_app_handles_transient_single_instance_window_without_comerror(monkeypat
     d._wins = lambda: {9999: tw, 1509376: SimpleNamespace(
         NativeWindowHandle=1509376, Name="SoloTodo - Brave",
         BoundingRectangle=SimpleNamespace(left=0, top=0, right=1200, bottom=800))}
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: 5178978, IsIconic=lambda h: 0, IsZoomed=lambda h: 1))
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
     listing = d.windows()
     assert "hwnd=1509376" in listing and "hwnd=9999" not in listing
 
@@ -2497,15 +2502,15 @@ def test_slot_behind_never_promotes_non_topmost_window_behind_topmost_peer(monke
 
     calls = []
     ex_map = {9: 0x200100, 77: 0x40118, 50: 0x100}  # 77 (Velox) has WS_EX_TOPMOST (0x8); 9 & 50 do not
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1,
         GetWindowLongW=lambda h, idx: ex_map.get(h, 0),
         SetWindowPos=lambda h, after, x, y, w, hp, fl: calls.append((h, after, fl)) or 1,
     ))
     # Slotting non-topmost 9 behind topmost 77 MUST use HWND_NOTOPMOST (-2), NEVER 77!
-    uia.winapi._slot_behind(9, 77, 0, 0, 0, 0, 0x0013)
+    winhands.winapi._slot_behind(9, 77, 0, 0, 0, 0, 0x0013)
     # Slotting non-topmost 9 behind normal non-topmost 50 keeps after=50
-    uia.winapi._slot_behind(9, 50, 0, 0, 0, 0, 0x0013)
+    winhands.winapi._slot_behind(9, 50, 0, 0, 0, 0, 0x0013)
     assert calls == [(9, -2, 0x0013), (9, 50, 0x0013)]
 
 
@@ -2538,10 +2543,10 @@ def test_minimize_does_not_cloak_and_unghost_clears_cloak(monkeypatch):
     from winhands import uia
 
     dwm_calls = []
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(
         DwmSetWindowAttribute=lambda h, attr, ptr, sz: dwm_calls.append((h, attr, ptr._obj.value)) or 0
     ))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 0, IsZoomed=lambda h: 1,
         GetWindowPlacement=lambda h, p: 1, SetWindowPlacement=lambda h, p: 1,
         ShowWindow=lambda h, c: 1,
@@ -2567,22 +2572,22 @@ def test_ensure_ghost_shields_occluded_chromium_and_restores_behind_foreground(m
     placements, swp, slotted, parked_start = [], [], [], []
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 123)
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: True)
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_rect_covered", lambda box, target_hwnd=0: False)
-    monkeypatch.setattr(uia.winapi, "_slot_behind", lambda h, after, *a: slotted.append((h, after, a)))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 123)
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: True)
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_rect_covered", lambda box, target_hwnd=0: False)
+    monkeypatch.setattr(winhands.winapi, "_slot_behind", lambda h, after, *a: slotted.append((h, after, a)))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     def fake_wrect(h, r):
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = (-9, -9, 1929, 1029)
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 0, IsZoomed=lambda h: 1,
         GetForegroundWindow=lambda: 77, GetWindowRect=fake_wrect,
         GetWindowPlacement=lambda h, p: 1,
@@ -2613,12 +2618,12 @@ def test_ensure_ghost_shields_occluded_chromium_and_restores_behind_foreground(m
 
 def test_ghost_edge_falls_back_to_bottom_aligned_strip_for_small_popup(monkeypatch):
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
     # Maximized windows on both monitors cover y=0..1029, leaving y=1030..1080 uncovered behind taskbar
-    monkeypatch.setattr(uia.winapi, "_rect_covered", lambda box, target_hwnd=0: box[3] <= 1029)
+    monkeypatch.setattr(winhands.winapi, "_rect_covered", lambda box, target_hwnd=0: box[3] <= 1029)
     # 700px-tall popup: top-aligned (0..700) is covered on both edges -> bottom-aligned (380..1080) is uncovered!
-    assert uia.parking._ghost_edge(900, 700) == (1919, 380)
+    assert winhands.parking._ghost_edge(900, 700) == (1919, 380)
 
 
 def test_needs_wake_detects_blank_browser_without_document():
@@ -2628,14 +2633,14 @@ def test_needs_wake_detects_blank_browser_without_document():
         n("edit", "Barra de direcciones y de búsqueda"),
         n("tab item", "Meta Business Suite"),
     ])
-    assert uia._needs_wake(blank_reload) is True
+    assert winhands.tree._needs_wake(blank_reload) is True
     loaded = n("window", "Meta Business Suite - Brave", children=[
         n("edit", "Barra de direcciones y de búsqueda"),
         n("document", "Meta Business Suite", children=[n("button", "Create reel")]),
     ])
-    assert uia._needs_wake(loaded) is False
+    assert winhands.tree._needs_wake(loaded) is False
     win32_app = n("window", "Notepad", children=[n("button", "Archivo")])
-    assert uia._needs_wake(win32_app) is False
+    assert winhands.tree._needs_wake(win32_app) is False
 
 
 def test_focus_guard_tracks_mid_run_win_blocks_dialog_steal_and_reveals_on_cover_min(monkeypatch):
@@ -2649,14 +2654,14 @@ def test_focus_guard_tracks_mid_run_win_blocks_dialog_steal_and_reveals_on_cover
     d.ghosts, d.detached, d.before = {}, {}, set()
     d._driven_hwnds = set()
     d._dialog_owners = {}
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 77, raising=False)
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 77, raising=False)
     d.win = SimpleNamespace(NativeWindowHandle=9)  # targeted mid-run!
     g.desk = d
     assert 9 in g._live_hwnds()
 
     # Modal #32770 file picker (10, owned by 9) pops up during grace window while user moves mouse (idle=0.1)
     g.until = time.monotonic() + 30.0
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "#32770" if h == 10 else "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "#32770" if h == 10 else "Chrome_WidgetWin_1")
     g.check(10)
     assert gave == [77]  # MUST give focus back to Velox (77), never yield to a #32770 dialog!
 
@@ -2676,10 +2681,10 @@ def test_dialog_close_restores_owner_window_instead_of_foreground(monkeypatch):
     alive_set = {329678}  # dialog 6752078 just closed; owner 329678 is still alive!
     observed = []
 
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [198144, 329678])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "Meta Business Suite - Brave" if h == 329678 else "Velox")
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: False)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [198144, 329678])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Meta Business Suite - Brave" if h == 329678 else "Velox")
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: False)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1 if h in alive_set else 0,
         GetForegroundWindow=lambda: 198144,
         GetAncestor=lambda h, f: 329678 if h == 6752078 else h,
@@ -2729,7 +2734,7 @@ def test_type_on_chromium_uses_focus_edit_and_paste_for_emojis_and_long_captions
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vtext", lambda s, hwnd=None: events.append(("vtext", s, hwnd)))
     monkeypatch.setattr(uia.inputs, "vkey", lambda s, hwnd=None: events.append(("vkey", s, hwnd)))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     d = object.__new__(uia.Desk)
@@ -2762,10 +2767,10 @@ def test_guards_allow_chat_file_dialog_enter_and_publish_labeled_edit_click(monk
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     monkeypatch.setattr(uia.inputs, "vkey", lambda s, **kw: sent.append(("vkey", s)))
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, *a, **kw: sent.append(("vclick", x, y)))
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
 
     # 1) Enter in #32770 file picker titled "web.whatsapp.com desea abrir" MUST NOT raise GuardBlocked!
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "#32770" if h == 6752078 else "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "#32770" if h == 6752078 else "Chrome_WidgetWin_1")
     d = object.__new__(uia.Desk)
     d.confirmed = False
     d.stop = lambda: None
@@ -2788,7 +2793,7 @@ def test_guards_allow_chat_file_dialog_enter_and_publish_labeled_edit_click(monk
     d._scroll_if_clipped = lambda rec, live, cy: live
     d.click(1)
     assert sent == [("vclick", 110, 35)]
-    with pytest.raises(uia.common.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         d.click(2)
 
 
@@ -2797,7 +2802,7 @@ def test_resolve_app_cmd_uses_windows_app_paths_registry(monkeypatch, tmp_path):
 
     fake_brave = tmp_path / "brave.exe"
     fake_brave.write_bytes(b"")
-    monkeypatch.setattr(uia.shutil, "which", lambda exe: None)
+    monkeypatch.setattr(winhands.desk_apps.shutil, "which", lambda exe: None)
 
     class FakeKey:
         def __enter__(self): return self
@@ -2813,7 +2818,7 @@ def test_resolve_app_cmd_uses_windows_app_paths_registry(monkeypatch, tmp_path):
         def QueryValueEx(self, k, name):
             return (str(fake_brave), 1)
 
-    monkeypatch.setattr(uia, "winreg", FakeWinreg())
+    monkeypatch.setattr(winhands.desk_apps, "winreg", FakeWinreg())
     resolved = uia.Desk._resolve_app_cmd("brave.exe https://business.facebook.com/latest/home")
     assert resolved == f'"{fake_brave}" https://business.facebook.com/latest/home'
 
@@ -2828,11 +2833,11 @@ def test_desktop_upload_clicks_fills_edit_submits_and_restores_parent(monkeypatc
     typed, submitted = [], []
     brave = SimpleNamespace(NativeWindowHandle=329678, Name="Meta Business Suite - Brave")
 
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [460938, 329678] if dlg_open[0] else [329678])
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "#32770" if h == 460938 else "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 100)
-    monkeypatch.setattr(uia.winapi, "_dialog_of", lambda h: 460938 if (h == 329678 and dlg_open[0]) else 0)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [460938, 329678] if dlg_open[0] else [329678])
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "#32770" if h == 460938 else "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 100)
+    monkeypatch.setattr(winhands.winapi, "_dialog_of", lambda h: 460938 if (h == 329678 and dlg_open[0]) else 0)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1 if (h == 329678 or (h == 460938 and dlg_open[0])) else 0,
         GetAncestor=lambda h, f: 329678 if h == 460938 else h,
         GetForegroundWindow=lambda: 198144,
@@ -2890,25 +2895,25 @@ def test_ghost_edge_checks_windows_below_target_union_and_cloaked(monkeypatch):
             return 0
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: list(tops))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Win")
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmGetWindowAttribute=fake_dwm_get))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: list(tops))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Win")
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmGetWindowAttribute=fake_dwm_get))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsIconic=lambda h: 0, GetWindowLongW=lambda h, idx: 0, GetWindowRect=fake_wrect,
     ))
 
     # Above Brave (#2), only Velox sits -> y=1029 < 1038, so target_hwnd=BRAVE is False;
     # but target_hwnd=-BRAVE checks ALL other windows (predicting HWND_BOTTOM behind TIHOST) -> True!
-    assert uia.winapi._rect_covered((1919, 0, 1920, 1038), target_hwnd=BRAVE) is False
-    assert uia.winapi._rect_covered((1919, 0, 1920, 1038), target_hwnd=-BRAVE) is True
+    assert winhands.winapi._rect_covered((1919, 0, 1920, 1038), target_hwnd=BRAVE) is False
+    assert winhands.winapi._rect_covered((1919, 0, 1920, 1038), target_hwnd=-BRAVE) is True
     # Cloaked window on Monitor 2 is ignored -> _ghost_edge immediately picks Monitor 2 left edge!
-    assert uia.parking._ghost_edge(1938, 1038, skip_hwnd=BRAVE) == (-3857, 0)
+    assert winhands.parking._ghost_edge(1938, 1038, skip_hwnd=BRAVE) == (-3857, 0)
 
     # Vertical union of two stacked windows on Monitor 2 covers (-1920, 0, -1919, 1038)
     tops.extend([TOP_H, BOT_H])
-    assert uia.winapi._rect_covered((-1920, 0, -1919, 1038), target_hwnd=-BRAVE) is True
+    assert winhands.winapi._rect_covered((-1920, 0, -1919, 1038), target_hwnd=-BRAVE) is True
 
 
 def test_pick_ghost_slot_falls_back_behind_fg_on_single_monitor(monkeypatch):
@@ -2922,23 +2927,23 @@ def test_pick_ghost_slot_falls_back_behind_fg_on_single_monitor(monkeypatch):
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = rects[h]
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [VELOX, BRAVE, TIHOST])
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Win")
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace())
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [VELOX, BRAVE, TIHOST])
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Win")
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace())
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsIconic=lambda h: 0, IsWindowVisible=lambda h: 1, GetWindowLongW=lambda h, idx: 0,
         GetWindowRect=fake_wrect, GetForegroundWindow=lambda: VELOX,
     ))
 
     # Single-monitor desktop where TextInputHost sits behind maximized Velox:
     # HWND_BOTTOM is covered by TextInputHost, so slot right behind Velox (z_after=VELOX) instead!
-    assert uia.parking._pick_ghost_slot(1938, 1038, h=BRAVE) == (1919, 0, VELOX, True)
+    assert winhands.parking._pick_ghost_slot(1938, 1038, h=BRAVE) == (1919, 0, VELOX, True)
 
     # If foreground itself is true fullscreen [0, 0, 1920, 1080] (game), NEVER slot above it -> uncovered=False
     rects[VELOX] = (0, 0, 1920, 1080)
-    assert uia.parking._pick_ghost_slot(1938, 1038, h=BRAVE)[3] is False
+    assert winhands.parking._pick_ghost_slot(1938, 1038, h=BRAVE)[3] is False
 
 
 def _single_monitor_desktop(monkeypatch):
@@ -2966,12 +2971,12 @@ def _single_monitor_desktop(monkeypatch):
         p._obj.rcWork.left, p._obj.rcWork.top, p._obj.rcWork.right, p._obj.rcWork.bottom = 0, 0, 1920, 1020
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: win[h][0])
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: list(z))
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace())
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: win[h][0])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: list(z))
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace())
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsIconic=lambda h: 0, IsWindowVisible=lambda h: 1, IsZoomed=lambda h: win[h][4],
         GetWindowLongW=lambda h, i: win[h][1] if i == -20 else win[h][2], GetWindowRect=wrect,
         MonitorFromWindow=lambda h, f: mon, MonitorFromRect=lambda pr, f: mon, GetMonitorInfoW=mon_info,
@@ -2985,17 +2990,17 @@ def test_ghost_slot_on_one_monitor_under_a_maximized_window_never_promotes_to_to
     brave = ids["BRAVE"]
 
     # Below Velox every edge strip is occluded for Chromium (Velox spans the work area, the taskbar the rest).
-    for _, _, strip in uia.parking._ghost_candidates(1920, 1038):
-        assert uia.winapi._rect_covered(strip, target_hwnd=-brave) is True
+    for _, _, strip in winhands.parking._ghost_candidates(1920, 1038):
+        assert winhands.winapi._rect_covered(strip, target_hwnd=-brave) is True
     # _pick_ghost_slot must NEVER promote a browser to HWND_TOPMOST (z_after=-1): OcclusionKeeper handles
     # single-monitor maximized and fullscreen occlusion without topmost windows or corner pixels.
-    _, _, z_after, uncovered = uia.parking._pick_ghost_slot(1920, 1038, h=brave)
+    _, _, z_after, uncovered = winhands.parking._pick_ghost_slot(1920, 1038, h=brave)
     assert z_after != -1 and uncovered is False
-    assert not hasattr(uia.parking, "_CORNER_GHOSTS")
+    assert not hasattr(winhands.parking, "_CORNER_GHOSTS")
 
     # Fullscreen game in front also never promotes to topmost.
     win[ids["VELOX"]] = ("Game", 0x100, 0, (0, 0, 1920, 1080), 0)
-    _, _, z_after2, uncovered2 = uia.parking._pick_ghost_slot(1920, 1038, h=brave)
+    _, _, z_after2, uncovered2 = winhands.parking._pick_ghost_slot(1920, 1038, h=brave)
     assert z_after2 != -1 and uncovered2 is False
 
 
@@ -3006,13 +3011,13 @@ def test_occlusion_keeper_keeps_covered_browser_in_place_and_parks_minimized_off
     swp, placements, parked_ev, occ_ev = [], [], [], []
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 123)
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: True)
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 123)
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: True)
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     iconic = set()
@@ -3027,7 +3032,7 @@ def test_occlusion_keeper_keeps_covered_browser_in_place_and_parks_minimized_off
         p._obj.rcWork.left, p._obj.rcWork.top, p._obj.rcWork.right, p._obj.rcWork.bottom = (0, 0, 1920, 1020)
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 1 if h in iconic else 0, IsZoomed=lambda h: 1,
         GetForegroundWindow=lambda: 77, GetWindowPlacement=get_wp,
         SetWindowPlacement=lambda h, p: placements.append((h, p._obj.showCmd, p._obj.rcNorm.left)) or 1,
@@ -3075,13 +3080,13 @@ def test_occlusion_keeper_keeps_covered_browser_in_place_and_parks_minimized_off
     assert occ_ev[-1][0] == "acquire" and occ_ev[-1][1] is True
 
     # 2b. Non-maximized minimized browser on stacked dual monitors preserves its own rcNorm (never stretches to 2120px)
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, -1080, 2160))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, -1080, 2160))
     def get_wp_norm(h, p):
         p._obj.flags = 0
         p._obj.showCmd = 2
         p._obj.rcNorm.left, p._obj.rcNorm.top, p._obj.rcNorm.right, p._obj.rcNorm.bottom = (50, 50, 1050, 730)
         return 1
-    monkeypatch.setattr(uia.winapi._u32, "GetWindowPlacement", get_wp_norm)
+    monkeypatch.setattr(winhands.winapi._u32, "GetWindowPlacement", get_wp_norm)
     iconic.add(11)
     assert d.ensure_ghost(11) is True
     assert swp[-1] == (11, 1, -16000, 0, 1000, 680)
@@ -3121,12 +3126,12 @@ def _dual_monitor_desktop(monkeypatch):
         rc.left, rc.top, rc.right, rc.bottom = work[hm]
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: win[h][0])
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [ids[k] for k in ("TRAY", "TRAY2", "CHROME", "VELOX", "BRAVE")])
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, -1080, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, -1080, 2160))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace())
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: win[h][0])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [ids[k] for k in ("TRAY", "TRAY2", "CHROME", "VELOX", "BRAVE")])
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, -1080, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, -1080, 2160))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace())
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsIconic=lambda h: 1 if h in iconic else 0, IsWindowVisible=lambda h: 1, IsZoomed=lambda h: win[h][4],
         GetWindowLongW=lambda h, i: win[h][1] if i == -20 else win[h][2], GetWindowRect=wrect,
         MonitorFromWindow=lambda h, f: win[h][5], GetMonitorInfoW=mon_info,
@@ -3142,10 +3147,10 @@ def test_ghost_slot_matches_chromium_occlusion_with_taskbar_and_maximized_window
 
     # Primary right edge: maximized Chrome spans its work area and Chromium counts the taskbar below it -> occluded,
     # so Blink stops painting and Studio ignores clicks there (the slot winhands used to pick).
-    assert uia.winapi._rect_covered((1919, 42, 1920, 1080), target_hwnd=-brave) is True
+    assert winhands.winapi._rect_covered((1919, 42, 1920, 1080), target_hwnd=-brave) is True
     # Top monitor right edge: maximized Velox only spans its work area and the secondary taskbar never occludes.
-    assert uia.winapi._rect_covered((1919, -1080, 1920, -42), target_hwnd=-brave) is False
-    assert uia.parking._pick_ghost_slot(1920, 1038, h=brave) == (1919, -1080, 1, True)
+    assert winhands.winapi._rect_covered((1919, -1080, 1920, -42), target_hwnd=-brave) is False
+    assert winhands.parking._pick_ghost_slot(1920, 1038, h=brave) == (1919, -1080, 1, True)
 
 
 def test_occluder_rect_mirrors_chromium_is_window_visible_and_fully_opaque(monkeypatch):
@@ -3183,13 +3188,13 @@ def test_occluder_rect_mirrors_chromium_is_window_visible_and_fully_opaque(monke
         ptr._obj.value = 1 if attr == 14 and h == 10 else 0
         return 0
 
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: win[h][0])
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmGetWindowAttribute=dwm_get))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: win[h][0])
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmGetWindowAttribute=dwm_get))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsIconic=lambda h: 0, GetWindowLongW=lambda h, i: win[h][1] if i == -20 else win[h][2],
         GetLayeredWindowAttributes=get_attr, GetWindowRgnBox=lambda h, r: 3 if h == 11 else 1, GetWindowRect=wrect,
     ))
-    assert {h for h in win if uia.winapi._occluder_rect(h)} == {1, 4, 9, 13}
+    assert {h for h in win if winhands.winapi._occluder_rect(h)} == {1, 4, 9, 13}
 
 
 def test_window_alpha_is_read_unsigned_on_every_python():
@@ -3197,7 +3202,7 @@ def test_window_alpha_is_read_unsigned_on_every_python():
     import ctypes
     from winhands import overlay, uia
 
-    for get_attr in (uia.winapi._u32.GetLayeredWindowAttributes, overlay._u.GetLayeredWindowAttributes):
+    for get_attr in (winhands.winapi._u32.GetLayeredWindowAttributes, overlay._u.GetLayeredWindowAttributes):
         assert get_attr.argtypes[2] is ctypes.POINTER(ctypes.c_ubyte)
 
 
@@ -3206,7 +3211,7 @@ def test_reveal_unoccluded_keeps_maximized_browser_ghosted_while_a_maximized_win
     brave, chrome = ids["BRAVE"], ids["CHROME"]
     unghosted = []
     d = object.__new__(uia.Desk)
-    d.ghosts = {brave: uia.winapi._WP(uia.ctypes.sizeof(uia.winapi._WP), 2, 3)}  # was maximized on the primary
+    d.ghosts = {brave: winhands.winapi._WP(uia.ctypes.sizeof(winhands.winapi._WP), 2, 3)}  # was maximized on the primary
     d._occluded_ghosts = {brave}
     d._occluded_rects = {brave: (-9, -9, 1929, 1029)}
     d._occluded_above = {brave: {ids["TRAY"], ids["TRAY2"], chrome}}
@@ -3224,20 +3229,20 @@ def test_pulse_wake_on_ghost_relocates_offscreen_without_unghosting(monkeypatch)
     from winhands import uia
 
     swp, unghosted = [], []
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.parking, "_pick_ghost_slot", lambda w, hp, h=0: (-3857, 0, 1, True))
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.parking, "_pick_ghost_slot", lambda w, hp, h=0: (-3857, 0, 1, True))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     def fake_wrect(h, r):
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = (1919, 0, 3857, 1038)
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetWindowRect=fake_wrect,
         SetWindowPos=lambda h, after, x, y, w, hp, fl: swp.append((h, after, x, y, w, hp)) or 1,
     ))
     d = object.__new__(uia.Desk)
-    d.ghosts = {9: uia.winapi._WP()}
+    d.ghosts = {9: winhands.winapi._WP()}
     d.unghost = lambda *a, **k: unghosted.append(a)
 
     d._pulse_wake(9)
@@ -3258,15 +3263,15 @@ def test_focus_guard_picked_ignores_stationary_cursor_on_taskbar_while_typing(mo
         return 1
 
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: h)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "velox.exe")
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Shell_TrayWnd" if h == 5 else "VeloxWin")
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: h)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "velox.exe")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Shell_TrayWnd" if h == 5 else "VeloxWin")
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: h, GetCursorPos=fake_cursor,
         WindowFromPoint=lambda pt: 5, GetAsyncKeyState=lambda vk: lbtn[0],
     ))
 
-    g = uia.focus.FocusGuard(None)
+    g = winhands.focus.FocusGuard(None)
     g._last_cursor = (500, 1060)
     g._cursor_moved = 90.0  # cursor has been sitting motionless on taskbar for 10s while user types
     g._lbtn_t = 90.0
@@ -3311,9 +3316,9 @@ def test_copy_on_document_retries_with_gutter_click_and_never_returns_url(monkey
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, hwnd=None: clicks.append((x, y, hwnd)))
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, hwnd=None: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: [])
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda p: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_set_transient", lambda t: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: [])
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda p: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_set_transient", lambda t: None)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     import itertools
@@ -3326,7 +3331,7 @@ def test_copy_on_document_retries_with_gutter_click_and_never_returns_url(monkey
         clip_reads[0] += 1
         return "Full Claude Academy page text" if clicks else None
 
-    monkeypatch.setattr(uia.clipboard, "_clip_get", fake_clip_get)
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", fake_clip_get)
 
     d = object.__new__(uia.Desk)
     d.stop = lambda: None
@@ -3343,7 +3348,7 @@ def test_copy_on_document_retries_with_gutter_click_and_never_returns_url(monkey
     clicks.clear()
     ticks2 = itertools.count(0.0, 0.2)
     monkeypatch.setattr(uia.time, "monotonic", lambda: next(ticks2))
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: None)
     assert d.copy(169) == ""
 
 
@@ -3352,10 +3357,10 @@ def test_rec_rejects_single_char_string_id_with_find_raw_hint():
     from winhands import uia
 
     d = object.__new__(uia.Desk)
-    d.reg = uia.Registry()
+    d.reg = winhands.tree.Registry()
     d.reg.rec[1] = {"hwnd": 9, "role": "window", "name": "Brave"}
     d.reg.current[9] = {1}
-    with pytest.raises(uia.common.StaleTarget, match="raw=True"):
+    with pytest.raises(winhands.common.StaleTarget, match="raw=True"):
         d._rec("1")
 
 
@@ -3363,7 +3368,7 @@ def test_semantic_id_lookup_refreshes_when_cached_element_is_stale():
     from winhands import uia
 
     d = object.__new__(uia.Desk)
-    d.reg = uia.Registry()
+    d.reg = winhands.tree.Registry()
     d.reg.rec[33] = {"hwnd": 9, "role": "document", "name": "Old"}
     d.reg.rec[44] = {"hwnd": 9, "role": "document", "name": "New"}
     calls = []
@@ -3384,17 +3389,17 @@ def test_typed_64bit_win32_handles_and_watchdog_without_uiautomation():
     code = (
         f"import ctypes, sys\n"
         f"sys.path.insert(0, {root!r})\n"
-        "from winhands import uia, watchdog\n"
+        "import winhands.uia, winhands.watchdog\n"
         "assert 'uiautomation' not in sys.modules\n"
-        "assert uia.winapi._u32 is not ctypes.windll.user32\n"
-        "assert uia.winapi._mk is not ctypes.windll.kernel32\n"
+        "assert winhands.winapi._u32 is not ctypes.windll.user32\n"
+        "assert winhands.winapi._mk is not ctypes.windll.kernel32\n"
         "for name in ('SetWindowPos', 'ShowWindow', 'IsWindow', 'GetWindowRect', 'GetForegroundWindow',\n"
         "             'GetAncestor', 'PostMessageW', 'MsgWaitForMultipleObjects', 'GetWindowLongW',\n"
         "             'SetWindowLongW', 'IsIconic', 'IsZoomed', 'EnumWindows'):\n"
-        "    fn = getattr(uia.winapi._u32, name)\n"
+        "    fn = getattr(winhands.winapi._u32, name)\n"
         "    assert fn.argtypes is not None and fn.restype is not None, name\n"
-        "assert uia.winapi._mk.OpenProcess.argtypes is not None and uia.winapi._mk.OpenProcess.restype is not None\n"
-        "assert uia.winapi._dwm.DwmSetWindowAttribute.argtypes is not None\n"
+        "assert winhands.winapi._mk.OpenProcess.argtypes is not None and winhands.winapi._mk.OpenProcess.restype is not None\n"
+        "assert winhands.winapi._dwm.DwmSetWindowAttribute.argtypes is not None\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
@@ -3409,7 +3414,7 @@ def test_focus_guard_alttab_and_win_key_summon_ghosted_window_without_fighting(m
     g.on_summon = summoned.append
     g.on_visibility = vis.append
     keys = {0x12: 0x8001, 0x09: 0x8001}  # VK_MENU + VK_TAB pressed
-    uia.winapi._u32.GetAsyncKeyState = lambda vk: keys.get(vk, 0)
+    winhands.winapi._u32.GetAsyncKeyState = lambda vk: keys.get(vk, 0)
     g.check(9)
     assert gave == [] and summoned == [9] and g.user == 9 and 9 not in g.hwnds and 9 in vis
 
@@ -3417,7 +3422,7 @@ def test_focus_guard_alttab_and_win_key_summon_ghosted_window_without_fighting(m
     g2, gave2 = _guard(monkeypatch, fg_user=77, idle=0.05)
     summoned2 = []
     g2.on_summon = summoned2.append
-    uia.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk == 0x5B else 0  # VK_LWIN
+    winhands.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk == 0x5B else 0  # VK_LWIN
     g2.check(9)
     assert gave2 == [] and summoned2 == [9] and g2.user == 9
 
@@ -3425,7 +3430,7 @@ def test_focus_guard_alttab_and_win_key_summon_ghosted_window_without_fighting(m
     g3, gave3 = _guard(monkeypatch, fg_user=77, idle=0.05)
     summoned3 = []
     g3.on_summon = summoned3.append
-    uia.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk in (0x12, 0x1B) else 0  # Alt+Esc
+    winhands.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk in (0x12, 0x1B) else 0  # Alt+Esc
     g3.check(9)
     assert gave3 == [] and summoned3 == [9] and g3.user == 9
 
@@ -3433,7 +3438,7 @@ def test_focus_guard_alttab_and_win_key_summon_ghosted_window_without_fighting(m
     g4, gave4 = _guard(monkeypatch, fg_user=77, idle=0.05)
     summoned4 = []
     g4.on_summon = summoned4.append
-    uia.winapi._u32.GetAsyncKeyState = lambda vk: 0
+    winhands.winapi._u32.GetAsyncKeyState = lambda vk: 0
     g4.check(9)
     assert gave4 == [77] and summoned4 == [] and g4.user == 77
 
@@ -3441,14 +3446,14 @@ def test_focus_guard_alttab_and_win_key_summon_ghosted_window_without_fighting(m
     g5, gave5 = _guard(monkeypatch, fg_user=77, idle=0.05)
     summoned5 = []
     g5.on_summon = summoned5.append
-    uia.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk in (0x5B, 0x10, 0x53) else 0  # Win+Shift+S
+    winhands.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk in (0x5B, 0x10, 0x53) else 0  # Win+Shift+S
     g5.check(9)
     assert gave5 == [77] and summoned5 == [] and g5.user == 77
 
     g6, gave6 = _guard(monkeypatch, fg_user=77, idle=0.05)
     summoned6 = []
     g6.on_summon = summoned6.append
-    uia.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk in (0xA5, 0x12, 0x09) else 0  # AltGr + Tab
+    winhands.winapi._u32.GetAsyncKeyState = lambda vk: 0x8001 if vk in (0xA5, 0x12, 0x09) else 0  # AltGr + Tab
     g6.check(9)
     assert gave6 == [77] and summoned6 == [] and g6.user == 77
 
@@ -3460,7 +3465,7 @@ def test_focus_guard_alttab_and_win_key_summon_ghosted_window_without_fighting(m
     g7.desk.ghosts.clear()
     g7.until = uia.time.monotonic() + 30.0
     g7.done_grace = False
-    uia.winapi._u32.GetAsyncKeyState = lambda vk: 0
+    winhands.winapi._u32.GetAsyncKeyState = lambda vk: 0
     g7.check(9)
     assert gave7 == [77] and summoned7 == [] and g7.user == 77
 
@@ -3518,13 +3523,13 @@ def test_wait_for_role_edit_skips_browser_address_bar_when_name_omitted(monkeypa
 
     d = object.__new__(uia.Desk)
     d.stop = lambda: None
-    d.reg = uia.Registry()
+    d.reg = winhands.tree.Registry()
     d.reg.rec[10] = {"hwnd": 9, "role": "edit", "name": "Barra de direcciones y de búsqueda"}
     d.reg.rec[20] = {"hwnd": 9, "role": "edit", "name": "Buscar o empezar un chat nuevo"}
     d.win = SimpleNamespace(NativeWindowHandle=9)
     d._alive = lambda w: True
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 123)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 123)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     polls = [0]
     def fake_find(role=None, name=None, raw=False, fresh=False):
@@ -3549,7 +3554,7 @@ def test_browser_key_ctrl_t_detaches_new_tab_in_background(monkeypatch):
     d.ghosts = {}
     detached_calls = []
     d.detach_tab = lambda rec, live: (detached_calls.append(rec["name"]), True)[1]
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 777)  # Brave (9) is in background!
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 777)  # Brave (9) is in background!
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     trees = [
         {"role": "window", "name": "Brave", "rect": (0, 0, 800, 600), "children": [
@@ -3599,7 +3604,7 @@ def test_address_bar_type_retries_paste_and_enter_when_cold_tab_drops_them(monke
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, hwnd=None: events.append(("vclick", hwnd)))
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, hwnd=None: events.append(("vkey", spec)))
     monkeypatch.setattr(uia.inputs, "vtext", lambda s, hwnd=None: events.append(("vtext", s)))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     d.type("https://web.whatsapp.com", id=10, enter=True)
@@ -3613,9 +3618,9 @@ def test_unghost_minimize_true_always_slots_behind_even_if_window_stole_focus(mo
     from winhands import uia
 
     slotted, placements = [], []
-    monkeypatch.setattr(uia.winapi, "_slot_behind", lambda *a: slotted.append(a))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_slot_behind", lambda *a: slotted.append(a))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1,
         GetForegroundWindow=lambda: 9,  # Brave momentarily stole focus right before done()!
         GetWindowLongW=lambda h, i: 0,
@@ -3623,7 +3628,7 @@ def test_unghost_minimize_true_always_slots_behind_even_if_window_stole_focus(mo
         SetWindowPlacement=lambda h, p: placements.append((h, p._obj.showCmd)) or 1,
     ))
     d = object.__new__(uia.Desk)
-    d.ghosts = {9: uia.winapi._WP(uia.ctypes.sizeof(uia.winapi._WP), 2, 3)}
+    d.ghosts = {9: winhands.winapi._WP(uia.ctypes.sizeof(winhands.winapi._WP), 2, 3)}
     d._occluded_ghosts = {9}
     d._occluded_rects = {9: (0, 0, 1920, 1040)}
     d._occluded_above = {9: {77}}
@@ -3653,16 +3658,16 @@ def test_reveal_unoccluded_ignores_window_originally_behind_browser_and_movesize
 
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1" if h == BRAVE else "AppWin")
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 123)
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: list(z_order))
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.parking, "_pick_ghost_slot", lambda w, hp, h=0: (-3839, 0, 1, True))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1" if h == BRAVE else "AppWin")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 123)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: list(z_order))
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.parking, "_pick_ghost_slot", lambda w, hp, h=0: (-3839, 0, 1, True))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1,
         IsIconic=lambda h: 1 if h in iconic else 0,
         IsZoomed=lambda h: 1,
@@ -3704,15 +3709,15 @@ def test_unghost_passive_does_not_slot_behind_when_already_foreground(monkeypatc
     from winhands import uia
 
     placements, slotted = [], []
-    monkeypatch.setattr(uia.winapi, "_slot_behind", lambda *a: slotted.append(a))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_slot_behind", lambda *a: slotted.append(a))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1,
         GetForegroundWindow=lambda: 9,                            # Windows ALREADY gave focus to 9
         SetWindowPlacement=lambda h, p: placements.append((h, p._obj.showCmd)) or 1,
     ))
     d = object.__new__(uia.Desk)
-    wp0 = uia.winapi._WP(uia.ctypes.sizeof(uia.winapi._WP), 2, 3)               # was maximized
+    wp0 = winhands.winapi._WP(uia.ctypes.sizeof(winhands.winapi._WP), 2, 3)               # was maximized
     d.ghosts = {9: wp0}
     d._occluded_ghosts = {9}
     d._occluded_rects = {9: (0, 0, 1920, 1040)}
@@ -3735,7 +3740,7 @@ def test_min_event_on_first_run_catches_minimize_when_win_hwnd_equals_user(monke
     d._is_internal_min = lambda h: False
     d.win = SimpleNamespace(NativeWindowHandle=9)                 # set mid-run -> d._win_hwnd == 9 == g.user
     g.desk = d
-    uia.winapi._u32.GetForegroundWindow = lambda: 77
+    winhands.winapi._u32.GetForegroundWindow = lambda: 77
     minimized, vis = [], []
     g.on_minimize = minimized.append
     g.on_visibility = vis.append
@@ -3749,12 +3754,12 @@ def test_on_first_ghost_lazy_once_and_focus_guard_gil_pairing(monkeypatch):
 
     # 1) on_first_ghost fires exactly once on the first real park
     fired = []
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.parking, "_ghost_edge", lambda w, hp, skip_hwnd=0: (1919, 0))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Notepad")
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.parking, "_ghost_edge", lambda w, hp, skip_hwnd=0: (1919, 0))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Notepad")
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 1,
         GetWindowPlacement=lambda h, p: 1, SetWindowPlacement=lambda h, p: 1,
         ShowWindow=lambda h, c: 1, SetWindowPos=lambda *a: 1,
@@ -3769,10 +3774,10 @@ def test_on_first_ghost_lazy_once_and_focus_guard_gil_pairing(monkeypatch):
 
     # 2) FocusGuard _gil_held prevents refcount corruption on stray disarm() or double arm()
     gil_calls = []
-    monkeypatch.setattr(uia.winapi, "_fast_gil", gil_calls.append)
+    monkeypatch.setattr(winhands.winapi, "_fast_gil", gil_calls.append)
     g, _ = _guard(monkeypatch, fg_user=77)
     g._driven = lambda: set()
-    uia.winapi._u32.GetForegroundWindow = lambda: 77
+    winhands.winapi._u32.GetForegroundWindow = lambda: 77
     g.disarm(5.0)                                                 # stray disarm before arm: no _fast_gil(False)!
     assert gil_calls == []
     g.arm()
@@ -3787,7 +3792,7 @@ def test_registry_clears_com_refs_and_check_ghosts_evicts_closed_windows(monkeyp
     from winhands import uia
 
     com_a, com_b = object(), object()
-    reg = uia.Registry()
+    reg = winhands.tree.Registry()
     a = n("button", "Keep", rid=(1,), el=com_a)
     b = n("button", "Drop", rid=(2,), el=com_b, children=[n("text", "Child", rid=(3,), el=com_b)])
     reg.assign(50, [a, b])
@@ -3801,7 +3806,7 @@ def test_registry_clears_com_refs_and_check_ghosts_evicts_closed_windows(monkeyp
 
     # check_ghosts evicts closed hwnd 50 from Registry, flat, last, canvas, and stale _dialog_owners
     alive = {60, 70}
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1 if h in alive else 0))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1 if h in alive else 0))
     c = n("button", "Alive", rid=(4,), el=com_a)
     reg.assign(60, [c])
     id_c = reg.id_of(c)
@@ -3833,19 +3838,19 @@ def test_exe_cache_respects_ttl_for_reused_pids(monkeypatch):
         buf.value = exe_path[0]
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_EXE_CACHE", {})
+    monkeypatch.setattr(winhands.winapi, "_EXE_CACHE", {})
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(uia.winapi, "_mk", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_mk", SimpleNamespace(
         OpenProcess=lambda acc, inh, pid: (opens.__setitem__(0, opens[0] + 1), 123)[1],
         QueryFullProcessImageNameW=query,
         CloseHandle=lambda h: 1,
     ))
-    assert uia.winapi._exe(4444) == "old.exe" and opens[0] == 1
+    assert winhands.winapi._exe(4444) == "old.exe" and opens[0] == 1
     now[0] += 30.0
     exe_path[0] = r"C:\Apps\new.exe"
-    assert uia.winapi._exe(4444) == "old.exe" and opens[0] == 1          # still cached within 60s TTL
+    assert winhands.winapi._exe(4444) == "old.exe" and opens[0] == 1          # still cached within 60s TTL
     now[0] += 31.0
-    assert uia.winapi._exe(4444) == "new.exe" and opens[0] == 2          # TTL expired: re-queried reused PID
+    assert winhands.winapi._exe(4444) == "new.exe" and opens[0] == 2          # TTL expired: re-queried reused PID
 
 
 def test_windows_and_wait_window_use_pure_win32_without_com_for_non_matches(monkeypatch):
@@ -3860,11 +3865,11 @@ def test_windows_and_wait_window_use_pure_win32_without_com_for_non_matches(monk
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = (0, 0, 1000, 800)
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [10, 30, 20])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: titles[h])
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: h)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: exes[pid])
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [10, 30, 20])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: titles[h])
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: h)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: exes[pid])
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: 20, GetWindowRect=fake_rect,
         IsIconic=lambda h: 0, IsZoomed=lambda h: 1, IsWindow=lambda h: 1,
     ))
@@ -3894,18 +3899,18 @@ def test_window_locks_remove_claim_skips_unlink_when_peer_holds_mutex(tmp_path, 
     claim_f.write_text(json.dumps({"pid": os.getpid(), "hwnd": 99, "state": "idle", "ts": time.time()}),
                        encoding="utf-8")
     # Simulate another process currently holding the mutex (WAIT_TIMEOUT = 0x102)
-    monkeypatch.setattr(uia.winapi, "_mk", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_mk", SimpleNamespace(
         CreateMutexW=lambda *a: 555,
         WaitForSingleObject=lambda h, ms: 0x00000102,
         ReleaseMutex=lambda h: 1,
         CloseHandle=lambda h: 1,
     ))
-    wl = uia.locking.WindowLocks(lock_dir=tmp_path)
+    wl = winhands.locking.WindowLocks(lock_dir=tmp_path)
     wl._remove_claim(99, locked=False)
     assert claim_f.exists()                                       # did NOT unlink while peer held mutex
 
     # When mutex IS acquired (WAIT_OBJECT_0 = 0), own claim IS removed atomically
-    monkeypatch.setattr(uia.winapi._mk, "WaitForSingleObject", lambda h, ms: 0)
+    monkeypatch.setattr(winhands.winapi._mk, "WaitForSingleObject", lambda h, ms: 0)
     wl._remove_claim(99, locked=False)
     assert not claim_f.exists()
 
@@ -3914,19 +3919,19 @@ def test_occlusion_keeper_sentinel_lifecycle_and_shell_invisibility(monkeypatch,
     import ctypes, ctypes.wintypes as W
     from winhands import uia
 
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
     u = ctypes.WinDLL("user32", use_last_error=True)
     u.FindWindowW.argtypes = [W.LPCWSTR, W.LPCWSTR]
     u.FindWindowW.restype = W.HWND
 
-    ok = uia.parking.OcclusionKeeper()
+    ok = winhands.parking.OcclusionKeeper()
     assert ok.active is False and ok._sentinel == 0  # dormant until first acquire()
     try:
         assert ok.acquire(pulse=True, follow_ms=0) is True
         assert ok.active is True and ok._sentinel != 0
-        assert uia.winapi._class_name(ok._sentinel) == "TaskListThumbnailWnd"
+        assert winhands.winapi._class_name(ok._sentinel) == "TaskListThumbnailWnd"
         # Child of HWND_MESSAGE: invisible to FindWindowW and top-level EnumWindows!
-        assert ok._sentinel not in uia.winapi._top_hwnds()
+        assert ok._sentinel not in winhands.winapi._top_hwnds()
         found = u.FindWindowW("TaskListThumbnailWnd", None)
         assert found != ok._sentinel
         assert ok.poke() is True
@@ -3952,10 +3957,10 @@ def test_dialog_parker_parks_awake_bg_owner_dialogs_offscreen_and_skips_when_for
             r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = (-9, -9, 1929, 1029)
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "#32770" if h == 500 else "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "#32770" if h == 500 else "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: 9 if (h == 500 and f == 3) else 1,
         GetDesktopWindow=lambda: 1,
         GetForegroundWindow=lambda: fg[0],
@@ -3989,10 +3994,10 @@ def test_pulse_wake_and_ensure_ready_use_occlusion_keeper_without_window_movemen
     from winhands import uia
 
     swp, occ_ev = [], []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: True)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: True)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 0, GetForegroundWindow=lambda: 77,
         SetWindowPos=lambda *a: swp.append(a) or 1, ShowWindow=lambda *a: swp.append(("show", a)) or 1,
     ))
@@ -4044,10 +4049,10 @@ def test_focus_guard_allows_clicking_exposed_window_and_notifies_background_swit
 
     monkeypatch.setattr(uia.inputs, "consent", False)
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: 0.05)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1" if h == 20 else "Tauri Window")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: h * 10)
-    monkeypatch.setattr(uia.parking, "_user_window", lambda h: True)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1" if h == 20 else "Tauri Window")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: h * 10)
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: True)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 0,
         GetAncestor=lambda h, f: h,
         GetWindowRect=fake_wrect,
@@ -4057,7 +4062,7 @@ def test_focus_guard_allows_clicking_exposed_window_and_notifies_background_swit
     ))
 
     d = SimpleNamespace(ghosts={}, detached={}, _win_hwnd=20, _driven_hwnds={20}, before={10, 20})
-    fg = uia.focus.FocusGuard(lambda: d)
+    fg = winhands.focus.FocusGuard(lambda: d)
     fg.user = 10
     fg.hwnds = {20}
     fg.until = float("inf")
@@ -4081,7 +4086,7 @@ def test_focus_guard_allows_clicking_exposed_window_and_notifies_background_swit
 
     # 4. Clicking taskbar (non-user shell window) must NOT fire on_background
     bg_notified.clear()
-    monkeypatch.setattr(uia.parking, "_user_window", lambda h: False)
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: False)
     fg.check(99)
     assert bg_notified == []
 
@@ -4090,9 +4095,9 @@ def test_occlusion_keeper_concurrent_acquire_and_stale_poke_safety(monkeypatch, 
     import threading
     from winhands import uia
 
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
     # 1. Concurrent acquire() calls spawn exactly ONE winhands-occ thread, and stop() leaves ZERO leaked threads.
-    ok = uia.parking.OcclusionKeeper()
+    ok = winhands.parking.OcclusionKeeper()
     before_occ = [t for t in threading.enumerate() if t.name == "winhands-occ"]
     barrier = threading.Barrier(4)
     results = []
@@ -4117,20 +4122,20 @@ def test_occlusion_keeper_concurrent_acquire_and_stale_poke_safety(monkeypatch, 
 
     # 2. A stale _OCC_WM_POKE delivered after release() (_active=False) MUST NOT emit EVENT_OBJECT_SHOW or SetTimer.
     emitted = []
-    ok2 = uia.parking.OcclusionKeeper()
+    ok2 = winhands.parking.OcclusionKeeper()
     ok2._sentinel = 12345
     ok2._active = False
     with monkeypatch.context() as mp:
-        mp.setattr(uia.winapi._mu, "NotifyWinEvent", lambda *a: emitted.append(("ev", a)))
-        mp.setattr(uia.winapi._mu, "SetTimer", lambda *a: emitted.append(("timer", a)) or 1)
-        assert ok2._wndproc(999, uia.parking._OCC_WM_POKE, 80, 0) == 0
+        mp.setattr(winhands.winapi._mu, "NotifyWinEvent", lambda *a: emitted.append(("ev", a)))
+        mp.setattr(winhands.winapi._mu, "SetTimer", lambda *a: emitted.append(("timer", a)) or 1)
+        assert ok2._wndproc(999, winhands.parking._OCC_WM_POKE, 80, 0) == 0
     assert emitted == []
 
     # 3. Direct stop() while active MUST still emit EVENT_OBJECT_HIDE (0x8003) before destroying sentinel.
     stop_events = []
-    orig_nwe = uia.winapi._mu.NotifyWinEvent
-    monkeypatch.setattr(uia.winapi._mu, "NotifyWinEvent", lambda ev, h, o, c: (stop_events.append((ev, h)), orig_nwe(ev, h, o, c))[1])
-    ok3 = uia.parking.OcclusionKeeper()
+    orig_nwe = winhands.winapi._mu.NotifyWinEvent
+    monkeypatch.setattr(winhands.winapi._mu, "NotifyWinEvent", lambda ev, h, o, c: (stop_events.append((ev, h)), orig_nwe(ev, h, o, c))[1])
+    ok3 = winhands.parking.OcclusionKeeper()
     try:
         assert ok3.acquire(pulse=True, follow_ms=0) is True
         sent_h = ok3._sentinel
@@ -4147,7 +4152,7 @@ def test_check_ghosts_releases_occlusion_and_parker_when_last_awake_bg_closes(mo
 
     ev = []
     alive = {9}
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1 if h in alive else 0))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1 if h in alive else 0))
 
     class FakeOcc:
         active = True
@@ -4185,7 +4190,7 @@ def test_needs_wake_detects_blank_nested_oopif_document_and_ignores_tiny_iframes
             ]),
         ]),
     ])
-    assert uia._needs_wake(studio_blank_oopif) is True
+    assert winhands.tree._needs_wake(studio_blank_oopif) is True
 
     # Tiny 0x0 / 1x1 hidden tracking iframe inside a populated page must NOT trigger wake
     with_tiny_iframe = node("window", "App - Brave", children=[
@@ -4194,7 +4199,7 @@ def test_needs_wake_detects_blank_nested_oopif_document_and_ignores_tiny_iframes
             node("document", "", rect=(0, 0, 1, 1), children=[]),
         ]),
     ])
-    assert uia._needs_wake(with_tiny_iframe) is False
+    assert winhands.tree._needs_wake(with_tiny_iframe) is False
 
     # Populated nested OOPIF returns False
     studio_loaded = node("window", "Power Apps Studio - Brave", children=[
@@ -4207,14 +4212,14 @@ def test_needs_wake_detects_blank_nested_oopif_document_and_ignores_tiny_iframes
             ]),
         ]),
     ])
-    assert uia._needs_wake(studio_loaded) is False
+    assert winhands.tree._needs_wake(studio_loaded) is False
 
 
 def test_tree_uses_cr_ghost_for_awake_bg_and_occlusion_keeper_cycle_emits_hide_then_show(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from winhands import uia
 
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
     used_cr = []
 
     class FakeEl:
@@ -4235,9 +4240,9 @@ def test_tree_uses_cr_ghost_for_awake_bg_and_occlusion_keeper_cycle_emits_hide_t
 
     # OcclusionKeeper.cycle() emits EVENT_OBJECT_HIDE (0x8003) followed by EVENT_OBJECT_SHOW (0x8002)
     events = []
-    orig_nwe = uia.winapi._mu.NotifyWinEvent
-    monkeypatch.setattr(uia.winapi._mu, "NotifyWinEvent", lambda ev, h, o, c: (events.append((ev, h)), orig_nwe(ev, h, o, c))[1])
-    ok = uia.parking.OcclusionKeeper()
+    orig_nwe = winhands.winapi._mu.NotifyWinEvent
+    monkeypatch.setattr(winhands.winapi._mu, "NotifyWinEvent", lambda ev, h, o, c: (events.append((ev, h)), orig_nwe(ev, h, o, c))[1])
+    ok = winhands.parking.OcclusionKeeper()
     try:
         assert ok.acquire(pulse=True, follow_ms=0) is True
         uia.time.sleep(0.05)
@@ -4261,15 +4266,15 @@ def test_after_action_ignores_unrelated_user_windows_in_background_mode(monkeypa
 
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: pids.get(h, 0))
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: h == 30)
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: pids.get(h, 0))
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: h == 30)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     class U(_U32):
         def GetAncestor(self, h, f):
             return anc.get(h, h)
 
-    monkeypatch.setattr(uia.winapi, "_u32", U(fg=20))
+    monkeypatch.setattr(winhands.winapi, "_u32", U(fg=20))
 
     d = object.__new__(uia.Desk)
     d.win, d.before, d.canvas, d.ghosts, d.hidden, d.acted = brave, {10}, {}, {}, set(), True
@@ -4280,15 +4285,15 @@ def test_after_action_ignores_unrelated_user_windows_in_background_mode(monkeypa
 
     # Case 1: User opens Chrome download bubble (PID 2000 != Brave PID 1000) -> MUST NOT hijack d.win!
     titles = {10: brave.Name, 20: chrome_dl.Name, 30: brave_dlg.Name}
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: titles.get(h, ""))
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [20, 10])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: titles.get(h, ""))
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [20, 10])
     out = d.after_action()
     assert d.win is brave and out == "obs:Power Apps Studio - Brave:diff"
     assert 20 in d.before  # recorded so it won't re-trigger
 
     # Case 2: Brave itself opens a modal dialog (same PID / owned by Brave) -> STILL targeted normally!
     d.acted = True
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [30, 20, 10])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [30, 20, 10])
     out2 = d.after_action()
     assert d.win is brave_dlg and out2 == "obs:¿Quieres salir del sitio web?:tree"
 
@@ -4301,16 +4306,16 @@ def test_after_action_honors_run_consent_captured_in_mark_after_consent_reset(mo
     pids = {10: 1000, 20: 2000}
 
     monkeypatch.setattr(uia.inputs, "virtual", True)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: pids.get(h, 0))
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: False)
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: {10: brave.Name, 20: other_app.Name}.get(h, ""))
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: pids.get(h, 0))
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: False)
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: {10: brave.Name, 20: other_app.Name}.get(h, ""))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     class U(_U32):
         def GetAncestor(self, h, f):
             return h
 
-    monkeypatch.setattr(uia.winapi, "_u32", U(fg=20))
+    monkeypatch.setattr(winhands.winapi, "_u32", U(fg=20))
 
     d = object.__new__(uia.Desk)
     d.win, d.canvas, d.ghosts, d.hidden = brave, {}, {}, set()
@@ -4320,13 +4325,13 @@ def test_after_action_honors_run_consent_captured_in_mark_after_consent_reset(mo
     d.observe = lambda target=None, mode="tree": {"text": f"obs:{d.win.Name}:{mode}"}
 
     # Simulate server._exec(..., confirm=True): consent=True during mark(), reset to False before after_action().
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [10])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [10])
     monkeypatch.setattr(uia.inputs, "consent", True)
     d.mark()
     assert d._run_consent is True
     d.acted = True
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [20, 10])
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [20, 10])
     out = d.after_action()
     assert d.win is other_app and out == "obs:Notepad:tree"
     assert d._run_consent is False  # cleared in finally so next background run filters unrelated PIDs again
@@ -4338,28 +4343,28 @@ def test_occlusion_keeper_stop_and_wndproc_ignore_stale_generation_handles(monke
 
     events = []
     quits = []
-    monkeypatch.setattr(uia.winapi._mu, "NotifyWinEvent", lambda ev, h, oid, cid: events.append((ev, h)))
-    monkeypatch.setattr(uia.winapi._mu, "SetTimer", lambda h, tid, ms, cb: 1)
-    monkeypatch.setattr(uia.winapi._mu, "KillTimer", lambda h, tid: 1)
-    monkeypatch.setattr(uia.winapi._mu, "PostQuitMessage", lambda rc: quits.append(rc))
+    monkeypatch.setattr(winhands.winapi._mu, "NotifyWinEvent", lambda ev, h, oid, cid: events.append((ev, h)))
+    monkeypatch.setattr(winhands.winapi._mu, "SetTimer", lambda h, tid, ms, cb: 1)
+    monkeypatch.setattr(winhands.winapi._mu, "KillTimer", lambda h, tid: 1)
+    monkeypatch.setattr(winhands.winapi._mu, "PostQuitMessage", lambda rc: quits.append(rc))
 
     # 1. Stale generation H1=100 draining _wndproc while generation H2=200/S2=201 is live
-    ok = uia.parking.OcclusionKeeper()
+    ok = winhands.parking.OcclusionKeeper()
     ok._host, ok._sentinel, ok._active, ok._cycle_follow = 200, 201, True, 100
-    ok._wndproc(100, uia.parking._OCC_WM_HIDE, 0, 0)
+    ok._wndproc(100, winhands.parking._OCC_WM_HIDE, 0, 0)
     assert ok._cycle_follow == 100 and events == []  # must NEVER clobber gen+1 or emit HIDE on S2=201
-    ok._wndproc(100, uia.parking._OCC_WM_STOP, 1, 101)
+    ok._wndproc(100, winhands.parking._OCC_WM_STOP, 1, 101)
     assert ok._cycle_follow == 100 and events == [] and quits == [0]  # active gen+1 blocks stale HIDE(101)
 
     # _OCC_WM_POKE mid-cycle on current host clears _cycle_follow so timer 2 never fires stale follow-up
-    ok._wndproc(200, uia.parking._OCC_WM_POKE, 0, 0)
+    ok._wndproc(200, winhands.parking._OCC_WM_POKE, 0, 0)
     assert ok._cycle_follow == 0 and events == [(0x8002, 201)]
 
     # 2. stop() racing a newly spawned thread detaches & joins the actual stopped thread (never leaves dead host live)
     posted = []
-    monkeypatch.setattr(uia.winapi._mu, "PostMessageW", lambda h, m, w, l: posted.append((h, m, w, l)) or 1)
-    monkeypatch.setattr(uia.parking.OcclusionKeeper, "_other_occ_active", staticmethod(lambda: False))
-    ok2 = uia.parking.OcclusionKeeper()
+    monkeypatch.setattr(winhands.winapi._mu, "PostMessageW", lambda h, m, w, l: posted.append((h, m, w, l)) or 1)
+    monkeypatch.setattr(winhands.parking.OcclusionKeeper, "_other_occ_active", staticmethod(lambda: False))
+    ok2 = winhands.parking.OcclusionKeeper()
     joined = []
 
     class FakeThread:
@@ -4391,7 +4396,7 @@ def test_occlusion_keeper_stop_and_wndproc_ignore_stale_generation_handles(monke
     ok2._host, ok2._sentinel, ok2._tid, ok2._active = 100, 101, 102, True
     ok2.stop()
     assert ok2._thread is None and ok2._host == 0 and ok2._sentinel == 0 and ok2._tid == 0
-    assert posted == [(300, uia.parking._OCC_WM_STOP, 1, 301)]
+    assert posted == [(300, winhands.parking._OCC_WM_STOP, 1, 301)]
     assert joined == ["t2"]
 
 
@@ -4424,10 +4429,10 @@ def test_snap_escalates_awake_bg_oopif_to_non_occ_pulse_and_framechanged_without
         def IsZoomed(self, h):
             return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", U())
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: True)
-    monkeypatch.setattr(uia.parking, "_pick_ghost_slot", lambda w, hp, h=0: (0, 0, 1, False))  # fully covered single monitor
+    monkeypatch.setattr(winhands.winapi, "_u32", U())
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: True)
+    monkeypatch.setattr(winhands.parking, "_pick_ghost_slot", lambda w, hp, h=0: (0, 0, 1, False))  # fully covered single monitor
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     d = object.__new__(uia.Desk)
@@ -4469,7 +4474,7 @@ def test_snap_escalates_awake_bg_oopif_to_non_occ_pulse_and_framechanged_without
     d._win_hwnd = 10
     d.canvas = {}
     d.flat = {}
-    d.reg = uia.Registry()
+    d.reg = winhands.tree.Registry()
     win = _Win(10, "Studio - Brave")
     d._snap(win)
     assert pulses == [(10, 0.24, False)]
@@ -4483,9 +4488,9 @@ def test_copy_reads_text_and_document_via_text_pattern_and_never_returns_omnibox
     xml_full = "<?xml version='1.0'?><feed>" + ("<entry>row</entry>" * 40) + "</feed>"
     clip_calls = []
     monkeypatch.setattr(uia.inputs, "virtual", True)
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: clip_calls.append("save") or [])
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda p: clip_calls.append("restore"))
-    monkeypatch.setattr(uia.clipboard, "_clip_set_transient", lambda t: clip_calls.append(("set", t)))
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: clip_calls.append("save") or [])
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda p: clip_calls.append("restore"))
+    monkeypatch.setattr(winhands.clipboard, "_clip_set_transient", lambda t: clip_calls.append(("set", t)))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     class FakeTP:
@@ -4523,7 +4528,7 @@ def test_copy_reads_text_and_document_via_text_pattern_and_never_returns_omnibox
     import itertools
     ticks = itertools.count(0.0, 0.2)
     monkeypatch.setattr(uia.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: "https://tenant.sharepoint.com/_api/web/lists" if len(clicks) < 2 else xml_full)
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: "https://tenant.sharepoint.com/_api/web/lists" if len(clicks) < 2 else xml_full)
     d._ctl = lambda r: SimpleNamespace(HasKeyboardFocus=False)
     assert d.copy(1820) == xml_full
     assert len(clicks) == 2
@@ -4558,10 +4563,10 @@ def test_paste_retries_with_rearmed_active_and_refocus_when_first_ctrl_v_times_o
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: log.append(("key", spec)))
     monkeypatch.setattr(uia.inputs, "fake_active", {9})
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: h)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: "prev")
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda s: log.append(("restore", s)))
-    monkeypatch.setattr(uia.clipboard, "_clip_offer", ReadFactory())
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: "prev")
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda s: log.append(("restore", s)))
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", ReadFactory())
 
     rec = {"hwnd": 9, "role": "edit", "name": "Campo de edición de fórmula de Power Fx.",
            "rect": (100, 100, 900, 140), "settable": True}
@@ -4599,9 +4604,9 @@ def test_covered_background_browser_skips_detach_tab_on_ctrl_t_and_tab_click(mon
     d._is_strip_tab = staticmethod(lambda hh, y0: y0 < 90)
     detached_calls = []
     d.detach_tab = lambda rec, live: (detached_calls.append(rec["name"]), True)[1]
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 777)
-    monkeypatch.setattr(uia.winapi._u32, "IsIconic", lambda hh: 0)
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda hh, ghost=False: False)
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 777)
+    monkeypatch.setattr(winhands.winapi._u32, "IsIconic", lambda hh: 0)
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda hh, ghost=False: False)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda hh, x, y: hh)
     monkeypatch.setattr(uia.inputs, "notify_click", lambda *a: None)
@@ -4623,7 +4628,7 @@ def test_covered_background_browser_skips_detach_tab_on_ctrl_t_and_tab_click(mon
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, *a, **kw: (clicks.append((x, y)), idx.__setitem__(0, 1)))
 
     # 1. Occluded background browser (even when _awake_bg): ctrl+t stays inside Chrome (zero detach, zero flash)
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda hh, ghost=False: True)
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda hh, ghost=False: True)
     assert d._browser_key(w, "ctrl+t") is True
     assert detached_calls == [] and len(clicks) == 1
 
@@ -4638,7 +4643,7 @@ def test_covered_background_browser_skips_detach_tab_on_ctrl_t_and_tab_click(mon
     # 3. Ghosted browser: also skips detach on ctrl+t and tab click
     d.ghosts = {h: object()}
     idx[0] = 0
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda hh, ghost=False: False)
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda hh, ghost=False: False)
     assert d._browser_key(w, "ctrl+t") is True
     d.click(89)
     assert detached_calls == []
@@ -4670,7 +4675,7 @@ def test_pulse_wake_fallback_preserves_rcnorm_and_handles_missing_rect(monkeypat
         p._obj.rcNorm.left, p._obj.rcNorm.top, p._obj.rcNorm.right, p._obj.rcNorm.bottom = 100, -900, 1200, -100
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetForegroundWindow=lambda: 77,
         GetWindowRect=fake_wrect,
         GetWindowPlacement=fake_get_wp,
@@ -4684,11 +4689,11 @@ def test_pulse_wake_fallback_preserves_rcnorm_and_handles_missing_rect(monkeypat
         GetWindowLongW=lambda h, idx: 0,
         SetWindowLongW=lambda h, idx, v: 0,
     ))
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [77, 10])
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.parking, "_pick_ghost_slot", lambda w, hp, h=0: (0, 0, 1, False))
-    monkeypatch.setattr(uia.winapi, "_slot_behind", lambda h, after, x, y, w, hp, fl: events.append(("slot", h, after, x, y, w, hp, fl)))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [77, 10])
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.parking, "_pick_ghost_slot", lambda w, hp, h=0: (0, 0, 1, False))
+    monkeypatch.setattr(winhands.winapi, "_slot_behind", lambda h, after, x, y, w, hp, fl: events.append(("slot", h, after, x, y, w, hp, fl)))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
 
     d = object.__new__(uia.Desk)
     d.ghosts = {}
@@ -4714,9 +4719,9 @@ def test_occlusion_keeper_release_then_stop_still_emits_hide(monkeypatch, tmp_pa
     from types import SimpleNamespace
     from winhands import uia
 
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
     notified, posted = [], []
-    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(
         PostMessageW=lambda h, m, wp, lp: posted.append((h, m, wp, lp)) or 1,
         PostThreadMessageW=lambda *a: 1,
         KillTimer=lambda *a: 1,
@@ -4725,7 +4730,7 @@ def test_occlusion_keeper_release_then_stop_still_emits_hide(monkeypatch, tmp_pa
         DefWindowProcW=lambda *a: 0,
     ))
 
-    occ = uia.parking.OcclusionKeeper()
+    occ = winhands.parking.OcclusionKeeper()
     occ._active = True
     occ._host = 200
     occ._sentinel = 201
@@ -4735,8 +4740,8 @@ def test_occlusion_keeper_release_then_stop_still_emits_hide(monkeypatch, tmp_pa
     occ.release()
     occ.stop()
     assert occ._cycle_follow == 0
-    assert posted[0] == (200, uia.parking._OCC_WM_HIDE, 0, 201)
-    assert posted[1] == (200, uia.parking._OCC_WM_STOP, 0, 201)
+    assert posted[0] == (200, winhands.parking._OCC_WM_HIDE, 0, 201)
+    assert posted[1] == (200, winhands.parking._OCC_WM_STOP, 0, 201)
 
     # Now drain the queued messages after stop() zeroed _host/_sentinel: HIDE MUST STILL FIRE!
     for h, m, wp, lp in posted:
@@ -4748,7 +4753,7 @@ def test_occlusion_keeper_release_then_stop_still_emits_hide(monkeypatch, tmp_pa
     occ._active = True
     occ._host = 300
     occ._sentinel = 301
-    occ._wndproc(200, uia.parking._OCC_WM_HIDE, 0, 201)
+    occ._wndproc(200, winhands.parking._OCC_WM_HIDE, 0, 201)
     assert notified == []
 
 
@@ -4757,7 +4762,7 @@ def test_occlusion_keeper_stop_bumps_gen_so_inflight_loop_never_publishes(monkey
     from types import SimpleNamespace
     from winhands import uia
 
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
     entered_loop = threading.Event()
     allow_publish = threading.Event()
     destroyed, unhooked, getmsg_called = [], [], []
@@ -4767,9 +4772,9 @@ def test_occlusion_keeper_stop_bumps_gen_so_inflight_loop_never_publishes(monkey
         allow_publish.wait(2.0)
         return 555
 
-    monkeypatch.setattr(uia.parking, "_OCC_CLS_REGISTERED", True)
-    monkeypatch.setattr(uia.winapi, "_mk", SimpleNamespace(GetModuleHandleW=lambda n: 1, GetCurrentThreadId=lambda: 999))
-    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(
+    monkeypatch.setattr(winhands.parking, "_OCC_CLS_REGISTERED", True)
+    monkeypatch.setattr(winhands.winapi, "_mk", SimpleNamespace(GetModuleHandleW=lambda n: 1, GetCurrentThreadId=lambda: 999))
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(
         PeekMessageW=lambda *a: 0,
         RegisterClassW=lambda *a: 1,
         UnregisterClassW=lambda *a: 1,
@@ -4782,7 +4787,7 @@ def test_occlusion_keeper_stop_bumps_gen_so_inflight_loop_never_publishes(monkey
         PostThreadMessageW=lambda *a: 1,
     ))
 
-    occ = uia.parking.OcclusionKeeper()
+    occ = winhands.parking.OcclusionKeeper()
     occ._gen = 1
     ready = threading.Event()
     t = threading.Thread(target=occ._loop, args=(1, ready), daemon=True)
@@ -4814,13 +4819,13 @@ def test_paste_offer_foreign_reader_extends_restore_floor_without_double_paste(m
 
     # 1. _PasteOffer detects foreign reader PID via GetOpenClipboardWindow() during WM_RENDERFORMAT
     put_calls = []
-    monkeypatch.setattr(uia.clipboard, "_clip_put_bytes", lambda fmt, raw: put_calls.append((fmt, raw)) or True)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 999 if h == 88 else 42)
-    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(
+    monkeypatch.setattr(winhands.clipboard, "_clip_put_bytes", lambda fmt, raw: put_calls.append((fmt, raw)) or True)
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 999 if h == 88 else 42)
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(
         GetOpenClipboardWindow=lambda: 88,
         DefWindowProcW=lambda *a: 0,
     ))
-    po = object.__new__(uia.clipboard._PasteOffer)
+    po = object.__new__(winhands.clipboard._PasteOffer)
     po.hwnd, po.data, po.target_pid = 10, b"x\x00\x00\x00", 42
     po.read = threading.Event()
     po.foreign_read = False
@@ -4833,10 +4838,10 @@ def test_paste_offer_foreign_reader_extends_restore_floor_without_double_paste(m
     monkeypatch.setattr(uia.time, "monotonic", lambda: 100.0)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: keys.append(spec))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 42)
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: "prev")
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda s: None)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 42)
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: "prev")
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda s: None)
 
     class ForeignReadEv:
         foreign_read = True
@@ -4844,7 +4849,7 @@ def test_paste_offer_foreign_reader_extends_restore_floor_without_double_paste(m
         def wait(self, timeout):
             return True
 
-    monkeypatch.setattr(uia.clipboard, "_clip_offer", lambda text, target_pid=0: ForeignReadEv())
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", lambda text, target_pid=0: ForeignReadEv())
     d = object.__new__(uia.Desk)
     d.stop = lambda: None
     d.lock_window = lambda h: None
@@ -4860,23 +4865,23 @@ def test_occlusion_keeper_cross_session_lease_suppresses_hide_while_peer_alive(m
 
     posted = []
     alive = {99999: True}
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
-    monkeypatch.setattr(uia.winapi, "_alive_pid", lambda pid: alive.get(pid, False))
-    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_alive_pid", lambda pid: alive.get(pid, False))
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(
         PostMessageW=lambda h, m, wp, lp: posted.append((h, m, wp, lp)) or 1,
         PostThreadMessageW=lambda *a: 1,
     ))
     peer_lease = tmp_path / "occ-99999.lease"
     peer_lease.write_text("1.0", encoding="utf-8")
 
-    occ = uia.parking.OcclusionKeeper()
+    occ = winhands.parking.OcclusionKeeper()
     occ._active, occ._host, occ._sentinel = True, 200, 201
     occ._write_lease()
-    assert (tmp_path / f"occ-{uia.os.getpid()}.lease").exists()
+    assert (tmp_path / f"occ-{winhands.desk_apps.os.getpid()}.lease").exists()
 
     # While peer 99999 is alive, release() drops our lease but MUST NOT broadcast EVENT_OBJECT_HIDE
     occ.release()
-    assert not (tmp_path / f"occ-{uia.os.getpid()}.lease").exists()
+    assert not (tmp_path / f"occ-{winhands.desk_apps.os.getpid()}.lease").exists()
     assert posted == []
 
     # Once peer dies, stale peer lease is pruned and release() DOES broadcast EVENT_OBJECT_HIDE
@@ -4885,7 +4890,7 @@ def test_occlusion_keeper_cross_session_lease_suppresses_hide_while_peer_alive(m
     occ._write_lease()
     occ.release()
     assert not peer_lease.exists()
-    assert posted == [(200, uia.parking._OCC_WM_HIDE, 0, 201)]
+    assert posted == [(200, winhands.parking._OCC_WM_HIDE, 0, 201)]
 
 
 def test_ensure_ghost_parks_covered_chromium_offscreen_nonoverlapping_and_reveals(monkeypatch):
@@ -4900,14 +4905,14 @@ def test_ensure_ghost_parks_covered_chromium_offscreen_nonoverlapping_and_reveal
     }
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 123)
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: h == 9)
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [77, 9, 10])
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 123)
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: h == 9)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [77, 9, 10])
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     def fake_wrect(h, r):
@@ -4916,7 +4921,7 @@ def test_ensure_ghost_parks_covered_chromium_offscreen_nonoverlapping_and_reveal
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = rects[h]
         return 1
 
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 0, IsZoomed=lambda h: 1,
         GetForegroundWindow=lambda: 77, GetWindowRect=fake_wrect,
         GetWindowPlacement=lambda h, p: 1,
@@ -4956,7 +4961,7 @@ def test_focus_guard_min_event_reveals_occluded_ghost_even_when_not_self_user(mo
     from winhands import uia
 
     revealed = []
-    g = object.__new__(uia.focus.FocusGuard)
+    g = object.__new__(winhands.focus.FocusGuard)
     g.until = float("inf")
     g.user = 50  # Velox on monitor 1
     g.target = 9
@@ -5011,7 +5016,7 @@ def test_scroll_if_clipped_and_action_target_tree_item_label_child(monkeypatch):
         "children": [{"role": "edit", "name": "FP_ContenedorPelotas", "rect": (60, -400, 280, -372), "el": lbl_el}],
     }
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "notify_click", lambda *a: None)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, **kw: clicks.append((x, y)))
@@ -5038,7 +5043,7 @@ def test_scroll_if_clipped_and_action_target_tree_item_label_child(monkeypatch):
         GetScrollItemPattern=lambda: SimpleNamespace(ScrollIntoView=lambda waitTime=0.5: scrolled_els.append(r["el"].tag)),
         GetSelectionItemPattern=lambda: SimpleNamespace(Select=lambda waitTime=0: selected_els.append("selected")),
     )
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 77)
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 77)
     d.action(198, "select")
     assert selected_els == ["selected"] and clicks == []
 
@@ -5052,7 +5057,7 @@ def test_set_value_replaces_type_passes_retry_rec_and_paste_handles_double_timeo
     paste_calls = []
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: h)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     rec = {"hwnd": 9, "role": "edit", "name": "Formula", "rect": (100, 100, 900, 140), "settable": True}
@@ -5084,15 +5089,15 @@ def test_set_value_replaces_type_passes_retry_rec_and_paste_handles_double_timeo
     ticks = itertools.count(0.0, 1.5)
     monkeypatch.setattr(uia.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(uia.inputs, "vkey", lambda *a, **k: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: "prev")
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 42)
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: "prev")
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda s: None)
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 42)
 
     class NeverRead:
         def wait(self, timeout):
             return False
 
-    monkeypatch.setattr(uia.clipboard, "_clip_offer", lambda text, target_pid=0: NeverRead())
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", lambda text, target_pid=0: NeverRead())
     d2 = object.__new__(uia.Desk)
     d2.stop = lambda: None
     d2.lock_window = lambda h: None
@@ -5123,12 +5128,12 @@ def test_after_action_ignores_same_pid_other_window_popups_and_non_modal_flyouts
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: list(tops[0]))
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: f"Win{h}")
-    monkeypatch.setattr(uia.winapi, "_modal", lambda h: modals.get(h, False))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: classes.get(h, "Chrome_WidgetWin_1"))
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 500)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: list(tops[0]))
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: f"Win{h}")
+    monkeypatch.setattr(winhands.winapi, "_modal", lambda h: modals.get(h, False))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: classes.get(h, "Chrome_WidgetWin_1"))
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 500)
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: owners.get(h, h),
         GetWindow=lambda h, cmd: owners.get(h, 0),
         GetForegroundWindow=lambda: 16975934,
@@ -5174,8 +5179,8 @@ def test_scroll_ignores_dynamic_container_name_and_id_refreshes_moved_element(mo
         VerticallyScrollable=True, Scroll=lambda h, v, waitTime: scrolled.append((h, v))))
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: h)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 77)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 77)
     d.scroll(107, dir="down", n=3)
     assert scrolled == [(2, 3)]
 
@@ -5200,7 +5205,7 @@ def test_ensure_ready_and_snap_wait_past_occ_cycle_gap_before_returning(monkeypa
     from winhands import uia
 
     timeline = []
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.time, "sleep", lambda s: timeline.append(("sleep", s)))
 
     class FakeOcc:
@@ -5241,8 +5246,8 @@ def test_reveal_unoccluded_prunes_closed_windows_so_focus_guard_never_spin_fires
     from winhands import uia
 
     alive = {10, 12}
-    monkeypatch.setattr(uia.winapi, "_rect_covered", lambda orig, only=None, target_hwnd=0: 10 in (only or ()))
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_rect_covered", lambda orig, only=None, target_hwnd=0: 10 in (only or ()))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1 if h in alive else 0,
         IsWindowVisible=lambda h: 1 if h in alive else 0,
         IsIconic=lambda h: 0,
@@ -5286,7 +5291,7 @@ def test_paste_runtime_error_preserves_omnibox_vtext_fallback_and_replace_false_
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **k: None)
     monkeypatch.setattr(uia.inputs, "vkey", lambda *a, **k: None)
     monkeypatch.setattr(uia.inputs, "vtext", lambda s, hwnd=None: vtexts.append((s, hwnd)))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
 
     d.type("https://example.com", id=5)
@@ -5298,10 +5303,10 @@ def test_paste_runtime_error_preserves_omnibox_vtext_fallback_and_replace_false_
     ticks = itertools.count(0.0, 1.5)
     monkeypatch.setattr(uia.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: vkeys.append(k))
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: "prev")
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 42)
-    monkeypatch.setattr(uia.clipboard, "_clip_offer", lambda text, target_pid=0: SimpleNamespace(wait=lambda t: False))
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: "prev")
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda s: None)
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 42)
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", lambda text, target_pid=0: SimpleNamespace(wait=lambda t: False))
 
     rec_nonempty = {"hwnd": 9, "role": "edit", "name": "Formula", "value": "existing text",
                     "rect": (100, 100, 900, 140), "settable": True}
@@ -5382,8 +5387,8 @@ def _field_desk(monkeypatch, value, keys):
     d._checked = lambda i: (rec, rec)
     d._live = lambda r: rec
     d._scroll_if_clipped = lambda r, live, cy, force=False: live
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_is_occluded", lambda h, ghost=False: False)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_is_occluded", lambda h, ghost=False: False)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: h)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **k: st["log"].append("click"))
@@ -5425,9 +5430,9 @@ def test_no_key_is_sent_to_a_field_without_focus(monkeypatch):
     from winhands import uia
     d, st = _field_desk(monkeypatch, "272", _page())
     st["focus"] = False
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: pytest.fail("clipboard touched"))
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: pytest.fail("clipboard touched"))
     for act in (lambda: d.set_value(1, "412"), lambda: d.copy(1), lambda: d.paste("x", id=1, replace=True)):
-        with pytest.raises(uia.common.FocusFailed):
+        with pytest.raises(winhands.common.FocusFailed):
             act()
     assert set(st["log"]) == {"click"} and st["v"] == "272"
 
@@ -5437,18 +5442,18 @@ def test_rows_keep_their_controls_and_the_items_past_the_cap():
     rows = [n("data item", f"Fila {i}", rid=(i, 0), children=[
         n("text", "x", rid=(i, 1)), n("edit", "Tipo", value="Carpeta", rid=(i, 2)),
         n("button", "Aprobar", rid=(i, 3)), n("check box", "Sel", checked="off", rid=(i, 4))]) for i in range(30)]
-    tree = uia.collapse_lists(n("table", "Galeria", rid=(99,), children=rows))
-    flat = uia.all_nodes(tree)
+    tree = winhands.tree.collapse_lists(n("table", "Galeria", rid=(99,), children=rows))
+    flat = winhands.tree.all_nodes(tree)
     d = object.__new__(uia.Desk)
     assert len(d._match(flat, "check box", None)) == 30    # was 0
     hits = d._match(flat, None, "Aprobar")
     assert hits[0]["role"] == "button" and not d._match(flat, "edit", None)   # read-only cells stay text
     assert d._match(flat, "data item", "Fila 29")          # was cut at 25
-    reg = uia.Registry()
+    reg = winhands.tree.Registry()
     reg.assign(1, flat)
-    line = uia.render(tree, reg).splitlines()[1]
+    line = winhands.tree.render(tree, reg).splitlines()[1]
     assert '· x · Carpeta {' in line and 'button "Aprobar"; ' in line and 'check box "Sel" (unchecked)}' in line
-    assert "Fila 29" not in uia.render(tree, reg)
+    assert "Fila 29" not in winhands.tree.render(tree, reg)
 
 
 def test_a_merged_text_line_is_not_stale():
@@ -5456,8 +5461,8 @@ def test_a_merged_text_line_is_not_stale():
     t = prune(n("window", "W", children=[n("text", "Uno"), n("text", "Dos")]), win_area=1)[0]["children"][0]
     assert t["name"] == "Uno · Dos"
     live = {"role": "text", "name": "Uno", "rect": t["rect"]}
-    assert uia.stale_reason(t, live) is None
-    assert "name changed" in uia.stale_reason(t, {**live, "name": "Tres"})
+    assert winhands.tree.stale_reason(t, live) is None
+    assert "name changed" in winhands.tree.stale_reason(t, {**live, "name": "Tres"})
 
 
 def test_a_window_of_the_same_browser_never_becomes_the_target_by_itself(monkeypatch):
@@ -5466,12 +5471,12 @@ def test_a_window_of_the_same_browser_never_becomes_the_target_by_itself(monkeyp
     owner, claimed = {30: 10}, set()
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "consent", False)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 500)
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 500)
     cls = ["Chrome_WidgetWin_1"]
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: cls[0])
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: f"W{h}")
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [10, 20, 30])
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetWindow=lambda h, c: owner.get(h, 0),
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: cls[0])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: f"W{h}")
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [10, 20, 30])
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetWindow=lambda h, c: owner.get(h, 0),
                                                      GetAncestor=lambda h, f: owner.get(h, h)))
     d = object.__new__(uia.Desk)
     d.locks = SimpleNamespace(other_active=lambda h: h in claimed)
@@ -5494,7 +5499,7 @@ def test_browser_close_button_needs_confirm_and_comes_after_the_page(monkeypatch
     d.stop, d.confirmed = (lambda: None), False
     d._id, d._checked = (lambda i, a, b: 1), (lambda i: (rec, rec))
     d._is_strip_tab = lambda h, y: True
-    with pytest.raises(uia.common.GuardBlocked, match="browser's own button"):
+    with pytest.raises(winhands.common.GuardBlocked, match="browser's own button"):
         d.click(1)
 
 
@@ -5503,8 +5508,8 @@ def test_file_dialog_button_is_pressed_again_only_when_nothing_happened(monkeypa
     from types import SimpleNamespace
     from winhands import uia
     state, posts = ["open"], []
-    monkeypatch.setattr(uia.winapi, "_dialog_state", lambda h: state[0])
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetDlgCtrlID=lambda b: b))
+    monkeypatch.setattr(winhands.winapi, "_dialog_state", lambda h: state[0])
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetDlgCtrlID=lambda b: b))
     react = [True]
 
     def post(h, m, w, l):
@@ -5512,14 +5517,14 @@ def test_file_dialog_button_is_pressed_again_only_when_nothing_happened(monkeypa
         if react[0]:
             state[0] = "closed"
     monkeypatch.setattr(uia.inputs, "_u32", SimpleNamespace(PostMessageW=post, SendMessageTimeoutW=lambda *a: 1))
-    go = lambda press, b=1: uia.winapi._press_dialog_button(5, b, press, "Guardar", wait=0.02)
+    go = lambda press, b=1: winhands.winapi._press_dialog_button(5, b, press, "Guardar", wait=0.02)
     go(lambda: state.__setitem__(0, "closed"))             # it worked: once
     assert posts == []
     state[0] = "open"
     go(lambda: None)                                       # lost click: Enter's command
     assert posts == [(0x0111, 1)] and state[0] == "closed"
     state[0], react[0] = "open", False
-    with pytest.raises(uia.common.DialogIgnored):
+    with pytest.raises(winhands.common.DialogIgnored):
         go(lambda: None)
     posts.clear()
     go(lambda: None, b=2)                                  # Cancelar and the rest: untouched
@@ -5532,9 +5537,9 @@ def _pick_guard(monkeypatch, **kw):
     """Guard whose parked window 9 is about to be picked with the cursor on the taskbar (1)."""
     from winhands import uia
     g, gave = _guard(monkeypatch, under_cursor=1, **kw)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "app.exe")
-    uia.winapi._u32.GetForegroundWindow = lambda: 9
-    uia.winapi._u32.IsIconic = lambda h: 0
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "app.exe")
+    winhands.winapi._u32.GetForegroundWindow = lambda: 9
+    winhands.winapi._u32.IsIconic = lambda h: 0
     summoned = []
     g.on_summon = summoned.append
     return g, gave, summoned
@@ -5549,7 +5554,7 @@ def test_pick_from_taskbar_brings_the_window_when_nothing_was_in_front(monkeypat
 def test_pick_from_taskbar_brings_the_window_when_the_users_was_minimized(monkeypatch):
     from winhands import uia
     g, gave, summoned = _pick_guard(monkeypatch, idle=0.05)
-    uia.winapi._u32.IsIconic = lambda h: h == 77
+    winhands.winapi._u32.IsIconic = lambda h: h == 77
     g.check(9)
     assert summoned == [9] and gave == [] and g.user == 9
 
@@ -5567,7 +5572,7 @@ def test_pick_from_taskbar_counts_when_the_event_arrives_late_or_the_guard_rests
 def test_parked_window_activated_by_windows_after_a_minimize_is_not_a_pick(monkeypatch):
     from winhands import uia
     g, gave, summoned = _pick_guard(monkeypatch, idle=0.05)
-    uia.winapi._u32.IsIconic = lambda h: h == 77
+    winhands.winapi._u32.IsIconic = lambda h: h == 77
     g._min_event(0, 0x16, 77, 0, 0, 0, 0)                                # the user minimized their own window
     g.check(9)
     assert summoned == [] and g.user == 0
@@ -5606,18 +5611,18 @@ def test_a_parked_window_that_shows_a_sliver_is_given_to_the_user_or_put_away(mo
     from winhands import uia
     d, moved, front = object.__new__(uia.Desk), [], [5]
     d._ghost_lock, d.ghosts = uia.threading.RLock(), {5: None, 6: None}
-    monkeypatch.setattr(uia.parking, "_is_stray", lambda h: h == 5)
+    monkeypatch.setattr(winhands.parking, "_is_stray", lambda h: h == 5)
     d._offscreen_slot = lambda h, w: -16000
 
     def rect(h, p):
         p._obj.left, p._obj.right = CORNER[0], CORNER[2]
         return 1
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: front[0], GetWindowRect=rect,
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: front[0], GetWindowRect=rect,
                                                      GetAncestor=lambda h, k: h,
                                                      SetWindowPos=lambda *a: moved.append(a) or 1))
     idle, told = [0.5], []
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle[0])
-    monkeypatch.setattr(uia.focus, "_told_picked", lambda h, secs=5.0: h in told)
+    monkeypatch.setattr(winhands.focus, "_told_picked", lambda h, secs=5.0: h in told)
     assert d.picked_slivers() == [5] and moved == []                     # in front: they opened it
     idle[0] = 60.0
     assert d.picked_slivers() == [] and moved == []                      # nobody is there: it activated itself
@@ -5638,7 +5643,7 @@ def test_a_covered_window_that_the_user_minimized_stays_minimized(monkeypatch):
         d._ghost_lock, d.ghosts = uia.threading.RLock(), {9: _placement((10, 20, 810, 620), cmd)}
         d._occluded_ghosts, d._occluded_rects, d._occluded_above = {9}, {9: (10, 20, 810, 620)}, {9: {77}}
         d._other_session, d._unpark, d._leave_popups = (lambda h: None), (lambda h: None), (lambda h: None)
-        monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+        monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
             IsWindow=lambda h: 1, GetForegroundWindow=lambda: 77, ShowWindow=lambda h, c: shown.append(c),
             SetWindowPlacement=lambda h, p: shown.append((p._obj.showCmd, p._obj.flags & 2)),
             SetWindowPos=lambda *a: shown.append("moved")))
@@ -5664,7 +5669,7 @@ def test_taskbar_click_that_minimizes_a_parked_foreground_window_shows_it(monkey
 def _placement(rc, cmd=2, flags=0):
     from winhands import uia
     p = uia.ctypes.wintypes.POINT(-1, -1)
-    return uia.winapi._WP(uia.ctypes.sizeof(uia.winapi._WP), flags, cmd, p, p, uia.ctypes.wintypes.RECT(*rc))
+    return winhands.winapi._WP(uia.ctypes.sizeof(winhands.winapi._WP), flags, cmd, p, p, uia.ctypes.wintypes.RECT(*rc))
 
 
 def _rc(wp):
@@ -5674,15 +5679,15 @@ def _rc(wp):
 def test_saved_position_off_the_screen_never_comes_back_as_a_sliver(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace())
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1040))
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace())
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1040))
     for bad in ((-1884, 13, 38, 1043), (-16000, 0, -14078, 1030)):
-        wp = uia.parking._sane_placement(_placement(bad, cmd=1))
-        assert wp.flags & 2 and wp.showCmd == 3 and uia.winapi._on_screen(_rc(wp))
-    small = uia.parking._sane_placement(_placement((-16000, 0, -15400, 400)))    # a small window keeps its size
+        wp = winhands.parking._sane_placement(_placement(bad, cmd=1))
+        assert wp.flags & 2 and wp.showCmd == 3 and winhands.winapi._on_screen(_rc(wp))
+    small = winhands.parking._sane_placement(_placement((-16000, 0, -15400, 400)))    # a small window keeps its size
     assert not small.flags & 2 and _rc(small) == (660, 320, 1260, 720)
     for good in ((0, 13, 1560, 850), (-700, 100, 500, 900), (10, 10, 60, 40)):
-        assert _rc(uia.parking._sane_placement(_placement(good))) == good
+        assert _rc(winhands.parking._sane_placement(_placement(good))) == good
 
 
 def _far_window(monkeypatch, tmp_path, iconic=False):
@@ -5703,12 +5708,12 @@ def _far_window(monkeypatch, tmp_path, iconic=False):
     def read(h, p):
         p._obj.rcNorm = uia.ctypes.wintypes.RECT(-16000, 0, -14078, 1030)
         return 1
-    monkeypatch.setattr(uia.winapi, "_GHOST_DIR", tmp_path)
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1040))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1040))
-    monkeypatch.setattr(uia.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
+    monkeypatch.setattr(winhands.winapi, "_GHOST_DIR", tmp_path)
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1040))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1040))
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace(DwmSetWindowAttribute=lambda *a: 0))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         IsWindow=lambda h: 1, IsIconic=lambda h: 0, GetWindowRect=rect, SetWindowPlacement=place,
         GetWindowPlacement=read, GetForegroundWindow=lambda: st["fg"], ShowWindow=lambda h, c: st["shown"].append(c)))
     d = object.__new__(uia.Desk)
@@ -5722,7 +5727,7 @@ def test_window_parked_by_another_session_is_shown_when_picked(monkeypatch, tmp_
     assert d.show_on_screen(9) is True                                   # nobody remembers where it was
     assert st["shown"] == [3]
     d, st = _far_window(monkeypatch, tmp_path)
-    (tmp_path / "ghosts-1.json").write_text(uia.json.dumps({"9": [0, 2, 0, 0, 0, 0, 100, 50, 1300, 900]}), encoding="utf-8")
+    (tmp_path / "ghosts-1.json").write_text(winhands.desk_browser.json.dumps({"9": [0, 2, 0, 0, 0, 0, 100, 50, 1300, 900]}), encoding="utf-8")
     assert d.show_on_screen(9) is True and st["rect"] == (100, 50, 1300, 900)
     st["shown"].clear()
     assert d.show_on_screen(9) is True and st["shown"] == []             # already on screen: left alone
@@ -5731,7 +5736,7 @@ def test_window_parked_by_another_session_is_shown_when_picked(monkeypatch, tmp_
 def test_ensure_ghost_adopts_a_window_another_session_parked(monkeypatch, tmp_path):
     from winhands import uia
     d, st = _far_window(monkeypatch, tmp_path)
-    (tmp_path / "ghosts-1.json").write_text(uia.json.dumps({"9": [2, 2, 0, 0, 0, 0, 100, 50, 1300, 900]}), encoding="utf-8")
+    (tmp_path / "ghosts-1.json").write_text(winhands.desk_browser.json.dumps({"9": [2, 2, 0, 0, 0, 0, 100, 50, 1300, 900]}), encoding="utf-8")
     assert d.ensure_ghost(9) is True
     assert _rc(d.ghosts[9]) == (100, 50, 1300, 900) and d.ghosts[9].flags & 2 and st["shown"] == []
     d.unghost(9, minimize=False)
@@ -5751,11 +5756,11 @@ def test_background_app_gives_the_screen_back_past_the_foreground_lock(monkeypat
     from winhands import uia
     fg = [9]
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.winapi, "_slot_behind", lambda *a: None)
-    monkeypatch.setattr(uia.winapi, "_title", lambda h: "x")
-    monkeypatch.setattr(uia.parking, "_user_window", lambda h: True)
-    monkeypatch.setattr(uia.focus, "_give_foreground", lambda h: False)         # refused by Windows
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, IsIconic=lambda h: 1,
+    monkeypatch.setattr(winhands.winapi, "_slot_behind", lambda *a: None)
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "x")
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: True)
+    monkeypatch.setattr(winhands.focus, "_give_foreground", lambda h: False)         # refused by Windows
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(IsWindow=lambda h: 1, IsIconic=lambda h: 1,
                                                       GetForegroundWindow=lambda: fg[0]))
     d = object.__new__(uia.Desk)
     got = []
@@ -5792,16 +5797,16 @@ def test_paste_replace_keeps_the_field_when_the_clipboard_is_busy(monkeypatch):
 
     @contextlib.contextmanager
     def busy(**kw):
-        raise uia.common.WindowBusy("clipboard is busy")
+        raise winhands.common.WindowBusy("clipboard is busy")
         yield
-    monkeypatch.setattr(uia.clipboard, "_clip_lock", busy)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.clipboard, "_clip_lock", busy)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: keys.append(k))
     d = object.__new__(uia.Desk)
     d.stop = lambda: None
     d.lock_window = d._reset_wake = lambda h: None
-    with pytest.raises(uia.common.WindowBusy):
+    with pytest.raises(winhands.common.WindowBusy):
         d.paste("nueva", hwnd=9, replace=True)
     assert keys == []                                                     # nothing was deleted
 
@@ -5822,13 +5827,13 @@ def test_paste_replace_keeps_the_field_when_another_program_holds_the_clipboard(
 
     def refuse(*a, **kw):
         raise OSError("could not open Windows clipboard")
-    monkeypatch.setattr(uia.clipboard, "_clip_lock", lambda **kw: contextlib.nullcontext())
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda *a: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_offer", lambda *a, **kw: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_set_transient", refuse)
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 1)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.clipboard, "_clip_lock", lambda **kw: contextlib.nullcontext())
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda *a: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", lambda *a, **kw: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_set_transient", refuse)
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: keys.append(k))
     d = object.__new__(uia.Desk)
@@ -5842,7 +5847,7 @@ def test_paste_replace_keeps_the_field_when_another_program_holds_the_clipboard(
 def test_parked_window_activated_after_the_user_closed_theirs_is_not_a_pick(monkeypatch):
     from winhands import uia
     g, gave, summoned = _pick_guard(monkeypatch, idle=0.05)
-    uia.winapi._u32.IsWindow = lambda h: h != 77                                 # closed from its taskbar thumbnail
+    winhands.winapi._u32.IsWindow = lambda h: h != 77                                 # closed from its taskbar thumbnail
     g.check(9)
     assert summoned == [] and g.user == 0
 
@@ -5851,7 +5856,7 @@ def test_window_minimized_right_after_being_picked_stays_minimized(monkeypatch, 
     from winhands import uia
     d, st = _far_window(monkeypatch, tmp_path)
     st["rect"], iconic = (0, 0, 1920, 1040), [0]
-    uia.winapi._u32.IsIconic = lambda h: iconic[0]
+    winhands.winapi._u32.IsIconic = lambda h: iconic[0]
     monkeypatch.setattr(uia.time, "sleep", lambda s: iconic.__setitem__(0, 1 if s else 0))
     assert d.show_on_screen(9) is False and st["shown"] == []
 
@@ -5936,13 +5941,13 @@ def test_paste_retry_keeps_the_field_until_the_text_is_on_the_clipboard_again(mo
     clock = [0.0]
     monkeypatch.setattr(uia.time, "monotonic", lambda: clock.__setitem__(0, clock[0] + 0.3) or clock[0])
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_lock", lambda **kw: contextlib.nullcontext())
-    monkeypatch.setattr(uia.clipboard, "_clip_save", lambda: None)
-    monkeypatch.setattr(uia.clipboard, "_clip_restore", lambda *a: log.append("restore"))
-    monkeypatch.setattr(uia.clipboard, "_clip_offer", offer)
-    monkeypatch.setattr(uia.clipboard, "_clip_set_transient", lambda t: log.append("set"))
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 1)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.clipboard, "_clip_lock", lambda **kw: contextlib.nullcontext())
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: None)
+    monkeypatch.setattr(winhands.clipboard, "_clip_restore", lambda *a: log.append("restore"))
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", offer)
+    monkeypatch.setattr(winhands.clipboard, "_clip_set_transient", lambda t: log.append("set"))
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: log.append(k))
     d = object.__new__(uia.Desk)
@@ -5993,7 +5998,7 @@ def test_a_dialog_parked_with_its_owner_is_not_taken_for_a_window_of_another_ses
     d.parked = {9: (4, 100, 100)}
     assert d.ensure_ghost(9) is False and 9 not in d.ghosts
     d.parked = {}                                                # parked by another session: it has an owner
-    uia.winapi._u32.GetAncestor = lambda h, flag: 4
+    winhands.winapi._u32.GetAncestor = lambda h, flag: 4
     assert d.ensure_ghost(9) is False and 9 not in d.ghosts
 
 
@@ -6020,7 +6025,7 @@ def test_win32_edit_keeps_line_breaks_and_a_slow_one_is_never_written_twice(monk
     import pytest
     from winhands import uia
     d, log = _win32_edit(monkeypatch, 1)
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Edit")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Edit")
     d._set_text({}, "a\nb\r\nc")
     assert log == ["a\r\nb\r\nc"]                               # a classic Edit joins lines split by a lone \n
     d, log = _win32_edit(monkeypatch, 0)                         # did not answer in time: it may still apply it
@@ -6034,7 +6039,7 @@ def test_paste_without_replace_never_sends_ctrl_v_twice(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     d, log = _paste_desk(monkeypatch, lambda log: SimpleNamespace(wait=lambda s: False))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     clock = [0.0]
     monkeypatch.setattr(uia.time, "monotonic", lambda: clock.__setitem__(0, clock[0] + 0.3) or clock[0])
     with pytest.raises(RuntimeError, match="paste timed out"):
@@ -6062,8 +6067,8 @@ def _long_editor(monkeypatch, copied, shown):
     clip = ["user_clip"]
     now = [0.0]
     monkeypatch.setattr(uia.inputs, "virtual", True)
-    monkeypatch.setattr(uia.clipboard, "_clip_get", lambda: clip[0])
-    monkeypatch.setattr(uia.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
+    monkeypatch.setattr(winhands.clipboard, "_clip_get", lambda: clip[0])
+    monkeypatch.setattr(winhands.clipboard, "_clip_set", lambda s: clip.__setitem__(0, s))
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda *a, **kw: None)
     monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: clip.__setitem__(0, copied)
                         if spec == "ctrl+c" and copied is not None else None)
@@ -6126,16 +6131,16 @@ def _popup_desk(monkeypatch, fg=77):
             x0, y0, x1, y1 = rects[h]
             rects[h] = (x, y, x + x1 - x0, y + y1 - y0)
         return 1
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: owner.get(h, h) if f == 3 else 0 if f == 1 else h, GetDesktopWindow=lambda: 0,
         IsWindow=lambda h: 1, IsIconic=lambda h: 0, IsWindowVisible=lambda h: 1, IsWindowEnabled=lambda h: 1,
         GetWindowRect=rect, SetWindowPos=move, GetForegroundWindow=lambda: fg, GetWindowLongW=lambda h, i: 0))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Notepad" if h == 77 else "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_screen_area", lambda r: (0, 0, 1920, 1040))
-    monkeypatch.setattr(uia.winapi, "_owned", lambda h: [2] if h == 1 else [])
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 500)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Notepad" if h == 77 else "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_screen_area", lambda r: (0, 0, 1920, 1040))
+    monkeypatch.setattr(winhands.winapi, "_owned", lambda h: [2] if h == 1 else [])
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 500)
     d = object.__new__(uia.Desk)
     d.ghosts, d._awake_bg, d.parked, d._park_lock = {1: object()}, set(), {}, threading.Lock()
     return d, rects, log
@@ -6204,7 +6209,8 @@ def test_click_on_a_bubble_goes_to_the_bubble_not_to_the_page_under_it(monkeypat
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: h)
     monkeypatch.setattr(uia.inputs, "vclick_at", lambda x, y, b, c, hwnd: sent.append(hwnd))
-    monkeypatch.setattr(uia, "stale_reason", lambda *a, **k: None)
+    monkeypatch.setattr(winhands.desk_tree, "stale_reason", lambda *a, **k: None)
+    monkeypatch.setattr(winhands.desk_mouse, "stale_reason", lambda *a, **k: None)
     rec = {"hwnd": 1, "popup": 2, "role": "button", "name": "Restaurar", "rect": (0, 0, 50, 20)}
     d.stop, d.confirmed, d._reset_wake = (lambda: None), False, lambda h: None
     d._id, d._checked = (lambda i, a, b: i), (lambda i: (rec, rec))
@@ -6237,7 +6243,7 @@ def test_pick_from_a_thumbnail_counts_once_it_is_gone(monkeypatch):
     for idle in (0.05, 1.2):                                             # also when a loaded PC reports it late
         g, gave, summoned = _pick_guard(monkeypatch, idle=idle)
         _clicked_taskbar(g)
-        uia.winapi._u32.WindowFromPoint = lambda p: 77                          # the cursor is over the user's window now
+        winhands.winapi._u32.WindowFromPoint = lambda p: 77                          # the cursor is over the user's window now
         g.check(9)
         assert summoned == [9] and gave == []
 
@@ -6246,7 +6252,7 @@ def test_a_click_that_opened_another_window_does_not_pick_the_parked_one(monkeyp
     from winhands import uia
     g, gave, summoned = _pick_guard(monkeypatch, idle=0.05)
     _clicked_taskbar(g)
-    uia.winapi._u32.WindowFromPoint = lambda p: 77
+    winhands.winapi._u32.WindowFromPoint = lambda p: 77
     g.check(78)                                                          # the click was for this window of theirs
     g.check(9)                                                           # then the parked one activated itself
     assert summoned == [] and gave == [78]
@@ -6264,8 +6270,8 @@ def test_taskbar_click_shows_the_window_when_its_bubble_had_the_foreground(monke
 def test_other_sessions_do_not_take_back_a_window_the_user_just_picked(monkeypatch):
     from winhands import uia
     told = set()
-    monkeypatch.setattr(uia.focus, "_tell_picked", told.add)
-    monkeypatch.setattr(uia.focus, "_told_picked", lambda h, secs=5.0: h in told)
+    monkeypatch.setattr(winhands.focus, "_tell_picked", told.add)
+    monkeypatch.setattr(winhands.focus, "_told_picked", lambda h, secs=5.0: h in told)
     g, gave, summoned = _pick_guard(monkeypatch, idle=0.05)
     g.check(9)
     assert told == {9}
@@ -6282,8 +6288,8 @@ def test_other_sessions_do_not_take_back_a_window_the_user_just_picked(monkeypat
 def test_the_picked_mark_ends_when_the_user_leaves_that_window(monkeypatch):
     from winhands import uia
     told, idle = {9}, [0.05]
-    monkeypatch.setattr(uia.focus, "_told_picked", lambda h, secs=5.0: h in told)
-    monkeypatch.setattr(uia.focus, "_forget_picked", told.discard)
+    monkeypatch.setattr(winhands.focus, "_told_picked", lambda h, secs=5.0: h in told)
+    monkeypatch.setattr(winhands.focus, "_forget_picked", told.discard)
     g, gave = _guard(monkeypatch, idle=3.0)
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: idle[0])
     g.prev = 9
@@ -6298,20 +6304,20 @@ def test_picked_mark_is_read_by_other_sessions_and_expires(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
     props, now = {}, [1000.0]
-    monkeypatch.setattr(uia.winapi, "_mu", SimpleNamespace(SetPropW=lambda h, n, v: props.__setitem__(h, v),
+    monkeypatch.setattr(winhands.winapi, "_mu", SimpleNamespace(SetPropW=lambda h, n, v: props.__setitem__(h, v),
                                                     GetPropW=lambda h, n: props.get(h)))
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
-    assert not uia.focus._told_picked(9)
-    uia.focus._tell_picked(9)
-    assert uia.focus._told_picked(9) and not uia.focus._told_picked(8)
+    assert not winhands.focus._told_picked(9)
+    winhands.focus._tell_picked(9)
+    assert winhands.focus._told_picked(9) and not winhands.focus._told_picked(8)
     now[0] += 6
-    assert not uia.focus._told_picked(9)
+    assert not winhands.focus._told_picked(9)
 
 
 def test_between_tasks_a_parked_window_never_keeps_the_foreground(monkeypatch):
     from winhands import uia
     g, gave, summoned = _pick_guard(monkeypatch, idle=5.0)
-    monkeypatch.setattr(uia.parking, "_parked_far", lambda h: h == 9)
+    monkeypatch.setattr(winhands.parking, "_parked_far", lambda h: h == 9)
     g.until = 0.0                                                        # the guard rests, 9 is still parked
     g.check(78)                                                          # the user moved to another window
     g.check(9)                                                           # Chromium activated itself, off-screen
@@ -6336,21 +6342,21 @@ def _stray_guard(monkeypatch, rect=SLIVER, idle=0.05, switcher=True):
     def get_rect(h, r):
         r._obj.left, r._obj.top, r._obj.right, r._obj.bottom = rects[h]
         return 1
-    monkeypatch.setattr(uia.winapi, "_u32", SimpleNamespace(
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(
         GetAncestor=lambda h, f: 5 if f == 3 and h == 6 else h, GetWindowRect=get_rect, IsWindow=lambda h: 1,
         IsWindowVisible=lambda h: 1, IsIconic=lambda h: h in state["iconic"],
         GetForegroundWindow=lambda: state["fg"]))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi, "_pid", lambda h: 500)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
-    monkeypatch.setattr(uia.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
-    monkeypatch.setattr(uia.winapi, "_screen_area", lambda r: (-1920, 0, 0, 1032) if r[0] < 0 else (0, 0, 1920, 1032))
-    monkeypatch.setattr(uia.focus, "_tell_picked", lambda h: None)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 500)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (-1920, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_virtual_edge", lambda: (1919, 0, 1080))
+    monkeypatch.setattr(winhands.winapi, "_screen_area", lambda r: (-1920, 0, 0, 1032) if r[0] < 0 else (0, 0, 1920, 1032))
+    monkeypatch.setattr(winhands.focus, "_tell_picked", lambda h: None)
     monkeypatch.setattr(uia.inputs, "user_idle", lambda: state["idle"])
     monkeypatch.setattr(uia.inputs, "consent", False)
-    g = uia.focus.FocusGuard(None)
-    monkeypatch.setattr(uia.winapi, "_mouse_on", lambda h: state.get("mouse", False), raising=False)
+    g = winhands.focus.FocusGuard(None)
+    monkeypatch.setattr(winhands.winapi, "_mouse_on", lambda h: state.get("mouse", False), raising=False)
     monkeypatch.setattr(g, "_picked", lambda prev: switcher)
     monkeypatch.setattr(g, "_kbd_switched", lambda: False)
     shown = []
@@ -6374,7 +6380,7 @@ def test_a_sliver_the_user_clicks_or_drags_stays_where_they_left_it(monkeypatch)
 def test_minimize_puts_away_a_window_shared_by_a_session_that_found_it_open(monkeypatch):
     from types import SimpleNamespace
     from winhands import uia
-    d, wp = object.__new__(uia.Desk), uia.winapi._WP(showCmd=3)
+    d, wp = object.__new__(uia.Desk), winhands.winapi._WP(showCmd=3)
     d._ghost_lock, d.ghosts = uia.threading.RLock(), {9: wp}
     d.resolve = lambda t=None: SimpleNamespace(NativeWindowHandle=9, Name="w")
     monkeypatch.setattr(uia.inputs, "virtual", False)
@@ -6426,9 +6432,9 @@ def test_only_a_sliver_of_a_browser_counts_as_out_of_view(monkeypatch):
                         ((-16000, 0, -14080, 1000), False), ((1919, 0, 3839, 1000), False),
                         ((-2600, 0, -900, 1000), False), ((-1929, -9, 9, 1029), False), ((75, 25, 1825, 1000), False)):
         g, shown, state, _ = _stray_guard(monkeypatch, rect=rect)
-        assert uia.parking._is_stray(5) is stray, rect
+        assert winhands.parking._is_stray(5) is stray, rect
     g, shown, state, _ = _stray_guard(monkeypatch)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "spotify.exe")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "spotify.exe")
     g._event(0, 3, 5, 0, 0, 0, 0)
     assert g._stray is None
 
@@ -6437,10 +6443,10 @@ def test_browser_bubble_is_listed_with_its_window_not_as_one_more(monkeypatch):
     from winhands import uia
     d, rects, log = _popup_desk(monkeypatch)
     titles = {1: "Power Apps - Brave", 2: "Restore pages?", 77: "Notes"}
-    uia.winapi._u32.IsZoomed = lambda h: 0
-    monkeypatch.setattr(uia.winapi, "_top_hwnds", lambda: [2, 1, 77])
-    monkeypatch.setattr(uia.winapi, "_title", titles.get)
-    monkeypatch.setattr(uia.winapi, "_exe", lambda pid: "brave.exe")
+    winhands.winapi._u32.IsZoomed = lambda h: 0
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [2, 1, 77])
+    monkeypatch.setattr(winhands.winapi, "_title", titles.get)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
     monkeypatch.setattr(d, "check_ghosts", lambda: None)
     monkeypatch.setattr(d, "_other_session", lambda h: None)
     d.ghosts, d.hidden = {}, set()
@@ -6469,8 +6475,8 @@ def test_a_window_shared_by_two_sessions_goes_back_open_when_the_last_one_leaves
         d, st = _far_window(monkeypatch, tmp_path)
         st["fg"] = 5
         d._other_session = lambda h: False
-        d.ghosts = {9: uia.winapi._WP(uia.ctypes.sizeof(uia.winapi._WP), 0, cmd, rcNorm=uia.ctypes.wintypes.RECT(0, 0, 900, 700))}
-        monkeypatch.setattr(uia.winapi, "_slot_behind", lambda *a: None)
+        d.ghosts = {9: winhands.winapi._WP(uia.ctypes.sizeof(winhands.winapi._WP), 0, cmd, rcNorm=uia.ctypes.wintypes.RECT(0, 0, 900, 700))}
+        monkeypatch.setattr(winhands.winapi, "_slot_behind", lambda *a: None)
         d.unghost(9, minimize=True)
         assert st["shown"][-1] == back
 
@@ -6478,26 +6484,26 @@ def test_a_window_shared_by_two_sessions_goes_back_open_when_the_last_one_leaves
 def test_paste_offer_tells_the_users_copy_from_its_own():
     """Real clipboard: the offer, a text set for the page and an empty clipboard are ours; anything newer is theirs."""
     from winhands import uia
-    foreign = uia.clipboard._clip_foreign
-    with uia.clipboard._clip_lock():
-        orig = uia.clipboard._clip_save()
+    foreign = winhands.clipboard._clip_foreign
+    with winhands.clipboard._clip_lock():
+        orig = winhands.clipboard._clip_save()
         try:
-            uia.clipboard._clip_offer("formula")
+            winhands.clipboard._clip_offer("formula")
             assert foreign({"formula"}) is False
-            uia.clipboard._clip_set_transient("formula")
+            winhands.clipboard._clip_set_transient("formula")
             assert foreign({"formula"}) is False
-            uia.clipboard._clip_set("algo mío")
+            winhands.clipboard._clip_set("algo mío")
             assert foreign({"formula"}) is True
-            uia.clipboard._clip_give_back([], {"formula"})
-            assert uia.clipboard._clip_get() == "algo mío"
-            assert uia.clipboard._open_clip()
-            uia.winapi._mu.EmptyClipboard(), uia.winapi._mu.CloseClipboard()
+            winhands.clipboard._clip_give_back([], {"formula"})
+            assert winhands.clipboard._clip_get() == "algo mío"
+            assert winhands.clipboard._open_clip()
+            winhands.winapi._mu.EmptyClipboard(), winhands.winapi._mu.CloseClipboard()
             assert foreign({"formula"}) is False
-            assert uia.clipboard._open_clip()
-            uia.winapi._mu.EmptyClipboard(), uia.clipboard._clip_put_bytes(8, b"\0" * 64), uia.winapi._mu.CloseClipboard()
+            assert winhands.clipboard._open_clip()
+            winhands.winapi._mu.EmptyClipboard(), winhands.clipboard._clip_put_bytes(8, b"\0" * 64), winhands.winapi._mu.CloseClipboard()
             assert foreign({"formula"}) is True             # a screenshot
         finally:
-            uia.clipboard._clip_restore(orig)
+            winhands.clipboard._clip_restore(orig)
 
 
 def test_a_popup_of_a_window_marked_as_a_child_still_belongs_to_it():
@@ -6518,9 +6524,9 @@ def test_a_popup_of_a_window_marked_as_a_child_still_belongs_to_it():
     try:
         for marked in (False, True):
             with inputs._as_child(main) if marked else contextlib.nullcontext():
-                assert (uia.winapi._u32.GetAncestor(popup, 3) == main) is not marked  # what Windows says
-                assert [uia.winapi._root_owner(h) for h in (main, popup, nested)] == [main] * 3, marked
-                assert {popup, nested} <= set(uia.winapi._owned(main))  # and one of the input method
+                assert (winhands.winapi._u32.GetAncestor(popup, 3) == main) is not marked  # what Windows says
+                assert [winhands.winapi._root_owner(h) for h in (main, popup, nested)] == [main] * 3, marked
+                assert {popup, nested} <= set(winhands.winapi._owned(main))  # and one of the input method
                 assert watchdog.root_owner(watchdog._user32(), popup) == main
     finally:
         u.DestroyWindow(main)
@@ -6561,8 +6567,8 @@ def _scroll_desk(monkeypatch, sp=None, sip=None, el=None):
     now = [0.0]
     monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(uia.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
-    monkeypatch.setattr(uia.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia.winapi._u32, "GetForegroundWindow", lambda: 999)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi._u32, "GetForegroundWindow", lambda: 999)
     monkeypatch.setattr(uia.inputs, "virtual", True)
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x, y: h)
     rec = {"hwnd": 9, "role": "list", "name": "Rows", "rect": (0, 0, 300, 400), "scrollable": sp is not None, "el": el}
