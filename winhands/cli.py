@@ -37,7 +37,8 @@ def welcome(client="your MCP client"):
     """What a first-time user sees when setup ends: three things to paste, and how to stop it."""
     return "\n".join([f"Done. Restart {client}, then paste one of these:", "",
                       *(f"  {i}. {t}" for i, t in enumerate(TRY, 1)), "",
-                      "Keep using your PC meanwhile. Ctrl + Left Alt + Q stops it at any time."])
+                      "Keep using your PC meanwhile. Ctrl + Left Alt + Q stops the action in progress;",
+                      "between actions, interrupt the AI in its own window (Esc in Claude Code)."])
 
 
 def command_for(executable=None):

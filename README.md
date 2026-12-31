@@ -42,7 +42,8 @@ Already have Python 3.11+? `pip install winhands`, then `winhands setup`.
 - "Use winhands to work out 123 x 456 in the Calculator app"
 - "Use winhands to open wikipedia.org in my browser, in the background, and sum up today's featured article"
 
-**Ctrl + Left Alt + Q** stops it at any time. It runs with the same privileges as Claude Code's shell tool: read
+**Ctrl + Left Alt + Q** stops the action in progress. Between actions, interrupt the AI in its own window (Esc in
+Claude Code). winhands runs with the same privileges as Claude Code's shell tool: read
 [Safety](#safety) before giving it anything sensitive.
 
 ## Benchmark vs Windows-MCP
