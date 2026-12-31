@@ -60,7 +60,11 @@ Never twice. Not once, but said:
 - A Chrome page blocked for 3 s at the write: type() can raise "was not written" although the text arrives later, once. The
   message does tell to look before writing again.
 
-Fixed (inputs.py): `paste()` never worked in a classic Edit or a WinForms text box, busy or not: "paste timed out".
+Fixed:
+- `paste()` never worked in a classic Edit or a WinForms text box, busy or not: "paste timed out". It now gives the field the
+  text itself, without the clipboard, so a late one cannot paste what the user had copied.
+- `paste(replace=True)` in a page that is busy for 3 s left the field empty without an error, 1 of 7 times: the page read the
+  text for the first Ctrl+V, only late, and the clipboard was given back before the second one.
 
 ## 3. A drag that is stopped
 
@@ -70,6 +74,9 @@ Fixed (inputs.py): `paste()` never worked in a classic Edit or a WinForms text b
 | OLE drag of a file from a list view | dropped at once under the mouse cursor, stopped or not | cancelled (Escape), nothing dropped, next click works |
 | pointer drag in a Chrome window | the release never arrived, not even when it ended | stopped: ends outside; ended: drops |
 | HTML5 drag in a Chrome window | nothing dropped, no error | cancelled, nothing dropped, DragNotDone |
+
+When the app stops answering in the middle of a drag, the button stays down for it until it is back, and the drag then ends
+outside: InputNotDelivered says so. Only seen with fakes.
 
 So a background `drag()` can no longer be tried with files or HTML5 in a visible browser: it raises DragNotDone and says what
 to use. It never worked, because Windows takes the drop point from the real cursor.

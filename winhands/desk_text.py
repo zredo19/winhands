@@ -5,6 +5,8 @@ from . import clipboard, common, inputs, winapi
 from .tree import (INTERACTIVE, UIA_VALUE_CAP, _active_nodes, _bare_url, _clip, _squash, all_nodes, completed,
                    field_holds, is_address_bar, reformatted, shows_part_of)
 
+TWICE_SETTLE = 1.0  # s the text stays on the clipboard once it is read, after two Ctrl+V
+
 
 class TextMixin:
     @staticmethod
@@ -544,6 +546,10 @@ class TextMixin:
             rec, live = _retry_rec
         self._reset_wake(h)
         is_chr = winapi._class_name(h).startswith("Chrome_WidgetWin_") if inputs.virtual else False
+        edit = inputs.plain_edit_at(h) if inputs.virtual and not is_chr else 0
+        if edit:
+            inputs.edit_insert(edit, str(text), replace)
+            return
         with clipboard._clip_lock(stop=self.stop):
             prev = clipboard._clip_save()
             tpid = winapi._pid(h) if h else 0
@@ -569,7 +575,7 @@ class TextMixin:
                 else:
                     inputs.press("ctrl+v")
                 sent = time.monotonic()
-                got_read = False
+                got_read = twice = False
                 if read is not None:
                     # keep the text on the clipboard until the app really read it (a background page can take
                     # seconds); restoring earlier makes it paste the user's old clipboard. If the first Ctrl+V
@@ -604,6 +610,7 @@ class TextMixin:
                             self._clear_field(rec, h, is_chr)
                         inputs.vkey("ctrl+v", hwnd=h)
                         sent = time.monotonic()
+                        twice = True
                         if read2 is not None:
                             end2 = sent + clipboard.PASTE_READ_TIMEOUT
                             while True:
@@ -625,6 +632,8 @@ class TextMixin:
                 # never less than 0.12 s after Ctrl+V (or 0.75 s if a foreign clipboard monitor consumed the offer)
                 floor = 0.75 if getattr(read, "foreign_read", False) else 0.12
                 time.sleep(max(0.03, floor - (time.monotonic() - sent)))
+                if twice:  # the read can be of the first Ctrl+V, only late: the second one comes after it, in a field
+                    time.sleep(TWICE_SETTLE)  # that was emptied again, and must not find the user's old clipboard
             finally:
                 try:
                     clipboard._clip_give_back(prev, {str(text)}, h)

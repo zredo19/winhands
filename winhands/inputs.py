@@ -866,11 +866,14 @@ def _outside(ch, h):
     return _client_lp(ch, r.left - 10, r.top - 10)
 
 
-def _drain(ch, n, budget=5.0):
-    """Wait until window ch has taken the `n` messages posted to it (see _flush_posted). False when it does not."""
-    ask, end = getattr(_u32, "SendMessageTimeoutA", None), time.monotonic() + budget
+def _drain(ch, n, patience=5.0, longest=60.0):
+    """Wait until window ch has taken the `n` messages posted to it (see _flush_posted). False when it takes none for
+    `patience` seconds, or not all of them in `longest`: a drawing app may need a moment for each move."""
+    ask, end = getattr(_u32, "SendMessageTimeoutA", None), time.monotonic() + longest
     for _ in range(n + 1 if ask else 0):
-        if not ask(ch, 0, 0, 0, 0x0002, max(1, int((end - time.monotonic()) * 1000)), None):  # WM_NULL, SMTO_ABORTIFHUNG
+        if not ask(ch, 0, 0, 0, 0x0002, int(patience * 1000), None):  # WM_NULL, SMTO_ABORTIFHUNG
+            return not _u32.IsWindow(ch)  # the drop can close or make again what was dragged
+        if time.monotonic() >= end:
             return False
         time.sleep(0.001)
     return True
@@ -892,6 +895,7 @@ def _button_held(ch, btn):
     the messages: it dropped at once, wherever the user's cursor was, what a background drag had just picked up."""
     vk = {"left": 0x01, "right": 0x02, "middle": 0x04}.get(btn, 0x01)
     me = other = 0
+    release = [True]
 
     def hold(down):
         kb = (ctypes.c_ubyte * 256)()
@@ -907,11 +911,12 @@ def _button_held(ch, btn):
                 hold(True)
         except Exception:
             pass  # best effort: the drag still goes
-        yield
+        yield release
     finally:
         if attached:
             try:
-                hold(False)
+                if release[0]:
+                    hold(False)
             finally:
                 _u32.AttachThreadInput(me, other, False)
 
@@ -930,6 +935,64 @@ def _cancel_ole(ch):
     return True
 
 
+class _Drag:
+    """The end of a background drag. The button is released only when the app has taken the moves and no drag of
+    Windows' own is going on: that one would drop on whatever the user's cursor is on."""
+    def __init__(self, ch, h, btn, up_m, mk, held):
+        self.ch, self.h, self.btn, self.up_m, self.mk, self.held = ch, h, btn, up_m, mk, held
+        self.posted, self.end, self.ole, self.watched, self.released = 2, None, False, False, False
+
+    def let_go(self, patience=5.0):
+        """-> False when the app is too busy: the button is still down."""
+        if self.released:
+            return True
+        ch, out = self.ch, _outside(self.ch, self.h)
+        if not _drain(ch, self.posted, patience):
+            return False
+        if self.end is None and not _ole_drag(ch):  # stopped. This move can be the one that starts Windows' own drag
+            _u32.PostMessageW(ch, 0x0200, self.mk, out)
+            if not _drain(ch, 1, patience):
+                return False
+        if _ole_drag(ch):
+            self.ole = True
+        if self.ole:
+            self.end = None
+            if not _cancel_ole(ch):
+                return False
+        _u32.PostMessageW(ch, self.up_m, 0, out if self.end is None else self.end)
+        self.released = True
+        _posted(ch, self.posted)
+        _drain(ch, 1, patience)  # with the button still held for the app, until it has seen the release
+        return True
+
+    def finish(self):
+        """-> False when the app is stuck: a thread goes on with it."""
+        if not self.watched and self.let_go():
+            return True
+        self.watch()
+        return False
+
+    def watch(self):
+        """The app is stuck with the button down: a thread holds it there until the app is back, and then ends the drag
+        outside. Whoever asked for the drag does not wait for it."""
+        if self.watched:
+            return
+        self.watched, self.end, ready = True, None, threading.Event()
+        self.held[0] = False  # whoever started the drag leaves the button as it is
+
+        def run():
+            with _button_held(self.ch, self.btn):
+                ready.set()
+                try:
+                    end = time.monotonic() + 600
+                    while _u32.IsWindow(self.ch) and time.monotonic() < end and not self.let_go(30.0):
+                        time.sleep(0.2)
+                except Exception:
+                    pass
+        threading.Thread(target=run, daemon=True, name="winhands-drag").start()
+        ready.wait(2.0)
+
+
 def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     """Drag along `path` using the agent's virtual cursor (WM_LBUTTONDOWN + WM_MOUSEMOVE(MK_LBUTTON) + WM_LBUTTONUP).
     One that is stopped half-way ends outside the window: nothing is dropped, nor is what was held clicked.
@@ -941,39 +1004,26 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     if h:
         _page_focus(h)
     ch = _child_target(h, x0, y0) if h else None
-    if ch and not _drain(ch, 0, 3.0):  # its messages would be taken late, with the button no longer held
-        raise InputNotDelivered("the window is too busy: the drag was not started")
-    down_m, up_m, _, mk = VBTN[btn]
-    vmove(x0, y0, hwnd=h)
-    notify_click(x0, y0, btn)
     if not ch:
+        vmove(x0, y0, hwnd=h)
+        notify_click(x0, y0, btn)
         for px, py in pts[1:]:
             notify_move(px, py)
         return
-    with _button_held(ch, btn):
-        _vdrag_held(ch, h, pts, down_m, up_m, mk, duration)
+    with _ui_turn(h):
+        if _ole_drag(ch):  # all the windows of a browser share a thread: it can be the user's, in another one
+            raise InputNotDelivered("another drag and drop is going on in this app: this one was not started")
+        if not _drain(ch, 0, 3.0):  # its messages would be taken late, with the button no longer held
+            raise InputNotDelivered("the window is too busy: the drag was not started")
+        vmove(x0, y0, hwnd=h)
+        notify_click(x0, y0, btn)
+        with _button_held(ch, btn) as held:
+            _vdrag_held(ch, h, pts, btn, duration, held)
 
 
-def _vdrag_held(ch, h, pts, down_m, up_m, mk, duration):
-    posted, end, ole, late = 2, None, False, False
-
-    def let_go():
-        nonlocal end, ole, late
-        stopped = end is None
-        out = _outside(ch, h)
-        late = not _drain(ch, posted)
-        ole = ole or _ole_drag(ch)
-        if stopped and not ole:  # this move can be the one that starts Windows' own drag
-            _u32.PostMessageW(ch, 0x0200, mk, out)
-            late = not _drain(ch, 1) or late
-            ole = _ole_drag(ch)
-        if ole:
-            late = not _cancel_ole(ch) or late
-            end = None
-        _u32.PostMessageW(ch, up_m, 0, out if end is None else end)
-        _posted(ch, posted)
-        late = not _drain(ch, 1) or late
-
+def _vdrag_held(ch, h, pts, btn, duration, held):
+    down_m, up_m, _, mk = VBTN[btn]
+    drag_, free = _Drag(ch, h, btn, up_m, mk, held), False
     try:
         _posted(ch, 1)  # the move before
         _press(ch, down_m, mk, _client_lp(ch, *pts[0]))
@@ -982,30 +1032,30 @@ def _vdrag_held(ch, h, pts, down_m, up_m, mk, duration):
             if check:
                 check()
             if _ole_drag(ch):
-                ole = True
+                drag_.ole = True
                 break
             last_v_hwnd[0] = h or 0
             notify_move(px, py)
             _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
-            posted += 1
+            drag_.posted += 1
             if dt:
                 sleep(dt)
         else:
-            end = _client_lp(ch, *pts[-1])
+            drag_.end = _client_lp(ch, *pts[-1])
     finally:
         try:
-            let_go()
+            free = drag_.finish()
         except BaseException:  # a stop also arrives by itself, at any point (server._interrupt): do it all again
-            let_go()
+            free = drag_.finish()
             raise
-    if ole:
+    if not free:
+        raise InputNotDelivered("the app stopped answering during the drag: winhands ends it outside the window, without "
+                                "dropping anything, when the app is back. observe() and check before going on")
+    if drag_.ole:
         raise DragNotDone("this app uses Windows' own drag and drop, which follows the user's real mouse and not the "
                           "background one: the drag was cancelled and nothing was dropped. Use what the app offers instead "
                           "(cut and paste, upload(), a menu), or ask the user for the mouse: drag(..., real=True) with "
                           "confirm=True")
-    if late:
-        raise InputNotDelivered("the window got too busy during the drag, which may still end late: observe() and check "
-                                "before going on")
 
 
 def _vk_of(k):
@@ -1163,8 +1213,8 @@ def _vkey_at(h, spec, times, activate=True):
     get_anc = getattr(_u32, "GetAncestor", None)
     is_chr = _class_name(ch).startswith("Chrome_WidgetWin_")
     char = 0 if mod_vks else _char_of(main_k, vk)
-    if set(mod_vks) == {0x11, 0xA2} and 0x41 <= vk <= 0x5A and _plain_edit(_class_name(ch)):
-        char = vk & 0x1F  # a classic Edit does Ctrl+V/C/X/Z/A at this character, not at the key
+    if set(mod_vks) == {0x11, 0xA2} and vk in (0x41, 0x43, 0x56, 0x58, 0x5A) and _plain_edit(_class_name(ch)):
+        char = vk & 0x1F  # a classic Edit does Ctrl+A/C/V/X/Z at this character, not at the key
     if is_chr:
         _flush_posted(ch, repr(spec))
 
@@ -1258,6 +1308,33 @@ def vtext(s, hwnd=None):
 def _one_break(s):
     """Text whose line breaks are all \n: the \r of a Windows one would be typed as an Enter of its own."""
     return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def plain_edit_at(hwnd):
+    """The classic Edit of window hwnd that takes the keys, or 0."""
+    h = _resolve_hwnd_at(hwnd=hwnd)
+    ch = _child_target(h, *(vpos[0] if vpos[0] else (None, None))) if h else 0
+    return ch if ch and _plain_edit(_class_name(ch)) else 0
+
+
+def edit_insert(ch, s, replace=False):
+    """Put text in classic Edit `ch`, in place of what is selected or, with replace, of all it holds. Without the
+    clipboard: a Ctrl+V that a busy app takes late pastes what the user had copied."""
+    if check:
+        check()
+    s, style = _one_break(s), _u32.GetWindowLongW(ch, -16)
+    if style & 0x0800:  # ES_READONLY: the message below would write in it
+        raise InputNotDelivered("the field is read-only: nothing was written")
+    if "\n" in s and not style & 0x0004:  # ES_MULTILINE
+        raise InputNotDelivered("the field takes one line and the text has several: nothing was written")
+    _mark_action()
+    buf = ctypes.create_unicode_buffer(s.replace("\n", "\r\n"))
+    with _ui_turn(ch):
+        if replace and not _u32.SendMessageTimeoutW(ch, 0x00B1, 0, -1, 0x0002, SYNC_WAIT_MS, None):  # EM_SETSEL: all
+            raise InputNotDelivered("the app is too busy: nothing was written")
+        if not _u32.SendMessageTimeoutW(ch, 0x00C2, 1, ctypes.addressof(buf), 0x0002, SYNC_WAIT_MS, None):  # EM_REPLACESEL
+            raise InputNotDelivered(f"the app is too busy: the field did not confirm the text in {SYNC_WAIT_MS / 1000:g} s "
+                                    "and may still take it; observe() and check the field before trying again")
 
 
 def _vtext_at(h, s):
@@ -1467,7 +1544,7 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
     move(*pts[0], real=True)
     sleep(0.03)
     mouse_down(btn)
-    done = False
+    front, done = _foreground(), False
     try:
         dt = duration / max(1, len(pts) - 1)
         for p in pts[1:]:
@@ -1478,14 +1555,25 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
         done = True
     finally:
         try:
-            if not done:  # releasing drops what is held right there, half-way: Escape cancels the drag first
-                key_down("esc")
-                key_up("esc")
-                time.sleep(0.05)
+            if not done:
+                _escape_drag(front)
         except ForegroundBlocked:
             pass  # another window is in front now: that Escape is not for it
         finally:
             mouse_up(btn)
+
+
+def _escape_drag(front):
+    """A real drag is stopped: releasing drops what is held right there, half-way. Escape cancels it first, but only in
+    the window where it started: the user can have gone to another one."""
+    if _foreground() != front:
+        return
+    for vk, name in ((0x11, "ctrl"), (0x12, "alt"), (0x10, "shift")):
+        if _u32.GetAsyncKeyState(vk) & 0x8000:  # Ctrl+Alt+Q stopped it: with them Escape opens the Start menu
+            key_up(name)
+    key_down("esc")
+    key_up("esc")
+    time.sleep(0.05)
 
 
 def release_all():

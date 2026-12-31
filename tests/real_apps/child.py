@@ -33,7 +33,7 @@ def _here():
 
 assert _here() == os.environ["WH_DESKTOP"], _here()              # never on the user's desktop
 
-from winhands import clipboard, inputs, server, uia, winapi  # noqa: E402
+from winhands import clipboard, inputs, server, winapi  # noqa: E402
 
 
 def _no_real_input(*events):
@@ -421,6 +421,14 @@ def busy_paste(ms, where, box="textarea"):
         t = App()
         codes = {f: f"paste('{text}')" for f in ("native", "field", "notes", "rich")}
         busy = Trap(inputs, "vkey", lambda: t.tell(f"busy {ms}", "busy"), lambda spec, *a: spec == "ctrl+v")
+        real = inputs.edit_insert
+
+        def edit_insert(*a, **k):                                 # a classic Edit gets the text without Ctrl+V
+            if busy.armed:
+                busy.armed = False
+                t.tell(f"busy {ms}", "busy")
+            return real(*a, **k)
+        inputs.edit_insert = edit_insert
     else:
         t = Page("Notes", box, False)
         t.open("Notes")

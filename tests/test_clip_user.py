@@ -164,3 +164,52 @@ def test_when_the_page_never_answers_what_the_field_shows_tells_whose_text_it_wa
     d._read_value = lambda r: "el campo"
     d._require_focus = lambda *a: None
     assert d.copy(id=1) == "el campo" and clip.data == kept
+
+
+def test_the_text_stays_on_the_clipboard_until_a_second_ctrl_v_has_passed_too(monkeypatch):
+    """Seen in Chrome: a busy page reads the text for the first Ctrl+V, only late, and the second one found what the user
+    had copied, or nothing, in a field that had been emptied for it."""
+    did, now = [], [100.0]
+    monkeypatch.setattr(uia.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(uia.time, "sleep", lambda s: did.append(("sleep", s)))
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(uia.inputs, "vkey", lambda spec, **kw: did.append(spec))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 42)
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: "prev")
+    monkeypatch.setattr(winhands.clipboard, "_clip_give_back", lambda *a: did.append("give back"))
+    reads = iter([False, True])
+
+    class Offer:
+        def __init__(self):
+            self.read = next(reads)
+
+        def wait(self, timeout):
+            now[0] += timeout
+            return self.read
+    monkeypatch.setattr(winhands.clipboard, "_clip_offer", lambda text, target_pid=0: Offer())
+    d = object.__new__(uia.Desk)
+    d.stop = lambda: None
+    d.lock_window = lambda h: None
+    d._reset_wake = lambda h=None: None
+    d._clear_field = lambda *a: did.append("clear")
+    d.paste("formula()", hwnd=9, replace=True)
+    assert [x for x in did if isinstance(x, str)] == ["clear", "ctrl+v", "clear", "ctrl+v", "give back"]
+    last = len(did) - 1 - did[::-1].index("ctrl+v")
+    assert sum(x[1] for x in did[last:] if isinstance(x, tuple)) >= 1
+
+
+def test_paste_into_a_classic_edit_does_not_use_the_clipboard(monkeypatch):
+    """Its Ctrl+V can be taken late, when the user's clipboard is back: it pasted what the user had copied."""
+    got = []
+    monkeypatch.setattr(uia.inputs, "virtual", True)
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Notepad")
+    monkeypatch.setattr(uia.inputs, "plain_edit_at", lambda h: 77)
+    monkeypatch.setattr(uia.inputs, "edit_insert", lambda *a: got.append(a))
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", lambda: pytest.fail("the clipboard was used"))
+    d = object.__new__(uia.Desk)
+    d.stop = lambda: None
+    d.lock_window = lambda h: None
+    d._reset_wake = lambda h=None: None
+    d.paste("a\nb", hwnd=9, replace=True)
+    assert got == [(77, "a\nb", True)]

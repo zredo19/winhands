@@ -831,3 +831,24 @@ def test_a_ctrl_letter_reaches_a_classic_edit_as_its_control_character(monkeypat
             monkeypatch.setattr(inputs, "_class_name", lambda h: cls)
             inputs._vkey_at(42, spec, 1)
             assert [w for m, w in sent if m == 0x0102] == want, (cls, spec)
+
+
+def test_a_shortcut_that_is_no_editing_one_leaves_the_text_of_a_classic_edit_alone(monkeypatch):
+    """The control characters of h, i, j and m are Backspace, Tab, line feed and Enter."""
+    for letter in "BHIJM":
+        sent = []
+
+        class Fake:
+            def __getattr__(self, name):
+                return lambda *a: 0 if name == "GetForegroundWindow" else 1
+
+            def SendMessageTimeoutW(self, h, msg, *a):
+                sent.append(msg)
+                return 1
+        monkeypatch.setattr(inputs, "_u32", Fake())
+        monkeypatch.setattr(inputs, "_vk_of", lambda k: (ord(letter), 0x23))
+        monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+        monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+        monkeypatch.setattr(inputs, "_class_name", lambda h: "Edit")
+        inputs._vkey_at(42, f"ctrl+{letter.lower()}", 1)
+        assert sent and 0x0102 not in sent, letter

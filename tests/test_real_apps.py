@@ -113,7 +113,7 @@ def test_text_reaches_a_busy_page_once(tmp_path, box, when, ms):
         assert not r["error"] or "look before you write it again" in r["error"], (name, r)
 
 
-@pytest.mark.parametrize("ms", [1, 3000])
+@pytest.mark.parametrize("ms", [1, 3000, 5000])
 def test_paste_reaches_a_busy_desktop_app_once(tmp_path, app, ms):
     for name, r in host.run("busy_paste", tmp_path, app, ms=ms, where="app", own_clipboard=True).items():
         assert r == {"error": "", "text": PASTED, "clipboard": MINE}, name
