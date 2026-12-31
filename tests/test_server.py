@@ -1,6 +1,7 @@
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import winhands
 from winhands import server
 
 
@@ -587,8 +588,9 @@ def test_submit_run_timeout_cleans_up_without_escaping_and_serializes_concurrent
         monkeypatch.setattr(server.HOOKS, "stop", lambda: None)
         monkeypatch.setattr(server.inputs, "release_all", lambda: None)
 
-        res1 = server._submit(server._exec, "spin()", False, timeout=0.08)
+        res1 = server._submit(server._exec, "x = 1\nspin()", False, timeout=0.08)
         assert isinstance(res1, list) and "RunTimeout" in res1[0] and "(aborted)" in res1[0]
+        assert "stopped at line 2: spin()" in res1[0]
         assert after_calls == []
         assert unlocked == [False]
         assert server.state["timed_out"] is False and server.state["busy"] is False
@@ -634,6 +636,36 @@ def test_submit_run_timeout_cleans_up_without_escaping_and_serializes_concurrent
         server._busy_done.set()
 
 
+def test_a_run_stuck_past_its_timeout_says_at_which_line(monkeypatch):
+    import threading
+    from concurrent.futures import TimeoutError as FutTimeout
+    from types import SimpleNamespace
+    code = "a = 1\nready.set()\nstuck.wait(10)\nb = 2"
+    ready, stuck = threading.Event(), threading.Event()
+    worker = threading.Thread(target=lambda: exec(compile(code, "<run>", "exec"), {"ready": ready, "stuck": stuck}))
+    worker.start()
+    assert ready.wait(5)
+
+    def never(timeout=None):
+        raise FutTimeout()
+    monkeypatch.setattr(server, "state", {**server.state, "busy": False, "tid": worker.ident, "code": code})
+    monkeypatch.setattr(server, "_interrupt", lambda exc: None)
+    monkeypatch.setattr(server.EXEC, "submit", lambda fn: SimpleNamespace(result=never))
+    try:
+        for _ in range(100):  # the thread may still be on its way from line 2 to line 3
+            if "line 3" in server._stuck_at():
+                break
+            server.time.sleep(0.01)
+        res = server._submit(server._exec, code, False, timeout=1)
+        other = server._submit(lambda: "ok", timeout=1) if server.state.update(busy=False) is None else None
+    finally:
+        stuck.set()
+        worker.join()
+        server._busy_done.set()
+    assert "retry in a moment" in res[0] and "stopped at line 3: stuck.wait(10)" in res[0]
+    assert "stopped at" not in other[0]  # an observe() has no lines
+
+
 def test_quiet_observe_and_its_return_value_are_never_cut():
     said = []
 
@@ -658,7 +690,7 @@ def test_type_used_for_its_result_is_pythons_own():
 def test_no_separate_browser_unless_the_user_asked(monkeypatch):
     from types import SimpleNamespace
     import pytest
-    from winhands.uia import GuardBlocked
+    from winhands.common import GuardBlocked
     made = []
     monkeypatch.setitem(server.state, "cdp", None)
     monkeypatch.setattr(server, "_get_cdp", lambda create=False: made.append(create) or SimpleNamespace(
@@ -738,7 +770,7 @@ def test_an_idle_browser_object_does_not_allow_starting_one_unasked(monkeypatch)
     c = SimpleNamespace(active=None, running=lambda: False, browser=lambda *a: "started", **dict.fromkeys(
         ("tabs", "tab", "new_tab", "close_tab", "navigate", "reload", "back", "forward", "js", "hover", "dialog")))
     monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         server._namespace(d, c)["browser"]("https://x")
     c.running = lambda: True
     assert server._namespace(d, c)["browser"]("https://x") == "started"
@@ -753,7 +785,7 @@ def test_new_tab_never_starts_a_browser_unasked_even_with_an_idle_browser_object
     c = SimpleNamespace(active=None, running=lambda: False, new_tab=lambda *a: "started")
     monkeypatch.setattr(server.memory, "load_skills", lambda ns: [])
     ns = server._namespace(d, c)
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         ns["new_tab"]("https://x")
     d.confirmed = True
     assert ns["new_tab"]("https://x") == "started"

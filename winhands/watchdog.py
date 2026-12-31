@@ -147,7 +147,7 @@ def main(pid):
         pass  # the windows below matter more
     k.WaitForSingleObject(h, 0xFFFFFFFF)  # INFINITE
     k.CloseHandle(h)
-    from winhands.uia import recover_ghosts  # heavy import only once there is work
+    from winhands.parking import recover_ghosts  # heavy import only once there is work
     recover_ghosts()
 
 

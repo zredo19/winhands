@@ -36,7 +36,7 @@ def single_instance():
 
 def foreground():
     """(title, exe) of the window the user was using when they called Exo (context for "this window")."""
-    from ..uia import _exe, _pid, _title
+    from ..winapi import _exe, _pid, _title
     h = _u32.GetForegroundWindow()
     return (_title(h), _exe(_pid(h))) if h else ("", "")
 

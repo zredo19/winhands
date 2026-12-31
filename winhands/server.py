@@ -13,8 +13,13 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 
 from . import inputs, memory, vision
 from .tabwatch import TabWatch
-from .uia import (BROWSERS, INTERACTIVE, ROLE_NAMES, Desk, FocusGuard, GuardBlocked, _class_name, _exe as _exe_name, _pid,
-                  _popup_owner, _title, free_children, is_gone, presses_enter, recover_ghosts, risky)
+from .browser import BROWSERS
+from .common import GuardBlocked, ROLE_NAMES, presses_enter
+from .focus import FocusGuard
+from .parking import free_children, recover_ghosts
+from .tree import INTERACTIVE, is_gone, risky
+from .uia import Desk
+from .winapi import _class_name, _exe as _exe_name, _pid, _popup_owner, _title
 
 GHOST_IDLE = float(os.environ.get("WINHANDS_GHOST_IDLE", "30"))   # s parked windows wait between steps
 LINGER = float(os.environ.get("WINHANDS_LINGER", "90"))           # s overlay stays in "thinking" between steps
@@ -914,7 +919,7 @@ def _namespace(d, c=None):
 
 
 def _exe_of(d):
-    from .uia import _exe
+    from .winapi import _exe
     return _exe(d.resolve().ProcessId)
 
 
@@ -1164,7 +1169,20 @@ def _wants_screen(tree):
     return False
 
 
+def _line_of(frames):
+    """" stopped at line 3: click(4)" from the frames of a run, outermost first: what the agent needs to go on from there."""
+    n = next((no for f, no in frames if f.f_code.co_filename == "<run>"), 0)
+    lines = state.get("code", "").splitlines()
+    return f" stopped at line {n}: {lines[n - 1].strip()[:160]}" if 0 < n <= len(lines) else ""
+
+
+def _stuck_at():
+    frame = sys._current_frames().get(state["tid"])
+    return _line_of(reversed(list(traceback.walk_stack(frame)))) if frame else ""
+
+
 def _exec(code, confirm):
+    state["code"] = code
     _overlay_warm()
     d, c = state["desk"], state.get("cdp")
     first = state["ns"] is None
@@ -1220,6 +1238,8 @@ def _exec(code, confirm):
         inputs.release_all()
         tb = traceback.format_exception(type(e), e, e.__traceback__)
         err = "ERROR: " + "".join(tb[-2:]).strip()
+        if isinstance(e, RunTimeout):
+            err += _line_of(traceback.walk_tb(e.__traceback__))
         if is_gone(e):
             err += "\n(this means that the window or element was closed: observe() or windows() again)"
         if isinstance(e, UserInterrupt) or state["user"]:
@@ -1359,7 +1379,8 @@ def _submit(fn, *a, timeout=60):
         except (Killed, UserInterrupt) as e:
             return [f"ERROR: {type(e).__name__}: {e}"]
         except FutTimeout:
-            return [f"ERROR: run timed out after {timeout}s (aborting in background; retry in a moment)"]
+            at = _stuck_at() if fn is _exec else ""
+            return [f"ERROR: run timed out after {timeout}s{at} (aborting in background; retry in a moment)"]
 
 
 # ---------- tools ----------

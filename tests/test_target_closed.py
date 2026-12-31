@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import winhands
 from winhands import inputs, uia
 
 GONE, USER, OWNER = 5, 77, 6
@@ -19,12 +20,12 @@ def desk(monkeypatch):
     d.front = SimpleNamespace(NativeWindowHandle=USER, Name="w", ProcessId=1)
     d._reset_wake = d._browser_key = lambda *a: sent.append(a) and False
     u = SimpleNamespace(IsWindow=lambda h: h in (USER, OWNER), GetForegroundWindow=lambda: USER)
-    monkeypatch.setattr(uia, "_u32", u)
+    monkeypatch.setattr(winhands.winapi, "_u32", u)
     monkeypatch.setattr(inputs, "_u32", u)
     monkeypatch.setattr(inputs, "virtual", True)
     monkeypatch.setattr(inputs, "vkey", lambda *a, **k: sent.append(k))
     monkeypatch.setattr(inputs, "vtext", lambda *a, **k: sent.append(k))
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Notepad")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Notepad")
     return d, sent
 
 
@@ -73,8 +74,8 @@ def _page(d, monkeypatch, new=()):
     d._snap = lambda w: (None, [{"id": w.NativeWindowHandle, "role": "edit", "name": "Note", "value": "", "focused": False}])
     d._wins = lambda: {h: SimpleNamespace(NativeWindowHandle=h) for h in (USER, *new)}
     d._claimed = lambda h: False
-    monkeypatch.setattr(uia, "_exe", lambda pid: "app.exe")
-    monkeypatch.setattr(uia, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "app.exe")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
 
 
 @pytest.mark.parametrize("act", [lambda d: d.type("abc", name="Note"), lambda d: d.paste("abc", name="Note"),
@@ -100,7 +101,7 @@ def test_a_window_opened_by_the_action_that_closed_the_target_is_still_found(des
 def test_a_new_browser_window_is_not_taken_for_the_closed_one(desk, monkeypatch):
     d, _ = desk
     _page(d, monkeypatch, new=(88,))
-    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
     with pytest.raises(inputs.TargetClosed):
         d.find(name="Note")
 
@@ -144,7 +145,7 @@ def _real_resolve(d, monkeypatch):
     d._guard = d.ensure_ghost = lambda *a: None
     d.auto = SimpleNamespace(ControlFromHandle=lambda h: SimpleNamespace(NativeWindowHandle=h, Name="w", ProcessId=1),
                              GetForegroundControl=lambda: SimpleNamespace(GetTopLevelControl=lambda: d.front))
-    uia._u32.IsWindowEnabled = lambda h: True
+    winhands.winapi._u32.IsWindowEnabled = lambda h: True
     d._dialog_owners = {GONE: OWNER}
 
 
@@ -182,13 +183,13 @@ def test_the_front_window_is_shown_but_never_becomes_the_target(desk, monkeypatc
     d.check_ghosts = lambda: None
     tree = {"rect": (0, 0, 9, 9)}
     d._snap = lambda w: ([tree], [])
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: [USER, 88])
-    monkeypatch.setattr(uia, "_title", lambda h: "w")
-    monkeypatch.setattr(uia, "_pid", lambda h: 1)
-    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")   # 88: one more browser window, maybe the user's
-    monkeypatch.setattr(uia, "canvas_like", lambda *a: False)
-    monkeypatch.setattr(uia, "render", lambda *a: "")
-    monkeypatch.setattr(uia, "trim_browser_chrome", lambda t: t)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [USER, 88])
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "w")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")   # 88: one more browser window, maybe the user's
+    monkeypatch.setattr(winhands.desk_tree, "canvas_like", lambda *a: False)
+    monkeypatch.setattr(winhands.desk_tree, "render", lambda *a: "")
+    monkeypatch.setattr(winhands.desk_tree, "trim_browser_chrome", lambda t: t)
     d._claimed = lambda h: False
     assert f"hwnd={USER}" in d._after_action()
     for act in (lambda: d.key("ctrl+s"), lambda: d.type("abc"), lambda: d.focus()):

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import pytest
+import winhands
 from winhands import inputs, server, uia, vision
 
 from test_cdp import _clickable_desk, _desk as _tab_desk, _keys_sent, _node as _tab_node, _typing_desk
@@ -66,8 +67,8 @@ def desk(monkeypatch):
     d.resolve = lambda target=None: win
     d._top_of = lambda rec: win
     d._target_there = lambda: None
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Edit")
-    monkeypatch.setattr(uia, "_exe", lambda pid: "app.exe")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Edit")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "app.exe")
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     monkeypatch.setattr(inputs, "virtual", True)
     monkeypatch.setattr(inputs, "_child_target", lambda *a, **k: H)
@@ -279,7 +280,7 @@ def test_a_stopped_html5_drag_is_cancelled():
 
 def test_action_asks_like_click_does(desk):
     for what in ("invoke", "toggle", "select"):
-        with pytest.raises(uia.GuardBlocked):
+        with pytest.raises(winhands.common.GuardBlocked):
             desk.action(1, what)
     assert desk.did == []
     desk.action(3, "invoke")
@@ -289,8 +290,8 @@ def test_action_asks_like_click_does(desk):
 
 
 def test_action_that_clicks_in_a_browser_asks_too(desk, monkeypatch):
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    with pytest.raises(uia.GuardBlocked):
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    with pytest.raises(winhands.common.GuardBlocked):
         desk.action(1, "expand")
     assert desk.did == []
 
@@ -302,7 +303,7 @@ def test_click_text_asks_before_a_risky_word(desk, monkeypatch):
     monkeypatch.setattr(inputs, "click_at", lambda *a, **k: desk.did.append(a[0]))
     ns = _ns(monkeypatch, desk)
     for text in ("Eliminar", "Elimin", "account"):               # the whole label counts, not only the words given
-        with pytest.raises(uia.GuardBlocked):
+        with pytest.raises(winhands.common.GuardBlocked):
             ns["click_text"](text)
     assert desk.did == []
     ns["click_text"]("Cancelar")                                 # the button beside it is another label
@@ -313,17 +314,17 @@ def test_click_text_asks_before_a_risky_word(desk, monkeypatch):
 
 def _chat(desk, monkeypatch):
     desk.win.Name = "Telegram"
-    monkeypatch.setattr(uia, "_exe", lambda pid: "Telegram.exe")
-    monkeypatch.setattr(uia, "_title", lambda h: "Telegram")
-    monkeypatch.setattr(uia, "_pid", lambda h: 1)
-    monkeypatch.setattr(uia, "_root_owner", lambda h: h, raising=False)
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "Telegram.exe")
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Telegram")
+    monkeypatch.setattr(winhands.winapi, "_pid", lambda h: 1)
+    monkeypatch.setattr(winhands.winapi, "_root_owner", lambda h: h, raising=False)
 
 
 def test_a_line_break_in_a_chat_app_asks_like_enter(desk, monkeypatch):
     _chat(desk, monkeypatch)
     desk.recs[2]["settable"] = False
     for kw in ({}, {"id": 2}):
-        with pytest.raises(uia.GuardBlocked):
+        with pytest.raises(winhands.common.GuardBlocked):
             desk.type("hola\n", **kw)
     assert not [x for x in desk.did if x[0] == "text"]
     desk.type("hola")
@@ -339,7 +340,7 @@ def test_a_lone_carriage_return_does_not_send_a_chat_message(desk, monkeypatch):
     """Chromium apps get short text key by key: a \\r in it became an Enter that nobody asked about."""
     assert uia.Desk._needs_paste("hola\rmundo")
     _chat(desk, monkeypatch)
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
     desk._is_drop_down = lambda rec: False
     desk._require_focus = lambda *a, **k: None
     desk._write_checked = lambda rec, h, value, write: write()
@@ -349,32 +350,32 @@ def test_a_lone_carriage_return_does_not_send_a_chat_message(desk, monkeypatch):
 
 
 def test_enter_given_as_a_character_asks_too(desk, monkeypatch):
-    assert uia.presses_enter("\r") and uia.presses_enter("ctrl+\n") and not uia.presses_enter("ctrl+")
+    assert winhands.common.presses_enter("\r") and winhands.common.presses_enter("ctrl+\n") and not winhands.common.presses_enter("ctrl+")
 
 
 def test_the_guard_looks_at_the_window_that_gets_the_key(desk, monkeypatch):
     """A closed window's handle is ignored: the key goes to the target instead."""
     _chat(desk, monkeypatch)
     monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda x=None, y=None, hwnd=None: H)
-    monkeypatch.setattr(uia, "_title", lambda h: "Telegram" if h == H else "")
-    monkeypatch.setattr(uia, "_exe", lambda pid: "")
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: "Telegram" if h == H else "")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "")
     monkeypatch.setattr(inputs, "vkey", lambda spec, times=1, hwnd=None, activate=True: None)
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         _ns(monkeypatch, desk)["vkey"]("enter", hwnd=99999)
 
 
 def test_enter_with_spaces_in_the_shortcut_asks_too(desk, monkeypatch):
     _chat(desk, monkeypatch)
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         desk.key("ctrl + enter")
     c, _ = _tab_desk({}, [], title="WhatsApp Web", url="https://web.whatsapp.com")
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         c.key("ctrl + enter")
 
 
 def test_a_line_break_typed_key_by_key_in_a_browser_chat_asks(desk):
     c, _ = _tab_desk({}, [], title="WhatsApp Web", url="https://web.whatsapp.com")
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         c.type("hola\n", keys=True)
     assert _keys_sent(c) == []
 
@@ -391,10 +392,10 @@ def test_every_helper_that_presses_enter_asks_in_a_chat_app(desk, monkeypatch, c
     monkeypatch.setattr(inputs, "_resolve_hwnd_at", lambda *a, **k: H)
     monkeypatch.setattr(inputs, "_foreground", lambda: H)
     ns = _ns(monkeypatch, desk)
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         ns[call[0]](*call[1:])
     assert sent == []
-    with pytest.raises(uia.GuardBlocked):
+    with pytest.raises(winhands.common.GuardBlocked):
         ns["press"](spec="enter")                                # by its name too
     ns["press"]("a")
     ns["vtext"]("hola")
@@ -406,11 +407,11 @@ def test_every_helper_that_presses_enter_asks_in_a_chat_app(desk, monkeypatch, c
 def test_app_asks_before_it_hands_commands_to_a_shell(desk, monkeypatch):
     ran = []
     desk._spawn = lambda cmd, show=None, **k: ran.append(cmd)
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: [])
-    monkeypatch.setattr(uia, "_user_window", lambda h: False)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: False)
     for cmd in (r"cmd /c del /q C:\x\*.docx", "powershell -c ls", '"C:\\Windows\\System32\\cmd.exe" /c dir', "PWSH.exe -c 1",
                 "mshta http://x.test/a.hta"):
-        with pytest.raises(uia.GuardBlocked, match="confirm=True"):
+        with pytest.raises(winhands.common.GuardBlocked, match="confirm=True"):
             desk.app(cmd, timeout=0)
     assert ran == []
     for cmd in ("notepad.exe a.txt", "powershell"):              # a console with nothing to run is just a window
@@ -448,11 +449,11 @@ def test_a_script_on_the_path_runs_but_not_with_shell_syntax(monkeypatch, tmp_pa
     opened = []
     monkeypatch.setitem(sys.modules, "win32com", None)
     monkeypatch.setitem(sys.modules, "win32com.client", None)
-    monkeypatch.setattr(uia.shutil, "which", lambda x: str(tool) if x == "mytool" else None)
+    monkeypatch.setattr(winhands.desk_apps.shutil, "which", lambda x: str(tool) if x == "mytool" else None)
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, shell=False, **k: opened.append((cmd, shell)))
     uia.Desk._spawn("mytool .")
     assert opened == [(f'"{tool}" .', False)]
-    with pytest.raises(uia.GuardBlocked):                        # cmd.exe reads the arguments of a .cmd file
+    with pytest.raises(winhands.common.GuardBlocked):                        # cmd.exe reads the arguments of a .cmd file
         uia.Desk._spawn("mytool . & del a.txt")
     assert len(opened) == 1
 
@@ -466,7 +467,7 @@ def test_a_script_with_shell_syntax_is_refused_before_windows_gets_the_line(monk
     monkeypatch.setitem(sys.modules, "win32com", SimpleNamespace(client=wmi))
     monkeypatch.setitem(sys.modules, "win32com.client", wmi)
     for line in (f'"{tool}" . & del a.txt', f"{tool} . & del a.txt"):
-        with pytest.raises(uia.GuardBlocked):
+        with pytest.raises(winhands.common.GuardBlocked):
             uia.Desk._spawn(line)
     assert asked == []
 
@@ -478,10 +479,10 @@ def test_a_shell_in_a_folder_with_spaces_asks_too(desk, tmp_path):
     (folder / "app.exe").write_bytes(b"")
     desk._spawn = lambda *a, **k: pytest.fail("it was launched")
     for line in (f"{folder}\\pwsh.exe -c 1", f"{folder}\\pwsh -c 1"):
-        with pytest.raises(uia.GuardBlocked):
+        with pytest.raises(winhands.common.GuardBlocked):
             desk.app(line, timeout=0)
-    assert uia.split_program(f"{folder}\\app.exe  C:\\cmd x") == (f"{folder}\\app.exe", "C:\\cmd x")
-    assert not uia.runs_commands(f"{folder}\\app.exe C:\\cmd x")
+    assert winhands.common.split_program(f"{folder}\\app.exe  C:\\cmd x") == (f"{folder}\\app.exe", "C:\\cmd x")
+    assert not winhands.common.runs_commands(f"{folder}\\app.exe C:\\cmd x")
 
 
 def test_a_program_that_needs_an_admin_still_asks_the_user(monkeypatch, tmp_path):
@@ -499,7 +500,7 @@ def test_a_program_that_needs_an_admin_still_asks_the_user(monkeypatch, tmp_path
     monkeypatch.setitem(sys.modules, "win32com", None)
     monkeypatch.setitem(sys.modules, "win32com.client", None)
     monkeypatch.setattr(subprocess, "Popen", popen)
-    monkeypatch.setattr(uia.os, "startfile", lambda *a: asked.append(a), raising=False)
+    monkeypatch.setattr(winhands.desk_apps.os, "startfile", lambda *a: asked.append(a), raising=False)
     uia.Desk._spawn(f'"{tool}"')
     assert ran == [(f'"{tool}"', True)]
     uia.Desk._spawn(f'"{tool}" /quiet')
@@ -515,7 +516,7 @@ def test_a_document_with_arguments_opens_with_its_program(monkeypatch, tmp_path)
     monkeypatch.setitem(sys.modules, "win32com", None)
     monkeypatch.setitem(sys.modules, "win32com.client", None)
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, shell=False, **k: ran.append((cmd, shell)))
-    monkeypatch.setattr(uia.os, "startfile", lambda *a: opened.append(a), raising=False)
+    monkeypatch.setattr(winhands.desk_apps.os, "startfile", lambda *a: opened.append(a), raising=False)
     uia.Desk._spawn(f"{script} --today & more", show=4)
     assert opened == [(str(script), "open", "--today & more", "", 4)] and ran == []   # no shell reads the &
     uia.Desk._spawn(f"{tool} --today")
@@ -529,14 +530,14 @@ def test_app_reads_the_variables_of_a_path(desk, monkeypatch, tmp_path):
     ran = []
     monkeypatch.setenv("WINHANDS_T", str(tmp_path))
     monkeypatch.setenv("WINHANDS_SH", r"C:\Windows\System32\cmd.exe")
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: [])
-    monkeypatch.setattr(uia, "_user_window", lambda h: False)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: False)
     desk._spawn = lambda cmd, show=None, **k: ran.append(cmd)
     for cmd in (r"%WINHANDS_T%\my app\tool.exe", r"%winhands_t%\my app\tool.exe -y", r"%WINHANDS_NOT_SET%\a.exe"):
         with pytest.raises(TimeoutError):
             desk.app(cmd, timeout=0)
     assert ran == [f'"{tool}"', f"{tool} -y", r"%WINHANDS_NOT_SET%\a.exe"]
-    with pytest.raises(uia.GuardBlocked):                        # a shell by another name
+    with pytest.raises(winhands.common.GuardBlocked):                        # a shell by another name
         desk.app("%WINHANDS_SH% /c dir", timeout=0)
     desk.confirmed = True
     with pytest.raises(TimeoutError):
@@ -546,9 +547,9 @@ def test_app_reads_the_variables_of_a_path(desk, monkeypatch, tmp_path):
 
 def test_app_opens_addresses_with_slashes(desk, monkeypatch):
     opened = []
-    monkeypatch.setattr(uia.os, "startfile", opened.append, raising=False)
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: [])
-    monkeypatch.setattr(uia, "_user_window", lambda h: False)
+    monkeypatch.setattr(winhands.desk_apps.os, "startfile", opened.append, raising=False)
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(winhands.parking, "_user_window", lambda h: False)
     desk._spawn = lambda cmd, show=None, **k: opened.append(("spawn", cmd))
     for cmd in ("steam://rungameid/440", "ms-settings:display", r"C:\x\a.exe"):
         with pytest.raises(TimeoutError):
@@ -572,11 +573,11 @@ def _screen_of(monkeypatch, windows):
         def GetAncestor(self, h, kind): return h
         def WindowFromPoint(self, p):
             return next((h for h, (_, r) in by.items() if r[0] <= p.x < r[2] and r[1] <= p.y < r[3]), 0)
-    monkeypatch.setattr(uia, "_u32", U())
-    monkeypatch.setattr(uia, "_dwm", SimpleNamespace())
-    monkeypatch.setattr(uia, "_top_hwnds", lambda: list(by))
-    monkeypatch.setattr(uia, "_title", lambda h: by[h][0])
-    monkeypatch.setattr(uia, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
+    monkeypatch.setattr(winhands.winapi, "_u32", U())
+    monkeypatch.setattr(winhands.winapi, "_dwm", SimpleNamespace())
+    monkeypatch.setattr(winhands.winapi, "_top_hwnds", lambda: list(by))
+    monkeypatch.setattr(winhands.winapi, "_title", lambda h: by[h][0])
+    monkeypatch.setattr(winhands.winapi, "_virtual_bounds", lambda: (0, 0, 1920, 1080))
 
 
 def test_a_region_that_shows_a_denied_window_is_refused(desk, monkeypatch):
@@ -610,7 +611,7 @@ def test_a_window_that_lets_see_through_hides_nothing(desk, monkeypatch, ex):
     desk.deny = ["keepass"]
     _screen_of(monkeypatch, [(6, "Overlay", (0, 0, 1920, 1080)), (5, "Base - KeePass", (100, 100, 500, 500))])
     desk.deny_region()
-    monkeypatch.setattr(uia._u32, "GetWindowLongW", lambda h, i: ex if (h, i) == (6, -20) else 0, raising=False)
+    monkeypatch.setattr(winhands.winapi._u32, "GetWindowLongW", lambda h, i: ex if (h, i) == (6, -20) else 0, raising=False)
     with pytest.raises(PermissionError):
         desk.deny_region()
 
@@ -643,9 +644,9 @@ def test_the_invisible_border_of_a_maximized_window_does_not_count(desk, monkeyp
     """GetWindowRect of a maximized window reaches 8 px into the next monitor, where nothing of it is seen."""
     desk.deny = ["keepass"]
     _screen_of(monkeypatch, [(5, "Base - KeePass", (0, 0, 1920, 1040)), (6, "Escritorio", (0, 0, 3840, 1080))])
-    real = uia._u32.GetWindowRect
-    monkeypatch.setattr(uia, "_frame_rect", lambda h, r: real(h, ctypes.byref(r)))
-    monkeypatch.setattr(uia._u32, "GetWindowRect", lambda h, p: (real(h, p), setattr(p._obj, "right", 1928))[0], raising=False)
+    real = winhands.winapi._u32.GetWindowRect
+    monkeypatch.setattr(winhands.winapi, "_frame_rect", lambda h, r: real(h, ctypes.byref(r)))
+    monkeypatch.setattr(winhands.winapi._u32, "GetWindowRect", lambda h, p: (real(h, p), setattr(p._obj, "right", 1928))[0], raising=False)
     desk.deny_region((1920, 0, 3840, 1080))
     with pytest.raises(PermissionError):
         desk.deny_region((1900, 0, 3840, 1080))
@@ -741,8 +742,8 @@ def test_nothing_to_look_for_is_an_error_and_not_the_first_element(desk):
 
 
 def _covered_browser(desk, monkeypatch, nodes):
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 999))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 999))
     desk.recs[9] = nodes[0]
     desk.flat = {H: nodes}
     desk._ctl = lambda rec: SimpleNamespace()
@@ -776,7 +777,7 @@ def test_scroll_clicks_only_where_the_element_is_in_view(desk, monkeypatch):
     def frame(h, r):
         r.left, r.top, r.right, r.bottom = 0, 50, 400, 500
         return True
-    monkeypatch.setattr(uia, "_frame_rect", frame)
+    monkeypatch.setattr(winhands.winapi, "_frame_rect", frame)
     desk.scroll(9, "down")
     assert 50 <= desk.did[0][2] < 400
 
@@ -804,7 +805,7 @@ def test_scroll_is_not_refused_for_what_an_inactive_tab_holds(desk, monkeypatch)
     win["children"] = [back, front]
     _covered_browser(desk, monkeypatch, [win, back, link, front, pane])
     desk.recs[9] = pane
-    monkeypatch.setattr(uia, "_active_doc", lambda tree: front)
+    monkeypatch.setattr("winhands.tree._active_doc", lambda tree: front)
     desk.scroll(9, "down")
     assert desk.did == [("click", 200, 240), ("key", "pgdn")]
 
@@ -816,9 +817,9 @@ def test_back_and_reload_are_the_browsers_and_not_the_pages(desk, monkeypatch):
     bar_back = _nd("button", "Back", (10, 40, 30, 60))
     win = _nd("window", "Wizard - Brave", (0, 0, 800, 600))
     win["children"] = [doc, bar_back]
-    monkeypatch.setattr(uia, "_class_name", lambda h: "Chrome_WidgetWin_1")
-    monkeypatch.setattr(uia, "_exe", lambda pid: "brave.exe")
-    monkeypatch.setattr(uia, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 999))
+    monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Chrome_WidgetWin_1")
+    monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: "brave.exe")
+    monkeypatch.setattr(winhands.winapi, "_u32", SimpleNamespace(GetForegroundWindow=lambda: 999))
     desk._tree = lambda w, ghost=False: win
     desk._is_strip_tab = lambda h, y: False
     desk._beside_user = lambda h: False
@@ -880,26 +881,26 @@ class _Clip:
 def test_a_clipboard_too_big_to_keep_is_not_wiped(monkeypatch):
     for mb, fits in ((66, True), (300, False)):
         clip = _Clip(mb << 20)
-        monkeypatch.setattr(uia, "_open_clip", lambda: True)
-        monkeypatch.setattr(uia, "_mu", clip)
-        monkeypatch.setattr(uia, "_mk", SimpleNamespace(GlobalSize=lambda h: clip.size, GlobalLock=lambda h: 1,
+        monkeypatch.setattr(winhands.clipboard, "_open_clip", lambda: True)
+        monkeypatch.setattr(winhands.winapi, "_mu", clip)
+        monkeypatch.setattr(winhands.winapi, "_mk", SimpleNamespace(GlobalSize=lambda h: clip.size, GlobalLock=lambda h: 1,
                                                         GlobalUnlock=lambda h: 1))
         monkeypatch.setattr(uia.ctypes, "string_at", lambda p, n: b"image")
         if fits:
-            assert uia._clip_save() == [(8, b"image")]
+            assert winhands.clipboard._clip_save() == [(8, b"image")]
         else:
             with pytest.raises(RuntimeError, match="clipboard"):
-                uia._clip_save()
+                winhands.clipboard._clip_save()
         assert not clip.emptied
 
 
 def test_a_big_copy_the_user_makes_during_a_paste_is_not_overwritten(monkeypatch):
     def too_big():
-        raise uia.ClipboardTooBig("clipboard")
-    monkeypatch.setattr(uia, "_clip_foreign", lambda ours, h=0: True)
-    monkeypatch.setattr(uia, "_clip_save", too_big)
-    with pytest.raises(uia.ClipboardTooBig, match="check the field") as e:  # the caller stops before it writes again
-        uia._clip_keep([(8, b"before")], {"ours"})
+        raise winhands.clipboard.ClipboardTooBig("clipboard")
+    monkeypatch.setattr(winhands.clipboard, "_clip_foreign", lambda ours, h=0: True)
+    monkeypatch.setattr(winhands.clipboard, "_clip_save", too_big)
+    with pytest.raises(winhands.clipboard.ClipboardTooBig, match="check the field") as e:  # the caller stops before it writes again
+        winhands.clipboard._clip_keep([(8, b"before")], {"ours"})
     assert "nothing was done" not in str(e.value)                # the field can be empty already
 
 

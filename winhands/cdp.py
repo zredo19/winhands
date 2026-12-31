@@ -15,8 +15,10 @@ file uploads. Same snapshot ids, diff and guards (denylist, risky clicks, Enter 
 import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess, time, urllib.parse, urllib.request
 
 from . import vision
-from .uia import (ACTED_LATELY, BLANK_WAIT, EXACT_WAIT, OPEN_WAIT, SHOW_UP, is_exact, is_loose, loose_hits, same_element, similar_nodes, GuardBlocked, INTERACTIVE, NON_RISKY_CLICK_ROLES, Registry, StaleTarget, _clip, collapse_lists,
-                  all_nodes, diff, flatten, is_chat, node_line, presses_enter, render, risky)
+from .common import (ACTED_LATELY, BLANK_WAIT, EXACT_WAIT, GuardBlocked, NON_RISKY_CLICK_ROLES, OPEN_WAIT, SHOW_UP,
+                     StaleTarget, presses_enter)
+from .tree import (INTERACTIVE, Registry, _clip, all_nodes, collapse_lists, diff, flatten, is_chat, is_exact, is_loose,
+                   loose_hits, node_line, render, risky, same_element, similar_nodes)
 
 KINDS = ("brave", "chrome", "edge")
 BROWSER_EXES = {
