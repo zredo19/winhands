@@ -808,3 +808,26 @@ def test_a_plain_key_for_a_win32_app_goes_through_its_message_loop_while_the_use
     inputs._u32.GetAsyncKeyState = lambda vk: 0x8000 if vk in (0x10, 0xA0) else 0
     inputs.vkey("tab", hwnd=42)                 # sent straight to the control it neither moves the focus nor...
     assert log == [("posted", 0x100, 9), ("posted", 0x101, 9)]
+
+
+def test_a_ctrl_letter_reaches_a_classic_edit_as_its_control_character(monkeypatch):
+    """Seen in a real Edit: Ctrl+V does nothing as a key. It pastes at the character that the app's message loop makes of
+    it, and a sent key does not pass through that loop. Other controls act on the key: with both they would paste twice."""
+    for cls, chars in (("Edit", [0x16]), ("WindowsForms10.EDIT.app.0.1", [0x16]), ("RichEdit20W", []), ("Scintilla", [])):
+        for spec, want in (("ctrl+v", chars), ("ctrl+shift+v", []), ("alt+v", []), ("ctrl+f5", []), ("ctrl+enter", [])):
+            sent = []
+
+            class Fake:
+                def __getattr__(self, name):
+                    return lambda *a: 0 if name == "GetForegroundWindow" else 1
+
+                def SendMessageTimeoutW(self, h, msg, wp, *a):
+                    sent.append((msg, wp))
+                    return 1
+            monkeypatch.setattr(inputs, "_u32", Fake())
+            monkeypatch.setattr(inputs, "_vk_of", lambda k: (ord("V"), 0x2F) if k == "v" else (0x74, 0x3F))
+            monkeypatch.setattr(inputs, "_child_target", lambda h, *a: h)
+            monkeypatch.setattr(inputs, "_page_focus", lambda h: None)
+            monkeypatch.setattr(inputs, "_class_name", lambda h: cls)
+            inputs._vkey_at(42, spec, 1)
+            assert [w for m, w in sent if m == 0x0102] == want, (cls, spec)

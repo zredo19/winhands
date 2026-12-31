@@ -29,6 +29,8 @@ for _f, _a, _r in (
     (_u32.SetKeyboardState, (ctypes.POINTER(ctypes.c_ubyte),), W.BOOL),
     (_u32.SendMessageTimeoutW, (W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, ctypes.POINTER(ctypes.c_size_t)),
      W.LPARAM),
+    (_u32.SendMessageTimeoutA, (W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, ctypes.POINTER(ctypes.c_size_t)),
+     W.LPARAM),
     (_u32.GetDlgItem, (W.HWND, ctypes.c_int), W.HWND),
     (_u32.GetForegroundWindow, (), W.HWND),
     (_u32.GetWindowLongW, (W.HWND, ctypes.c_int), W.LONG),
@@ -849,11 +851,89 @@ def vwheel(clicks, x=None, y=None, hwnd=None):
 
 
 _OUTSIDE = 0xFFF6FFF6  # client point (-10, -10) as the lParam of a mouse message
+OLE_DRAG_CLASS = "CLIPBRDWNDCLASS"  # the window that has the mouse capture during Windows' own (OLE) drag and drop
+
+
+class DragNotDone(RuntimeError):
+    """The app uses Windows' own drag and drop, which follows the real mouse: cancelled, nothing was dropped."""
+
+
+def _outside(ch, h):
+    """lParam for ch of a point beyond the corner of its window. Beside ch itself, a card or a list, is still inside."""
+    r = W.RECT()
+    if ch == h or not _u32.GetWindowRect(_u32.GetAncestor(ch, 2) or h, ctypes.byref(r)):
+        return _OUTSIDE
+    return _client_lp(ch, r.left - 10, r.top - 10)
+
+
+def _drain(ch, n, budget=5.0):
+    """Wait until window ch has taken the `n` messages posted to it (see _flush_posted). False when it does not."""
+    ask, end = getattr(_u32, "SendMessageTimeoutA", None), time.monotonic() + budget
+    for _ in range(n + 1 if ask else 0):
+        if not ask(ch, 0, 0, 0, 0x0002, max(1, int((end - time.monotonic()) * 1000)), None):  # WM_NULL, SMTO_ABORTIFHUNG
+            return False
+        time.sleep(0.001)
+    return True
+
+
+def _ole_drag(ch):
+    """Is Windows' own drag and drop going on in the UI thread of window ch?"""
+    try:
+        g = GUITHREADINFO(ctypes.sizeof(GUITHREADINFO))
+        return bool(_u32.GetGUIThreadInfo(_u32.GetWindowThreadProcessId(ch, None), ctypes.byref(g))
+                    and g.hwndCapture and _class_name(g.hwndCapture) == OLE_DRAG_CLASS)
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def _button_held(ch, btn):
+    """The UI thread of ch sees the button down, as with a real mouse. Windows' own drag and drop looks at it, and not at
+    the messages: it dropped at once, wherever the user's cursor was, what a background drag had just picked up."""
+    vk = {"left": 0x01, "right": 0x02, "middle": 0x04}.get(btn, 0x01)
+    me = other = 0
+
+    def hold(down):
+        kb = (ctypes.c_ubyte * 256)()
+        _u32.GetKeyboardState(kb)
+        kb[vk] = 0x80 if down else 0
+        _u32.SetKeyboardState(kb)
+    attached = False
+    try:
+        try:
+            me, other = _k32.GetCurrentThreadId(), _u32.GetWindowThreadProcessId(ch, None)
+            attached = me != other and bool(_u32.AttachThreadInput(me, other, True))
+            if attached:
+                hold(True)
+        except Exception:
+            pass  # best effort: the drag still goes
+        yield
+    finally:
+        if attached:
+            try:
+                hold(False)
+            finally:
+                _u32.AttachThreadInput(me, other, False)
+
+
+def _cancel_ole(ch):
+    """Escape, as the user would. -> True when Windows' own drag and drop has ended."""
+    end = time.monotonic() + 3
+    while _ole_drag(ch):
+        _u32.PostMessageW(ch, 0x0100, 0x1B, 0x00010001)
+        _u32.PostMessageW(ch, 0x0101, 0x1B, 0xC0010001)
+        again = time.monotonic() + 0.5
+        while _ole_drag(ch) and time.monotonic() < again:
+            time.sleep(0.005)
+        if time.monotonic() >= end:
+            return False
+    return True
 
 
 def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     """Drag along `path` using the agent's virtual cursor (WM_LBUTTONDOWN + WM_MOUSEMOVE(MK_LBUTTON) + WM_LBUTTONUP).
-    One that is stopped half-way ends outside the window: nothing is dropped, nor is what was held clicked."""
+    One that is stopped half-way ends outside the window: nothing is dropped, nor is what was held clicked.
+    Windows' own drag and drop (files, HTML5) follows the real mouse: it is cancelled and DragNotDone raised."""
     pts = interpolate(path, max_step)
     x0, y0 = pts[0]
     h = _resolve_hwnd_at(x0, y0, hwnd)
@@ -861,31 +941,71 @@ def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
     if h:
         _page_focus(h)
     ch = _child_target(h, x0, y0) if h else None
+    if ch and not _drain(ch, 0, 3.0):  # its messages would be taken late, with the button no longer held
+        raise InputNotDelivered("the window is too busy: the drag was not started")
     down_m, up_m, _, mk = VBTN[btn]
     vmove(x0, y0, hwnd=h)
     notify_click(x0, y0, btn)
-    if ch:
-        _posted(ch, 1)  # the move above
-        _press(ch, down_m, mk, _client_lp(ch, x0, y0))
-    end = _OUTSIDE
+    if not ch:
+        for px, py in pts[1:]:
+            notify_move(px, py)
+        return
+    with _button_held(ch, btn):
+        _vdrag_held(ch, h, pts, down_m, up_m, mk, duration)
+
+
+def _vdrag_held(ch, h, pts, down_m, up_m, mk, duration):
+    posted, end, ole, late = 2, None, False, False
+
+    def let_go():
+        nonlocal end, ole, late
+        stopped = end is None
+        out = _outside(ch, h)
+        late = not _drain(ch, posted)
+        ole = ole or _ole_drag(ch)
+        if stopped and not ole:  # this move can be the one that starts Windows' own drag
+            _u32.PostMessageW(ch, 0x0200, mk, out)
+            late = not _drain(ch, 1) or late
+            ole = _ole_drag(ch)
+        if ole:
+            late = not _cancel_ole(ch) or late
+            end = None
+        _u32.PostMessageW(ch, up_m, 0, out if end is None else end)
+        _posted(ch, posted)
+        late = not _drain(ch, 1) or late
+
     try:
+        _posted(ch, 1)  # the move before
+        _press(ch, down_m, mk, _client_lp(ch, *pts[0]))
         dt = duration / max(1, len(pts) - 1)
         for px, py in pts[1:]:
             if check:
                 check()
+            if _ole_drag(ch):
+                ole = True
+                break
             last_v_hwnd[0] = h or 0
             notify_move(px, py)
-            if ch:
-                _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
+            _u32.PostMessageW(ch, 0x0200, mk, _client_lp(ch, px, py))
+            posted += 1
             if dt:
                 sleep(dt)
-        end = _client_lp(ch, *pts[-1]) if ch else 0
+        else:
+            end = _client_lp(ch, *pts[-1])
     finally:
-        if ch:
-            if end == _OUTSIDE:
-                _u32.PostMessageW(ch, 0x0200, mk, end)
-            _u32.PostMessageW(ch, up_m, 0, end)
-            _posted(ch, len(pts))
+        try:
+            let_go()
+        except BaseException:  # a stop also arrives by itself, at any point (server._interrupt): do it all again
+            let_go()
+            raise
+    if ole:
+        raise DragNotDone("this app uses Windows' own drag and drop, which follows the user's real mouse and not the "
+                          "background one: the drag was cancelled and nothing was dropped. Use what the app offers instead "
+                          "(cut and paste, upload(), a menu), or ask the user for the mouse: drag(..., real=True) with "
+                          "confirm=True")
+    if late:
+        raise InputNotDelivered("the window got too busy during the drag, which may still end late: observe() and check "
+                                "before going on")
 
 
 def _vk_of(k):
@@ -964,6 +1084,11 @@ def _char_of(main_k, vk):
     return 0
 
 
+def _plain_edit(cls):
+    """Is it a classic Edit, or a WinForms/VCL subclass of it?"""
+    return "edit" in cls.lower() and "rich" not in cls.lower()
+
+
 def vkey(spec, times=1, hwnd=None, activate=True):
     """Send key or shortcut ('enter', 'ctrl+t', 'ctrl+w', 'pgdn', etc.) directly to the target window
     in the background via PostMessageW (+ AttachThreadInput/SetKeyboardState for modifiers)."""
@@ -1038,6 +1163,8 @@ def _vkey_at(h, spec, times, activate=True):
     get_anc = getattr(_u32, "GetAncestor", None)
     is_chr = _class_name(ch).startswith("Chrome_WidgetWin_")
     char = 0 if mod_vks else _char_of(main_k, vk)
+    if set(mod_vks) == {0x11, 0xA2} and 0x41 <= vk <= 0x5A and _plain_edit(_class_name(ch)):
+        char = vk & 0x1F  # a classic Edit does Ctrl+V/C/X/Z/A at this character, not at the key
     if is_chr:
         _flush_posted(ch, repr(spec))
 
@@ -1138,8 +1265,7 @@ def _vtext_at(h, s):
     _page_focus(h)
     ch_hwnd = _child_target(h, *(vpos[0] if vpos[0] else (None, None)))
     is_chr = _class_name(h).startswith("Chrome_") or _class_name(ch_hwnd).startswith("Chrome_")
-    cls = _class_name(ch_hwnd).lower()
-    plain_edit = "edit" in cls and "rich" not in cls  # Edit and its WinForms/VCL subclasses
+    plain_edit = _plain_edit(_class_name(ch_hwnd))
     sync = is_chr and getattr(_u32, "SendMessageTimeoutW", None) is not None
     if sync:
         _flush_posted(ch_hwnd, "the click before the text")
@@ -1341,6 +1467,7 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
     move(*pts[0], real=True)
     sleep(0.03)
     mouse_down(btn)
+    done = False
     try:
         dt = duration / max(1, len(pts) - 1)
         for p in pts[1:]:
@@ -1348,8 +1475,17 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
             if dt:
                 sleep(dt)
         sleep(0.03)
+        done = True
     finally:
-        mouse_up(btn)
+        try:
+            if not done:  # releasing drops what is held right there, half-way: Escape cancels the drag first
+                key_down("esc")
+                key_up("esc")
+                time.sleep(0.05)
+        except ForegroundBlocked:
+            pass  # another window is in front now: that Escape is not for it
+        finally:
+            mouse_up(btn)
 
 
 def release_all():
