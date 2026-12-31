@@ -28,6 +28,19 @@ EXTRA_SKILL_TARGETS = (
 )
 
 
+TRY = ("Use winhands to open Notepad and write a haiku about Windows",
+       "Use winhands to work out 123 x 456 in the Calculator app",
+       "Use winhands to open wikipedia.org in my browser, in the background, and sum up today's featured article")
+
+
+def welcome(client="your MCP client"):
+    """What a first-time user sees when setup ends: three things to paste, and how to stop it."""
+    return "\n".join([f"Done. Restart {client}, then paste one of these:", "",
+                      *(f"  {i}. {t}" for i, t in enumerate(TRY, 1)), "",
+                      "Keep using your PC meanwhile. Ctrl + Left Alt + Q stops the action in progress;",
+                      "between actions, interrupt the AI in its own window (Esc in Claude Code)."])
+
+
 def command_for(executable=None):
     """argv that launches this winhands: `<python> -m winhands`. Never the winhands.exe launcher: it is unsigned and
     Windows App Control / Smart App Control can block it (one friend's PC did), while the interpreter keeps working."""
@@ -103,8 +116,7 @@ def setup(remove=False, dry_run=False, home=None, which=shutil.which, run=subpro
             (warm or _warm)()
         except Exception as e:  # best effort: a missing display or a broken import must not fail the setup
             out(f"Warm-up skipped: {e}")
-    out("Dry run finished. Nothing was changed." if dry_run else
-        'Done. Restart Claude Code, then ask it: "open Notepad and type hello".')
+    out("Dry run finished. Nothing was changed." if dry_run else welcome("Claude Code" if claude else "your MCP client"))
     return 0
 
 

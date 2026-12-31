@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.zredo19/winhands",
+  "title": "winhands",
+  "description": "Let AI use Windows apps and browser tabs in the background while you keep using your PC",
+  "repository": {
+    "url": "https://github.com/zredo19/winhands",
+    "source": "github"
+  },
+  "version": "0.6.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "winhands",
+      "version": "0.6.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
