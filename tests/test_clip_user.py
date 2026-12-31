@@ -222,6 +222,7 @@ def test_paste_passes_point_only_when_it_just_clicked_the_field(monkeypatch):
     monkeypatch.setattr(uia.inputs, "_child_target", lambda h, x=None, y=None: 77)
     monkeypatch.setattr(winhands.winapi, "_class_name", lambda h: "Notepad")
     monkeypatch.setattr(uia.inputs, "plain_edit_at", lambda *a: calls.append(a) or 77)
+    monkeypatch.setattr(uia.inputs, "_drain", lambda *a: True)
     monkeypatch.setattr(uia.inputs, "edit_insert", lambda *a: got.append(a))
     monkeypatch.setattr(uia.time, "sleep", lambda s: None)
     d = _desk()
@@ -264,16 +265,30 @@ def test_paste_retries_give_back_on_transient_error(clip, monkeypatch):
 
 def test_holds_all_restores_user_clipboard_even_when_first_copy_answers_late(clip, monkeypatch):
     """Chrome answers a timed-out Ctrl+C with CRLF after copy() #1 returned; copy() #2 then sees it as prev."""
-    calls = []
+    calls, seen_flags = [], []
     monkeypatch.setattr(uia.inputs, "vkey", lambda k, **kw: None)
     d = _desk()
 
-    def copy(hwnd=None, _wait=0, _reply_wait=0.55):
+    def copy(hwnd=None, _wait=0, _reply_wait=0.55, _own_clip=True, _ours=None):
+        calls.append(_wait)
+        seen_flags.append(_own_clip)
+        if len(calls) == 1:
+            clip.data, clip.owner = "a\r\nb", 9  # late answer from first Ctrl+C
+            if _ours is not None:
+                _ours.add("a")  # partial reply also recorded in shared ours
+            return None
+        return clip.data
+    d.copy = copy
+    assert d._holds_all(9, "a\r\nb") is True
+    assert seen_flags == [False, False] and clip.data == "de antes"
+    # Verify CRLF input also recognizes LF late reply as ours
+    calls.clear()
+    def copy_lf(hwnd=None, _wait=0, _reply_wait=0.55, _own_clip=True, _ours=None):
         calls.append(_wait)
         if len(calls) == 1:
-            clip.data, clip.owner = "a\r\nb", 9  # late answer from first Ctrl+C after copy() #1 restored
+            clip.data, clip.owner = "a\nb", 9
             return None
-        return clip.data  # copy() #2 reads the late CRLF text as prev and leaves it behind
-    d.copy = copy
-    assert d._holds_all(9, "a\nb") is True
+        return clip.data
+    d.copy = copy_lf
+    assert d._holds_all(9, "a\r\nb") is True
     assert clip.data == "de antes"

@@ -897,7 +897,9 @@ def _button_held(ch, btn, check_user=True):
     get_async = getattr(_u32, "GetAsyncKeyState", None)
     if check_user and get_async and _beside_front(_root_of(ch)) and (get_async(vk) & 0x8000):
         end_wait = time.monotonic() + 0.5
-        while (get_async(vk) & 0x8000) and time.monotonic() < end_wait:
+        for _ in range(30):
+            if not (get_async(vk) & 0x8000) or time.monotonic() >= end_wait:
+                break
             if check:
                 check()
             time.sleep(0.02)
@@ -934,15 +936,19 @@ def _button_held(ch, btn, check_user=True):
 def _cancel_ole(ch):
     """Escape, as the user would. -> True when Windows' own drag and drop has ended."""
     end = time.monotonic() + 3
-    while _ole_drag(ch):
+    for _ in range(10):
+        if not _ole_drag(ch):
+            return True
         _u32.PostMessageW(ch, 0x0100, 0x1B, 0x00010001)
         _u32.PostMessageW(ch, 0x0101, 0x1B, 0xC0010001)
         again = time.monotonic() + 0.5
-        while _ole_drag(ch) and time.monotonic() < again:
+        for _ in range(120):
+            if not _ole_drag(ch) or time.monotonic() >= again:
+                break
             time.sleep(0.005)
         if time.monotonic() >= end:
-            return False
-    return True
+            return not _ole_drag(ch)
+    return not _ole_drag(ch)
 
 
 class _Drag:
@@ -951,9 +957,14 @@ class _Drag:
     def __init__(self, ch, h, btn, up_m, mk, held):
         self.ch, self.h, self.btn, self.up_m, self.mk, self.held = ch, h, btn, up_m, mk, held
         self.posted, self.end, self.ole, self.watched, self.released = 2, None, False, False, False
+        self._lock = threading.Lock()
 
     def let_go(self, patience=5.0):
         """-> False when the app is too busy: the button is still down."""
+        with self._lock:
+            return self._let_go_locked(patience)
+
+    def _let_go_locked(self, patience=5.0):
         if self.released:
             return True
         ch, out = self.ch, _outside(self.ch, self.h)
@@ -977,7 +988,11 @@ class _Drag:
 
     def finish(self):
         """-> False when the app is stuck: a thread goes on with it."""
-        if not self.watched and self.let_go():
+        with self._lock:
+            if self.released:
+                return True
+            already = self.watched
+        if not already and self.let_go():
             return True
         self.watch()
         return False
@@ -985,23 +1000,35 @@ class _Drag:
     def watch(self):
         """The app is stuck with the button down: a thread holds it there until the app is back, and then ends the drag
         outside. Whoever asked for the drag does not wait for it."""
-        if self.watched:
-            return
-        self.end, ready = None, threading.Event()
+        with self._lock:
+            if self.watched or self.released:
+                return
+            self.end, ready, attached_ok = None, threading.Event(), [False]
 
-        def run():
-            with _button_held(self.ch, self.btn, check_user=False):
+            def run():
+                with self._lock:
+                    self.watched = True
+                with _button_held(self.ch, self.btn, check_user=False):
+                    attached_ok[0] = True
+                    ready.set()
+                    try:
+                        end = time.monotonic() + 600
+                        for _ in range(3000):
+                            if not _u32.IsWindow(self.ch) or time.monotonic() >= end:
+                                break
+                            with _ui_turn(self.h, timeout=1.0):
+                                if self.let_go(30.0):
+                                    break
+                            time.sleep(0.2)
+                    except Exception:
+                        pass
                 ready.set()
-                try:
-                    end = time.monotonic() + 600
-                    while _u32.IsWindow(self.ch) and time.monotonic() < end and not self.let_go(30.0):
-                        time.sleep(0.2)
-                except Exception:
-                    pass
-        threading.Thread(target=run, daemon=True, name="winhands-drag").start()
-        self.watched = True
-        self.held[0] = False  # whoever started the drag leaves the button as it is
+            t = threading.Thread(target=run, daemon=True, name="winhands-drag")
+            t.start()
+            self.watched = True
         ready.wait(2.0)
+        if attached_ok[0]:
+            self.held[0] = False  # watcher thread holds the button now; caller leaves it as it is
 
 
 def vdrag(path, btn="left", duration=0.18, max_step=12, hwnd=None):
@@ -1350,6 +1377,8 @@ def edit_insert(ch, s, replace=False):
     s, style = _one_break(s), _u32.GetWindowLongW(ch, -16)
     if style & 0x0800:  # ES_READONLY: the message below would write in it
         raise InputNotDelivered("the field is read-only: nothing was written")
+    if "\x00" in s:
+        raise InputNotDelivered("the text contains a NUL character: nothing was written")
     _mark_action()
     ins = s.replace("\n", "\r\n")
     ins_len = len(ins.encode("utf-16-le")) // 2
@@ -1364,10 +1393,11 @@ def edit_insert(ch, s, replace=False):
             before = _send_val(ch, 0x000E)  # WM_GETTEXTLENGTH
             if before is None:
                 raise InputNotDelivered("the app is too busy: nothing was written")
-            start, end, sel_len = W.DWORD(0), W.DWORD(0), 0
-            if (_u32.SendMessageTimeoutW(ch, 0x00B0, ctypes.addressof(start), ctypes.addressof(end),
-                                         0x0002, SYNC_WAIT_MS, None) and end.value >= start.value):  # EM_GETSEL
-                sel_len = end.value - start.value
+            start, end = W.DWORD(0), W.DWORD(0)
+            if not _u32.SendMessageTimeoutW(ch, 0x00B0, ctypes.addressof(start), ctypes.addressof(end),
+                                            0x0002, SYNC_WAIT_MS, None):  # EM_GETSEL
+                raise InputNotDelivered("the app is too busy: nothing was written")
+            sel_len = end.value - start.value if end.value >= start.value else 0
             expected = max(0, before - sel_len) + ins_len
         if ins_len and limit and expected > limit:
             raise InputNotDelivered(f"the text is too long for the field (limit {limit}, would be {expected}): "
@@ -1621,15 +1651,22 @@ def drag(path, btn="left", duration=0.3, max_step=8, real=False):
 def _escape_drag(front):
     """A real drag is stopped: releasing drops what is held right there, half-way. Escape cancels it first, but only
     while Windows' own drag and drop is going on in the window where it started: on a slider or a selection it could
-    close a dialog of the user's, and the user can have gone to another window."""
+    close a dialog of the user's, and the user can have gone to another window. Sent raw so Ctrl+Alt+Q's kill guard
+    never stalls or aborts cleanup before Escape cancels the drag."""
     fg = _foreground()
     if not fg or _root_of(fg) != _root_of(front) or not _ole_drag(fg):
         return
-    for vk, name in ((0x11, "ctrl"), (0x12, "alt"), (0x10, "shift")):
+    for vk, name in ((0xA2, "lctrl"), (0xA3, "rctrl"), (0xA4, "lalt"), (0xA5, "ralt"),
+                     (0xA0, "lshift"), (0xA1, "rshift")):
         if _u32.GetAsyncKeyState(vk) & 0x8000:  # Ctrl+Alt+Q stopped it: with them Escape opens the Start menu
-            key_up(name)
-    key_down("esc")
-    key_up("esc")
+            _raw(key_input(scan_of(name), up=True))
+            held.discard(("key", scan_of(name)))
+    esc = scan_of("esc")
+    try:
+        _raw(key_input(esc))
+    finally:
+        _raw(key_input(esc, up=True))
+        held.discard(("key", esc))
     time.sleep(0.05)
 
 

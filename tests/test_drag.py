@@ -172,8 +172,16 @@ def _real(monkeypatch, stop_at, held=(), fronts=(1, 1), ole=True, under=0, paren
     monkeypatch.setattr(inputs, "move", lambda x, y, real=False: did.append("move"))
     monkeypatch.setattr(inputs, "mouse_down", lambda btn: did.append("down"))
     monkeypatch.setattr(inputs, "mouse_up", lambda btn: did.append("up"))
-    monkeypatch.setattr(inputs, "key_down", lambda k: did.append(k))
-    monkeypatch.setattr(inputs, "key_up", lambda k: did.append(k + " up"))
+    def raw(*items):
+        for it in items:
+            sc = it.u.ki.wScan | (0x100 if it.u.ki.dwFlags & 0x0001 else 0)
+            up = bool(it.u.ki.dwFlags & 0x0002)
+            name = {0x01: "esc", 0x1D: "lctrl", 0x11D: "rctrl", 0x38: "lalt", 0x138: "ralt",
+                    0x2A: "lshift", 0x36: "rshift"}.get(sc, hex(sc))
+            did.append(name + (" up" if up else ""))
+    monkeypatch.setattr(inputs, "_raw", raw)
+    monkeypatch.setattr(inputs, "key_down", lambda k: pytest.fail("cleanup must use _raw, not key_down"))
+    monkeypatch.setattr(inputs, "key_up", lambda k: pytest.fail("cleanup must use _raw, not key_up"))
     return did
 
 
@@ -187,16 +195,19 @@ def test_a_real_drag_that_is_stopped_is_cancelled_before_the_button_is_released(
     assert "esc" not in did and did[-1] == "up"
 
 
-def test_a_real_drag_releases_the_button_when_escape_is_refused(monkeypatch):
-    """The user took the front meanwhile: their window gets no Escape."""
+def test_a_real_drag_releases_the_button_when_escape_fails(monkeypatch):
+    """Even if raw Escape fails, esc up and mouse_up still run."""
     did = _real(monkeypatch, 5)
 
-    def refuse(k):
-        raise inputs.ForegroundBlocked("the user's window")
-    monkeypatch.setattr(inputs, "key_down", refuse)
-    with pytest.raises(Stopped):
+    def raw(*items):
+        it = items[0]
+        did.append((it.u.ki.wScan, bool(it.u.ki.dwFlags & 0x0002)))
+        if not (it.u.ki.dwFlags & 0x0002):
+            raise RuntimeError("raw failed")
+    monkeypatch.setattr(inputs, "_raw", raw)
+    with pytest.raises(RuntimeError, match="raw failed"):
         inputs.drag([(0, 0), (400, 300)], real=True)
-    assert did[-1] == "up"
+    assert did[-2:] == [(0x01, True), "up"]
 
 
 def test_escape_never_goes_to_the_window_that_the_user_went_to(monkeypatch):
@@ -207,11 +218,11 @@ def test_escape_never_goes_to_the_window_that_the_user_went_to(monkeypatch):
 
 
 def test_the_keys_of_the_kill_switch_are_let_go_before_escape(monkeypatch):
-    """Ctrl+Alt+Q stops it, and the user still holds them: Ctrl+Esc opens the Start menu."""
-    did = _real(monkeypatch, 5, held=(0x11, 0x12))
+    """Ctrl+Alt+Q stops it, and the user still holds them (including right-side): Ctrl+Esc opens the Start menu."""
+    did = _real(monkeypatch, 5, held=(0xA2, 0xA3, 0xA4))
     with pytest.raises(Stopped):
         inputs.drag([(0, 0), (400, 300)], real=True)
-    assert did[-5:] == ["ctrl up", "alt up", "esc", "esc up", "up"]
+    assert did[-6:] == ["lctrl up", "rctrl up", "lalt up", "esc", "esc up", "up"]
 
 
 def test_real_drag_uses_root_window_under_start_point(monkeypatch):
@@ -408,6 +419,13 @@ def test_edit_insert_checks_limit_before_and_length_after(monkeypatch):
     _edit(monkeypatch, 4, limit=100, truncate=3)
     with pytest.raises(inputs.InputNotDelivered, match="kept 3 of 6"):
         inputs.edit_insert(5, "abcdef", replace=True)
+
+    with pytest.raises(inputs.InputNotDelivered, match="NUL"):
+        inputs.edit_insert(5, "ab\x00cd", replace=True)
+
+    _edit(monkeypatch, 4, answers=False)
+    with pytest.raises(inputs.InputNotDelivered, match="nothing was written"):
+        inputs.edit_insert(5, "a", replace=False)
 
 
 @pytest.mark.parametrize("cls, ok", [
