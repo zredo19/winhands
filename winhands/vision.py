@@ -39,6 +39,7 @@ FONTS = "C:/Windows/Fonts/"
 HOME = os.path.join(os.path.expanduser("~"), ".winhands")
 check = None          # set by the server: raises on kill switch / user interrupt
 cover = None          # set by the server: region -> hwnd of a covered target window holding it, else None
+deny = None           # set by the server: deny(region) raises when the screen shows a denylisted window there
 ensure_window = None  # set by the server: hwnd -> ghost-unminimize if iconic so PrintWindow works
 pending = []          # (jpeg bytes, caption) queued by show() for the current run
 SHOTS = {}            # shot id -> Shot (recent only)
@@ -237,6 +238,8 @@ def _box(region):
 
 
 def _screen(region=None):
+    if deny:
+        deny(region)
     Image, _, _, _ = _pil()
     raw = _sct().grab(_box(region))
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")

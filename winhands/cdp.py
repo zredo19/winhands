@@ -16,7 +16,7 @@ import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess,
 
 from . import vision
 from .uia import (ACTED_LATELY, BLANK_WAIT, EXACT_WAIT, OPEN_WAIT, SHOW_UP, is_exact, is_loose, loose_hits, same_element, similar_nodes, GuardBlocked, INTERACTIVE, NON_RISKY_CLICK_ROLES, Registry, StaleTarget, _clip, collapse_lists,
-                  all_nodes, diff, flatten, is_chat, node_line, render, risky)
+                  all_nodes, diff, flatten, is_chat, node_line, presses_enter, render, risky)
 
 KINDS = ("brave", "chrome", "edge")
 BROWSER_EXES = {
@@ -1780,6 +1780,8 @@ class CDPDesk:
         if isinstance(i, str) and i.strip().isdigit():
             i = int(i)
         if i is None:
+            if not name and not role:
+                raise ValueError("say which element: an id, name= or role= (the id given was None)")
             ids = self.find(role=role, name=name, raw=True)
             t, t0 = self.__dict__.get("_acted_before"), time.perf_counter()
             if t is not None and t0 - t < ACTED_LATELY:  # as Desk._being_opened()
@@ -2172,10 +2174,11 @@ class CDPDesk:
         finally:
             cli.on_event = prev
             if stage == "pressed" and not self.dlg:  # never leave the button held down (kill switch, errors)
-                try:
-                    self._mouse("mouseReleased", *pts[-1], btn, 1, 0)
-                except Exception:
-                    pass
+                for kind, count, held in (("mouseMoved", 0, mask), ("mouseReleased", 1, 0)):
+                    try:  # back where it started: whoever stopped it does not want the drop
+                        self._mouse(kind, *pts[0], btn, count, held)
+                    except Exception:
+                        pass
             try:
                 cli.call("Input.setInterceptDrags", {"enabled": False}, session_id=sid, timeout=3)
             except Exception:
@@ -2202,7 +2205,7 @@ class CDPDesk:
         cli, sid = self._act()
         _, _, vw, vh = self._metrics(sid)
         x, y = vw / 2, vh / 2
-        if id is not None or name is not None:
+        if id is not None or name is not None or role is not None:
             rec = self._rec(id, name, role)
             self._verify(rec)
             x, y = self._point(rec)
@@ -2309,7 +2312,7 @@ class CDPDesk:
         the browser's own (ctrl+t/w/l, f5) do nothing here: new_tab(), close_tab(), navigate(), reload()."""
         self.stop()
         self.acted = True
-        if str(spec).lower().split("+")[-1] in ("enter", "return"):
+        if presses_enter(spec):
             self._chat_guard()
         self._act()
         try:
@@ -2370,12 +2373,12 @@ class CDPDesk:
         Without: insert at the current caret. keys=True types key by key (fields that need key events)."""
         self.stop()
         self.acted = True
-        if enter:
+        text = str(text)
+        if enter or keys and "\n" in text:  # typed key by key, a line break is an Enter
             self._chat_guard()
         self._act()
-        text = str(text)
         sid = None
-        if id is not None or name is not None:
+        if id is not None or name is not None or role is not None:
             rec = self._rec(id, name, role)
             self._verify(rec)
             sid = self._focus(rec)
@@ -2473,16 +2476,17 @@ class CDPDesk:
         return "" if val is None else str(val)
 
     @_acting
-    def paste(self, text, id=None, name=None, role=None):
+    def paste(self, text, id=None, name=None, role=None, replace=False):
         """Paste text with Ctrl+V from the invisible browser's OWN clipboard (never the user's) into the focused
-        element or the given one: big formulas, YAML of Power Apps controls onto the canvas."""
+        element or the given one: big formulas, YAML of Power Apps controls onto the canvas. replace=True: instead of
+        what the field holds."""
         self.stop()
         self.acted = True
         if self.visible():
             raise RuntimeError("paste() needs the invisible browser: a visible one shares the user's clipboard "
                                "(browser(show=False) first, or type())")
         cli, sid = self._act()
-        if id is not None or name is not None:
+        if id is not None or name is not None or role is not None:
             rec = self._rec(id, name, role)
             self._verify(rec)
             sid = self._sid(rec)
@@ -2492,6 +2496,11 @@ class CDPDesk:
                 cli.call("DOM.focus", {"backendNodeId": rec["backend_id"]}, session_id=sid, timeout=3)
         if not self._clip_write(str(text), sid):
             raise RuntimeError("could not write the browser's clipboard (page blocks it): use type()")
+        if replace:
+            try:
+                self._keys("ctrl+a")
+            except Interrupted as e:
+                raise Interrupted(e.method, sent=False) from None  # nothing was pasted
         try:
             self._keys("ctrl+v")
         except Interrupted as e:
