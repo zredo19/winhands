@@ -5,6 +5,8 @@ from . import clipboard, common, inputs, winapi
 from .tree import (INTERACTIVE, UIA_VALUE_CAP, _active_nodes, _bare_url, _clip, _squash, all_nodes, completed,
                    field_holds, is_address_bar, reformatted, shows_part_of)
 
+TWICE_SETTLE = 1.0  # s the text stays on the clipboard once it is read, after two Ctrl+V
+
 
 class TextMixin:
     @staticmethod
@@ -273,16 +275,39 @@ class TextMixin:
                                "the new one was not written, and the old one may have lost its last characters. The page "
                                "is busy or the field is read-only: check it and try again")
 
+    @staticmethod
+    def _give_back(prev, ours, h):
+        end_back = time.monotonic() + 2.0
+        for attempt in range(3):  # _clip_restore already retries OpenClipboard for up to 2 s
+            try:
+                clipboard._clip_give_back(prev, ours, h)
+                return
+            except Exception:
+                if attempt == 2 or time.monotonic() >= end_back:
+                    return
+                time.sleep(0.02)
+
     def _holds_all(self, h, text):
         """Compare the whole text of the focused editor (the accessible value stops at 500 characters: old text left
         below went unseen). True / False / None when it does not let us copy. Leaves the cursor at the end."""
         want, seen = _squash(text), None
-        for wait in (0.10, 0.4, 0.9):  # a busy editor selects late: copying too early only gives one line
-            got = self.copy(hwnd=h, _wait=wait)
-            if got:
-                seen = _squash(got) == want
-                if seen:
-                    break
+        lf = inputs._one_break(text)
+        ours = {text, lf, lf.replace("\n", "\r\n")}
+        with clipboard._clip_lock(stop=self.stop):
+            prev = clipboard._clip_save()
+            try:
+                for wait in (0.10, 0.4, 0.9):  # a busy editor selects late: copying too early only gives one line
+                    try:
+                        got = self.copy(hwnd=h, _wait=wait, _reply_wait=1.5, _own_clip=False, _ours=ours)
+                    except TypeError:
+                        got = self.copy(hwnd=h, _wait=wait)
+                    if got:
+                        ours.add(got)
+                        seen = _squash(got) == want
+                        if seen:
+                            break
+            finally:
+                self._give_back(prev, ours, h)
         inputs.vkey("ctrl+end", hwnd=h)  # never leave everything selected: the next key would replace it
         return seen
 
@@ -321,7 +346,7 @@ class TextMixin:
                            f"{_clip(text)!r} after 3 tries. The page may reformat what is typed: check the field "
                            "before saving")
 
-    def copy(self, id=None, name=None, role=None, hwnd=None, _wait=0.05):
+    def copy(self, id=None, name=None, role=None, hwnd=None, _wait=0.05, _reply_wait=0.55, _own_clip=True, _ours=None):
         """Read full text from a code editor, long field, or browser document (where UIA caps ValuePattern at
         500 chars or stores only the URL on document nodes) via background Ctrl+A + Ctrl+C, preserving all
         clipboard formats."""
@@ -412,10 +437,13 @@ class TextMixin:
 
         if rec is not None and not already:
             _focus_target()
-        with clipboard._clip_lock(stop=self.stop):
-            prev = clipboard._clip_save()
+        import contextlib
+        lock = clipboard._clip_lock(stop=self.stop) if _own_clip else contextlib.nullcontext()
+        with lock:
+            prev = clipboard._clip_save() if _own_clip else None
             sentinel = f"__WINHANDS_COPY_{time.monotonic_ns()}__"
-            ours = {sentinel}  # any other text found at the end was copied by the user
+            ours = _ours if _ours is not None else set()
+            ours.add(sentinel)  # any other text found at the end was copied by the user
             shown, used, unsure = None, False, None  # unsure: (text, snapshot) that may be the user's copy or the page's late answer
             min_len = 0 if is_doc else (len((rec.get("value") or "").rstrip("…").strip()) if rec else 0)
             doc_url = (rec.get("value") or "").strip() if (is_doc and rec) else ""
@@ -431,7 +459,7 @@ class TextMixin:
 
             def _grab_once(wait=_wait, tries=2):
                 nonlocal prev, used, unsure
-                if used:
+                if used and _own_clip:
                     new = clipboard._clip_keep(prev, ours, h)
                     if new is not prev and clipboard._clip_same_app(h):
                         unsure = (clipboard._clip_get(), new)
@@ -447,7 +475,7 @@ class TextMixin:
                     inputs.press("ctrl+a")
                     time.sleep(0.05)
                     inputs.press("ctrl+c")
-                end = time.monotonic() + 0.55
+                end = time.monotonic() + _reply_wait
                 while time.monotonic() < end:
                     time.sleep(0.04)
                     got = clipboard._clip_get()
@@ -500,22 +528,23 @@ class TextMixin:
                                        "of the text: try again")
                 return "" if is_doc else (shown or rec.get("value", "")) if rec else ""
             finally:
-                try:
-                    seen = [t for t in ours if t != sentinel]
-                    known = seen or ([shown] if shown and inputs.user_idle() < 3 else [])
-                    if unsure and (unsure[0] is None or known and not any(
-                            unsure[0] in t or shows_part_of(t, unsure[0]) for t in known)):
-                        prev = unsure[1]  # an image or files, or not a text of the page: the user copied it
-                    clipboard._clip_give_back(prev, ours, h)
-                except Exception:
-                    pass
+                if _own_clip:
+                    try:
+                        seen = [t for t in ours if t != sentinel]
+                        known = seen or ([shown] if shown and inputs.user_idle() < 3 else [])
+                        if unsure and (unsure[0] is None or known and not any(
+                                unsure[0] in t or shows_part_of(t, unsure[0]) for t in known)):
+                            prev = unsure[1]  # an image or files, or not a text of the page: the user copied it
+                        clipboard._clip_give_back(prev, ours, h)
+                    except Exception:
+                        pass
 
     def paste(self, text, id=None, name=None, role=None, replace=False, hwnd=None, _retry_rec=None):
         """Paste exact text (ideal for multi-line formulas / Monaco editors) via Ctrl+V in background without
         stealing focus, saving and restoring all clipboard formats."""
         self.stop()
         self.acted = True
-        h, rec, live = hwnd, None, None
+        h, rec, live, clicked = hwnd, None, None, None
         if id is not None or name is not None or role is not None:
             rec, live = self._checked(self._id(id, name, role))
             h = rec["hwnd"]
@@ -530,6 +559,7 @@ class TextMixin:
                         return
                 else:
                     inputs.vclick_at(cx, cy, hwnd=h)
+                    clicked = (cx, cy)
                     time.sleep(0.04)
             else:
                 self._front(self._top_of(rec))
@@ -544,6 +574,13 @@ class TextMixin:
             rec, live = _retry_rec
         self._reset_wake(h)
         is_chr = winapi._class_name(h).startswith("Chrome_WidgetWin_") if inputs.virtual else False
+        edit = ((inputs.plain_edit_at(h, clicked) if clicked else inputs.plain_edit_at(h))
+                if inputs.virtual and not is_chr else 0)
+        if edit:
+            if clicked and not inputs._drain(edit, 3):
+                raise inputs.InputNotDelivered("the app is too busy: nothing was written")
+            inputs.edit_insert(edit, str(text), replace)
+            return
         with clipboard._clip_lock(stop=self.stop):
             prev = clipboard._clip_save()
             tpid = winapi._pid(h) if h else 0
@@ -569,7 +606,7 @@ class TextMixin:
                 else:
                     inputs.press("ctrl+v")
                 sent = time.monotonic()
-                got_read = False
+                got_read = twice = False
                 if read is not None:
                     # keep the text on the clipboard until the app really read it (a background page can take
                     # seconds); restoring earlier makes it paste the user's old clipboard. If the first Ctrl+V
@@ -604,6 +641,7 @@ class TextMixin:
                             self._clear_field(rec, h, is_chr)
                         inputs.vkey("ctrl+v", hwnd=h)
                         sent = time.monotonic()
+                        twice = True
                         if read2 is not None:
                             end2 = sent + clipboard.PASTE_READ_TIMEOUT
                             while True:
@@ -625,11 +663,10 @@ class TextMixin:
                 # never less than 0.12 s after Ctrl+V (or 0.75 s if a foreign clipboard monitor consumed the offer)
                 floor = 0.75 if getattr(read, "foreign_read", False) else 0.12
                 time.sleep(max(0.03, floor - (time.monotonic() - sent)))
+                if twice:  # the read can be of the first Ctrl+V, only late: the second one comes after it, in a field
+                    time.sleep(TWICE_SETTLE)  # that was emptied again, and must not find the user's old clipboard
             finally:
-                try:
-                    clipboard._clip_give_back(prev, {str(text)}, h)
-                except Exception:
-                    pass
+                self._give_back(prev, {str(text)}, h)
 
     _is_address_bar = staticmethod(is_address_bar)
 

@@ -18,6 +18,7 @@ from .desk_mouse import MouseMixin
 from .desk_parking import ParkingMixin
 from .desk_text import TextMixin
 from .desk_tree import TreeMixin
+from .parking import recover_ghosts  # noqa: F401  (the watchdog of a session opened with 0.6.1 or older asks for it here)
 from .tree import Registry, _clip, _needs_wake, is_chat, is_gone, risky, route_line, same_element
 
 logging.getLogger("comtypes").setLevel(logging.WARNING)
