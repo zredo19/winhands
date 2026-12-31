@@ -221,6 +221,37 @@ def test_a_stopped_drag_in_the_browser_ends_outside_the_page():
     assert c.cli.mouse("mouseReleased") == [(-10, -10)]
 
 
+def test_a_stop_that_comes_twice_does_not_cut_the_clean_up_of_a_drag():
+    """The kill switch is a flag that the drag reads and also an exception that arrives by itself, a moment later."""
+    for late in range(3):                                        # at each of the messages that clean up
+        c, _ = _clickable_desk([_tab_node(7, "button", "Next")], {})
+        seen, done = {"stops": 3, "after": -1}, []
+
+        def stop():
+            seen["stops"] -= 1
+            if seen["stops"] < 0:
+                seen["after"] = max(seen["after"], 0)
+                raise server.Killed("stopped")
+
+        def answer(kind):
+            def handler(p, s):
+                if seen["after"] >= 0:
+                    seen["after"] += 1
+                    if seen["after"] == late + 1:
+                        raise server.Killed("by itself")
+                done.append(p.get("type", kind))
+                return {}
+            return handler
+        c.stop = c.cli.stop = stop
+        for m in ("Input.dispatchMouseEvent", "Input.setInterceptDrags"):
+            c.cli.handlers[m] = answer(m)
+        with pytest.raises(server.Killed):
+            c.drag([(5, 5), (500, 500)])
+        assert seen["after"] > late                              # it did arrive in the clean up
+        assert c.cli.stop is stop and c.cli.on_event is None     # or no later wait would hear the kill switch
+        assert "mouseReleased" in done and done[-1] == "Input.setInterceptDrags"
+
+
 def test_a_stopped_html5_drag_is_cancelled():
     """It goes on until it is dropped or cancelled, and the page took no other click meanwhile."""
     c, _ = _clickable_desk([_tab_node(7, "button", "Next")], {})
@@ -475,6 +506,28 @@ def test_a_program_that_needs_an_admin_still_asks_the_user(monkeypatch, tmp_path
     assert asked == [(str(tool), "open", "/quiet")]
 
 
+def test_app_reads_the_variables_of_a_path(desk, monkeypatch, tmp_path):
+    (tmp_path / "my app").mkdir()
+    tool = tmp_path / "my app" / "tool.exe"
+    tool.write_bytes(b"")
+    ran = []
+    monkeypatch.setenv("WINHANDS_T", str(tmp_path))
+    monkeypatch.setenv("WINHANDS_SH", r"C:\Windows\System32\cmd.exe")
+    monkeypatch.setattr(uia, "_top_hwnds", lambda: [])
+    monkeypatch.setattr(uia, "_user_window", lambda h: False)
+    desk._spawn = lambda cmd, show=None, **k: ran.append(cmd)
+    for cmd in (r"%WINHANDS_T%\my app\tool.exe", r"%winhands_t%\my app\tool.exe -y", r"%WINHANDS_NOT_SET%\a.exe"):
+        with pytest.raises(TimeoutError):
+            desk.app(cmd, timeout=0)
+    assert ran == [f'"{tool}"', f"{tool} -y", r"%WINHANDS_NOT_SET%\a.exe"]
+    with pytest.raises(uia.GuardBlocked):                        # a shell by another name
+        desk.app("%WINHANDS_SH% /c dir", timeout=0)
+    desk.confirmed = True
+    with pytest.raises(TimeoutError):
+        desk.app("powershell -c $path = 1", timeout=0)           # that is PowerShell's own
+    assert ran[3:] == ["powershell -c $path = 1"]
+
+
 def test_app_opens_addresses_with_slashes(desk, monkeypatch):
     opened = []
     monkeypatch.setattr(uia.os, "startfile", opened.append, raising=False)
@@ -523,6 +576,51 @@ def test_a_region_that_shows_a_denied_window_is_refused(desk, monkeypatch):
     _screen_of(monkeypatch, [(6, "Editor", (0, 0, 490, 1080)), vault])
     with pytest.raises(PermissionError):
         desk.deny_region((0, 0, 1920, 1080))                     # all but a strip
+
+
+def test_a_thin_strip_of_a_denied_window_counts(desk, monkeypatch):
+    desk.deny = ["keepass"]
+    vault = (5, "Base - KeePass", (0, 0, 1000, 1000))
+    _screen_of(monkeypatch, [(6, "Arriba", (0, 0, 1920, 507)), (7, "Abajo", (0, 519, 1920, 1080)), vault])
+    with pytest.raises(PermissionError):
+        desk.deny_region((0, 0, 1920, 1080))                     # a row of it is left between the two
+    desk.deny_region((0, 520, 1920, 1080))
+    _screen_of(monkeypatch, [(6, "Arriba", (0, 0, 1920, 507)), (7, "Abajo", (0, 507, 1920, 1080)), vault])
+    desk.deny_region((0, 0, 1920, 1080))
+
+
+@pytest.mark.parametrize("ex", [0x20, 0x80000])                  # click-through; layered with no opacity to read
+def test_a_window_that_lets_see_through_hides_nothing(desk, monkeypatch, ex):
+    desk.deny = ["keepass"]
+    _screen_of(monkeypatch, [(6, "Overlay", (0, 0, 1920, 1080)), (5, "Base - KeePass", (100, 100, 500, 500))])
+    desk.deny_region()
+    monkeypatch.setattr(uia._u32, "GetWindowLongW", lambda h, i: ex if (h, i) == (6, -20) else 0, raising=False)
+    with pytest.raises(PermissionError):
+        desk.deny_region()
+
+
+def test_the_denylist_gets_the_very_pixels_of_the_capture(desk, monkeypatch):
+    """Regions can have fractions: the capture rounds them."""
+    asked, taken = [], []
+
+    class Sct:
+        monitors = [{"left": 0, "top": 0, "width": 1920, "height": 1080}]
+
+        def grab(self, box):
+            taken.append((box["left"], box["top"], box["left"] + box["width"], box["top"] + box["height"]))
+            raise InterruptedError
+    monkeypatch.setattr(vision, "cover", None)
+    monkeypatch.setattr(vision, "_sct", Sct)
+    monkeypatch.setattr(vision, "deny", asked.append)
+    for region in ((100.5, 20.2, 300.7, 40), (10.2, 10, 10.4, 11)):
+        with pytest.raises(InterruptedError):
+            vision._screen(region)
+    assert asked == taken and all(isinstance(v, int) for r in asked for v in r)
+    desk.deny = ["keepass"]
+    _screen_of(monkeypatch, [(6, "Editor", (0, 0, 1920, 1080)), (5, "Base - KeePass", (100, 0, 500, 500))])
+    monkeypatch.setattr(vision, "deny", desk.deny_region)
+    with pytest.raises(InterruptedError):                        # it is covered: the capture goes on
+        vision._screen((100.5, 20.2, 300.7, 40))
 
 
 def test_the_invisible_border_of_a_maximized_window_does_not_count(desk, monkeypatch):
@@ -649,6 +747,36 @@ def test_scroll_never_presses_what_is_in_the_middle(desk, monkeypatch):
     assert desk.did == []
 
 
+def test_scroll_clicks_only_where_the_element_is_in_view(desk, monkeypatch):
+    pane = _nd("pane", "Tarjetas", (0, -1600, 400, 400), clip_y=(100, 400))
+    button = _nd("button", "Delete", (100, 200, 300, 300))
+    _covered_browser(desk, monkeypatch, [pane, button])
+    desk.scroll(9, "down")
+    (_, x, y), _key = desk.did
+    assert 100 <= y < 400 and 0 <= x < 400 and not (100 <= x < 300 and 200 <= y < 300)
+    desk.did.clear()
+    pane.pop("clip_y")                                           # nothing says where it is cut: the window does
+
+    def frame(h, r):
+        r.left, r.top, r.right, r.bottom = 0, 50, 400, 500
+        return True
+    monkeypatch.setattr(uia, "_frame_rect", frame)
+    desk.scroll(9, "down")
+    assert 50 <= desk.did[0][2] < 400
+
+
+def test_scroll_clicks_in_a_field_only_when_there_is_no_other_place(desk, monkeypatch):
+    pane = _nd("pane", "Formulario", (0, 0, 400, 400))
+    _covered_browser(desk, monkeypatch, [pane, _nd("edit", "Nota", (100, 100, 300, 300))])
+    desk.scroll(9, "down")
+    (_, x, y), _key = desk.did
+    assert not (100 <= x < 300 and 100 <= y < 300)
+    desk.did.clear()
+    desk.flat[H] = [pane, _nd("edit", "Editor", (0, 0, 400, 400))]
+    desk.scroll(9, "down")                                       # an editor fills it: the keys scroll that
+    assert desk.did[0] == ("click", 200, 200)
+
+
 def test_scroll_is_not_refused_for_what_an_inactive_tab_holds(desk, monkeypatch):
     pane = _nd("pane", "Texto", (0, 80, 400, 400))
     front = _nd("document", "Activa", (0, 80, 400, 400), focused=True)
@@ -762,6 +890,12 @@ def test_sh_runs_scripts_that_must_start_with_their_own_first_line(desk):
     desk.confirmed = True
     assert desk.sh("using namespace System.IO\n[Path]::GetFileName('C:/a/b.txt')") == "b.txt"
     assert desk.sh("# a note\nparam($x = 5)\n$x + 1") == "6"
+
+
+@pytest.mark.parametrize("head", ["[CmdletBinding()]\n", "<# a note\n#> <# more #>\n[OutputType([string[]])]\n# x\n"])
+def test_sh_runs_scripts_with_something_before_param(desk, head):
+    desk.confirmed = True
+    assert desk.sh(head + "param($x = 5)\n$x + 1") == "6"
 
 
 def test_sh_reads_any_character(desk):

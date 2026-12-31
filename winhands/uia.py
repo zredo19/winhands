@@ -776,6 +776,13 @@ def _top_hwnds():
     return out
 
 
+_ATTRIBUTE = r"\[[^\[\]]*\]"
+for _ in range(3):  # [OutputType([Collections.Generic.List[string]])]
+    _ATTRIBUTE = rf"\[(?:[^\[\]]|{_ATTRIBUTE})*\]"
+# A PowerShell script with a using or param block, after blanks, comments and attributes
+_FIRST_STATEMENT = re.compile(rf"(?:\s|#[^\n]*\n|<#(?:(?!#>).)*#>|{_ATTRIBUTE})*(?:using|param)\b", re.I | re.S)
+
+
 def _console_text(raw):
     """What a console program wrote: UTF-8, or the console's own code page when it does not follow the one asked for."""
     try:
@@ -1874,6 +1881,34 @@ def _chromium_box(rect, zoomed):
     return max(rect[0], vx0), max(rect[1], vy0), min(rect[2], vx1), min(rect[3], vy1)
 
 
+def _see_through(x):
+    """Does this window let see what is behind it, or can we not tell? Click-through, layered unless it is fully opaque
+    without a color key, not a rectangle, or cloaked."""
+    ex = getattr(_u32, "GetWindowLongW", lambda *a: 0)(x, -20) & 0xFFFFFFFF
+    if ex & 0x20:                                    # WS_EX_TRANSPARENT
+        return True
+    if ex & 0x80000:                                 # WS_EX_LAYERED
+        alpha, flags = ctypes.c_ubyte(0), _W.DWORD(0)
+        get_attr = getattr(_u32, "GetLayeredWindowAttributes", None)
+        try:
+            ok = bool(get_attr and get_attr(x, None, ctypes.byref(alpha), ctypes.byref(flags)))
+        except Exception:
+            ok = False
+        if not ok or (flags.value & 2 and alpha.value < 255) or flags.value & 1:  # LWA_ALPHA < 255 / LWA_COLORKEY
+            return True
+    rgn_box = getattr(_u32, "GetWindowRgnBox", None)
+    if rgn_box:
+        try:
+            if rgn_box(x, ctypes.byref(ctypes.wintypes.RECT())) == 3:  # COMPLEXREGION
+                return True
+        except Exception:
+            pass
+    try:
+        return _is_cloaked(x)
+    except Exception:
+        return False
+
+
 def _occluder_rect(x):
     """(l, t, r, b) that top-level window x occludes for Chromium's NativeWindowOcclusionTrackerWin, else None.
     Mirrors gfx::IsWindowVisibleAndFullyOpaque, so a ghost slot winhands calls uncovered is one where Blink keeps
@@ -1888,35 +1923,11 @@ def _occluder_rect(x):
         return None
     get_long = getattr(_u32, "GetWindowLongW", lambda *a: 0)
     ex = get_long(x, -20) & 0xFFFFFFFF
-    if ex & 0x20:                                    # WS_EX_TRANSPARENT
-        return None
     if ex & 0x80 and cls != "Shell_TrayWnd":         # WS_EX_TOOLWINDOW
         return None
-    if ex & 0x80000:                                 # WS_EX_LAYERED
-        alpha, flags = ctypes.c_ubyte(0), _W.DWORD(0)
-        get_attr = getattr(_u32, "GetLayeredWindowAttributes", None)
-        try:
-            ok = bool(get_attr and get_attr(x, None, ctypes.byref(alpha), ctypes.byref(flags)))
-        except Exception:
-            ok = False
-        if not ok or (flags.value & 2 and alpha.value < 255) or flags.value & 1:  # LWA_ALPHA < 255 / LWA_COLORKEY
-            return None
+    if _see_through(x):
+        return None
     r = ctypes.wintypes.RECT()
-    rgn_box = getattr(_u32, "GetWindowRgnBox", None)
-    if rgn_box:
-        try:
-            if rgn_box(x, ctypes.byref(r)) == 3:     # COMPLEXREGION
-                return None
-        except Exception:
-            pass
-    dwm_get = getattr(_dwm, "DwmGetWindowAttribute", None)
-    if dwm_get:
-        cloaked = ctypes.c_int(0)
-        try:
-            if dwm_get(x, 14, ctypes.byref(cloaked), 4) == 0 and cloaked.value:  # DWMWA_CLOAKED
-                return None
-        except Exception:
-            pass
     if not _u32.GetWindowRect(x, ctypes.byref(r)) or r.right <= r.left or r.bottom <= r.top:
         return None
     if (get_long(x, -16) & 0x80000000 and not cls.startswith("Chrome_WidgetWin_")    # WS_POPUP
@@ -1981,12 +1992,35 @@ def _rect_covered(box, target_hwnd=0, stop_after=0, only=None, hwnds=None):
 _RECT_COVERED_ORIG = _rect_covered
 
 
+def _uncovered(h, box):
+    """Is some part of the screen box, all of it on window h, not under the windows in front of h? Any of them counts, a
+    borderless game too (_rect_covered only knows what Chromium takes as a cover)."""
+    left = [box]
+    for x in _top_hwnds():
+        if x == h:
+            break
+        r = ctypes.wintypes.RECT()
+        if _u32.IsIconic(x) or _see_through(x) or not _frame_rect(x, r):
+            continue
+        parts = []
+        for a, b, c, d in left:
+            u0, v0, u1, v1 = max(a, r.left), max(b, r.top), min(c, r.right), min(d, r.bottom)
+            parts += [(a, b, c, d)] if u1 <= u0 or v1 <= v0 else [
+                p for p in ((a, b, c, v0), (a, v1, c, d), (a, v0, u0, v1), (u1, v0, c, v1)) if p[0] < p[2] and p[1] < p[3]]
+        left = parts
+        if not left:
+            return False
+    return True
+
+
 def _in_sight(h, box):
-    """Does any part of the screen box show window h? Looked up point by point, so that anything in front of it counts,
-    a borderless game too (_rect_covered only knows what Chromium takes as a cover)."""
+    """Does any part of the screen box show window h? By the windows in front of it, and also point by point: one of
+    them can let see through without saying so."""
     x0, y0, x1, y1 = box
     if x1 <= x0 or y1 <= y0:
         return False
+    if _uncovered(h, box):
+        return True
     xs, ys = ((*range(a, b, max(8, (b - a) // 40)), b - 1) for a, b in ((x0, x1), (y0, y1)))
     root = lambda w: _u32.GetAncestor(w, 2) or w  # GA_ROOT
     return any(root(_u32.WindowFromPoint(_W.POINT(x, y))) == h for y in ys for x in xs)
@@ -5932,21 +5966,33 @@ class Desk:
         return False
 
     def _quiet_point(self, rec, live):
-        """Where a click on this element presses nothing that the last snapshot showed: its middle, or a point around
-        it; None when there is none."""
+        """Where a click on this element presses nothing that the last snapshot showed: the middle of what is in view of
+        it, or a point around that, in a text field only when there is no other place; None when there is none."""
         lx0, ly0, lx1, ly1 = live["rect"]
         x0, y0 = (rec.get("rect") or live["rect"])[:2]
         dx, dy = lx0 - x0, ly0 - y0  # the page moved since the snapshot; a fixed panel over it did not
-        near = [n["rect"] for n in (rec, *_active_nodes(self.__dict__.get("flat", {}).get(rec["hwnd"], ())))
-                if n["role"] not in ("document", "edit") and (
-                    n["role"] in INTERACTIVE or any(n.get(k) for k in ("invoke", "toggle_ok", "sel_ok", "expand_ok")))]
 
-        def free(x, y):
-            return not any(a <= u < c and b <= v < e for a, b, c, e in near for u, v in ((x, y), (x - dx, y - dy)))
+        def cut(a, b, lo, hi):  # (all of it when they do not meet: the snapshot is from before it moved there)
+            return (max(a, lo), min(b, hi)) if max(a, lo) < min(b, hi) else (a, b)
+        if rec.get("clip_y"):
+            ly0, ly1 = cut(ly0, ly1, *self._viewport_y(rec, live))
+        w = ctypes.wintypes.RECT()
+        if _frame_rect(rec["hwnd"], w):
+            (lx0, lx1), (ly0, ly1) = cut(lx0, lx1, w.left, w.right), cut(ly0, ly1, w.top, w.bottom)
+        near, fields = [], []
+        for n in (rec, *_active_nodes(self.__dict__.get("flat", {}).get(rec["hwnd"], ()))):
+            if n["role"] == "edit":
+                fields.append(n["rect"])
+            elif n["role"] != "document" and (
+                    n["role"] in INTERACTIVE or any(n.get(k) for k in ("invoke", "toggle_ok", "sel_ok", "expand_ok"))):
+                near.append(n["rect"])
+
+        def free(x, y, taken):
+            return not any(a <= u < c and b <= v < e for a, b, c, e in taken for u, v in ((x, y), (x - dx, y - dy)))
         parts = (0.5, 0.25, 0.75, 0.1, 0.9, 0.02, 0.98)
         spots = sorted(((px, py) for px in parts for py in parts), key=lambda p: abs(p[0] - 0.5) + abs(p[1] - 0.5))
         spots = [(lx0 + int((lx1 - lx0) * px), ly0 + int((ly1 - ly0) * py)) for px, py in spots]
-        return next((p for p in spots if free(*p)), None)
+        return next((p for taken in (near + fields, near) for p in spots if free(*p, taken)), None)
 
     def _free_x(self, rec, live, y):
         """Where to click at height y, just below this thin field, without pressing another control that the last
@@ -7598,6 +7644,9 @@ class Desk:
     def app(self, cmd, title=None, timeout=15.0, background=False):
         """Launch a program / path / URI (e.g. shell:AppsFolder\\<AUMID>) and target its window."""
         ok, exists = bool(self.__dict__.get("confirmed")), os.path.exists(cmd)
+        if not exists:  # %LOCALAPPDATA%\x.exe, as cmd.exe reads it (os.path.expandvars also takes PowerShell's $path)
+            cmd = re.sub(r"%([^%]+)%", lambda m: os.environ.get(m[1], m[0]), cmd)
+            exists = os.path.exists(cmd)
         if not ok and not exists and runs_commands(cmd):
             raise GuardBlocked(f"app({cmd!r}) would run commands: ask the user, then run(..., confirm=True)")
         if re.match(r"\s*https?:", cmd, re.I):
@@ -8020,7 +8069,7 @@ class Desk:
         if not self.confirmed:
             raise GuardBlocked("sh() runs shell commands: ask the user, then run(..., confirm=True)")
         utf8 = "try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}\n"
-        if re.match(r"(\s|#[^\n]*\n)*(using|param)\b", cmd, re.I):
+        if _FIRST_STATEMENT.match(cmd):
             utf8 = ""  # PowerShell takes these only as the first statement of a script
         r = subprocess.run(["powershell", "-NoProfile", "-Command", utf8 + cmd], stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=timeout)

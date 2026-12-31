@@ -2135,7 +2135,7 @@ class CDPDesk:
             steps += [(ax + (bx - ax) * i / n, ay + (by - ay) * i / n) for i in range(1, n + 1)]
         dt = min(0.03, duration / max(1, len(steps)))
         dropped = []
-        prev = cli.on_event
+        prev, stop = cli.on_event, getattr(cli, "stop", None)
         stage = "start"  # -> "pressed" -> "end" (the drop / the release: what the drag meant to do)
 
         def watch(ev):
@@ -2172,26 +2172,34 @@ class CDPDesk:
                 raise
             return self._answered()
         finally:
-            stop, cli.stop = getattr(cli, "stop", None), lambda: None  # what stopped the drag would stop this too
-
             def end(method, **params):
                 try:
                     cli.call(method, params, session_id=sid, timeout=5)
                 except Exception:
                     pass
-            if stage == "pressed" and not self.dlg:  # never leave the button held down (kill switch, errors)
-                # outside the page: neither the drop nor, as at the start point, a click on what was held
-                out = {"x": -10, "y": -10}
-                end("Input.dispatchMouseEvent", type="mouseMoved", button=btn, buttons=mask, **out)
+
+            def let_go():
+                if stage == "pressed" and not self.dlg:  # never leave the button held down (kill switch, errors)
+                    # outside the page: neither the drop nor, as at the start point, a click on what was held
+                    out = {"x": -10, "y": -10}
+                    end("Input.dispatchMouseEvent", type="mouseMoved", button=btn, buttons=mask, **out)
+                    try:
+                        cli.pump(0.15)  # the news that an HTML5 drag started can come after the answer to the move
+                    except Exception:
+                        pass
+                    if dropped:  # an HTML5 drag goes on, and takes every later click, until it is dropped or cancelled
+                        end("Input.dispatchDragEvent", type="dragCancel", data=dropped[0], **out)
+                    end("Input.dispatchMouseEvent", type="mouseReleased", button=btn, buttons=0, clickCount=1, **out)
+                end("Input.setInterceptDrags", enabled=False)
+            try:
+                cli.stop = lambda: None  # what stopped the drag would stop this too
                 try:
-                    cli.pump(0.15)  # the news that an HTML5 drag started can come after the answer to the move
-                except Exception:
-                    pass
-                if dropped:  # an HTML5 drag goes on, and takes every later click, until it is dropped or cancelled
-                    end("Input.dispatchDragEvent", type="dragCancel", data=dropped[0], **out)
-                end("Input.dispatchMouseEvent", type="mouseReleased", button=btn, buttons=0, clickCount=1, **out)
-            end("Input.setInterceptDrags", enabled=False)
-            cli.on_event, cli.stop = prev, stop
+                    let_go()
+                except BaseException:  # a stop also arrives by itself, at any point (server._interrupt): do it all again
+                    let_go()
+                    raise
+            finally:
+                cli.on_event, cli.stop = prev, stop
 
     @_acting
     def wheel(self, clicks, x=None, y=None):

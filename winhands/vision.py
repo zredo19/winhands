@@ -239,10 +239,12 @@ def _box(region):
 
 
 def _screen(region=None):
+    box = _box(region)
     if deny:
-        deny(region)
+        x, y = box["left"], box["top"]
+        deny((x, y, x + box["width"], y + box["height"]) if region else None)
     Image, _, _, _ = _pil()
-    raw = _sct().grab(_box(region))
+    raw = _sct().grab(box)
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
 
