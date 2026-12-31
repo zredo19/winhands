@@ -281,22 +281,51 @@ def test_monitor_accepts_a_screen_point():
     assert monitor((0, 0)) == monitor(0)
 
 
-def test_stack_above_target_never_cycles_topmost_when_prev_is_topmost(monkeypatch):
-    from types import SimpleNamespace
+class _Desktop:
+    """The Z-order of Windows, top to bottom. A window put at HWND_TOP by a process that is not in front goes under the
+    window in front (seen live: the border was drawn, under the window that the user was looking at)."""
+    def __init__(self, order, topmost, front):
+        self.z, self.top, self.front, self.moves = list(order), set(topmost), front, []
 
-    swp = []
-    # Window order: Velox (77, topmost) -> Chrome target (10, non-topmost); overlay HWNDs (200, 201)
-    ex = {77: 0x0008, 10: 0x0, 200: 0x0, 201: 0x0}
-    prev_map = {10: 77, 77: 0}
-    fake = SimpleNamespace(
-        IsWindow=lambda h: 1,
-        IsWindowVisible=lambda h: 1,
-        GetWindow=lambda h, cmd: prev_map.get(h, 0),
-        GetWindowLongW=lambda h, idx: ex.get(h, 0),
-        SetWindowPos=lambda h, after, x, y, w, hp, fl: swp.append((h, after)) or 1,
-    )
-    monkeypatch.setattr(overlay, "_u", fake)
+    def IsWindow(self, h): return h in self.z
+    def IsWindowVisible(self, h): return 1
+    def GetWindowLongW(self, h, i): return overlay.WS_EX_TOPMOST if h in self.top else 0
+
+    def GetWindow(self, h, cmd):
+        i = self.z.index(h)
+        return self.z[i - 1] if i else 0
+
+    def SetWindowPos(self, h, after, x, y, w, hp, flags):
+        assert h not in (self.front, 10) and flags & overlay.SWP_NOACTIVATE   # only our own windows, never the focus
+        self.moves.append((h, after))
+        self.z.remove(h)
+        if after in (-1, -2):
+            (self.top.add if after == -1 else self.top.discard)(h)
+        if after > 0:
+            i = self.z.index(after) + 1
+        elif after == -1 or h in self.top:
+            i = 0
+        elif after == 0 and self.front in self.z and self.front not in self.top:
+            i = self.z.index(self.front) + 1
+        else:
+            i = next((k for k, x in enumerate(self.z) if x not in self.top), len(self.z))
+        self.z.insert(i, h)
+        return 1
+
+
+@pytest.mark.parametrize("order, topmost, front, want", [
+    ([77, 10, 200, 201], {77}, 10, [77, 201, 200, 10]),          # the user looks at it; the taskbar is always on top
+    ([10, 200, 201], (), 10, [201, 200, 10]),
+    ([77, 55, 10, 200, 201], {77}, 55, [77, 55, 201, 200, 10]),  # beside another window that has the focus
+    ([77, 10, 200, 201], {77, 10}, 10, [77, 201, 200, 10]),      # a window that is always on top itself
+    ([77, 10, 200, 201], {77}, 77, [77, 201, 200, 10]),          # in front of it, another that is always on top
+])
+def test_the_border_is_right_above_its_window_wherever_that_is(monkeypatch, order, topmost, front, want):
+    desk = _Desktop(order, topmost, front)
+    monkeypatch.setattr(overlay, "_u", desk)
     overlay._stack_above_target([200, 201], 10, {200, 201})
-    assert not any(after == -1 for _, after in swp), f"must never cycle HWND_TOPMOST (-1) over topmost Velox: {swp}"
-    assert swp[0] == (201, 0)
-
+    assert desk.z == want
+    assert bool({200, 201} & desk.top) == (10 in desk.top)       # never left over everything else
+    desk.moves.clear()
+    overlay._stack_above_target([200, 201], 10, {200, 201})
+    assert desk.moves == []                                      # and it rests there: moving it again would flicker
