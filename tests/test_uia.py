@@ -5584,6 +5584,7 @@ def test_picking_the_window_right_after_minimizing_it_is_a_pick(monkeypatch):
     g.user, g.prev = 0, 1
     g.check(9)                                                           # it came up by itself: that click put it away
     assert summoned == []
+    g._user_min_t -= 0.1                                                 # the clock of Python 3.12 moves every 15 ms
     _clicked_taskbar(g)
     g.prev = 1
     g.check(9)                                                           # and now they want it back at once
