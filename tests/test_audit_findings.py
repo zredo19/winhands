@@ -55,6 +55,7 @@ def desk(monkeypatch):
     d = object.__new__(uia.Desk)
     d.did, d.flat, d.ghosts, d.confirmed, d.hidden = [], {}, {}, False, set()
     d.stop = lambda: None
+    d._nodes_now = lambda h: []
     d.recs = {1: _nd("button", "Eliminar"), 2: _nd("edit", "Nota", settable=True), 3: _nd("button", "Abrir")}
     d._id = lambda i, name, role, **k: i
     d._checked = lambda i, **k: (d.recs[i], {"rect": d.recs[i]["rect"]})

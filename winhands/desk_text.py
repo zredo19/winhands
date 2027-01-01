@@ -775,7 +775,7 @@ class TextMixin:
     def type(self, text, id=None, name=None, role=None, enter=False, real=False):
         """With a target: SetValue if settable (instant, background) else background virtual click + WM_CHAR/paste.
         Without: background virtual keystrokes into the target window (real=True forces foreground + SendInput).
-        enter=True in a chat app (CHAT_APPS) needs confirm=True: Enter sends the message."""
+        enter=True in a chat (CHAT_APPS, or a box with a Send button) needs confirm=True: Enter sends the message."""
         self.acted = True
         w, rec, live = None, None, None
         if id is not None or name is not None or role is not None:
@@ -788,7 +788,7 @@ class TextMixin:
         elif not real:
             self._target_there()
         if enter:
-            self._chat_guard(w, real=real)  # before anything is typed or set
+            self._chat_guard(w, real=real, rec=rec)  # before anything is typed or set
         if w is not None:
             h = rec["hwnd"]
             x0, y0, x1, y1 = live["rect"]
@@ -809,10 +809,10 @@ class TextMixin:
                     if enter:
                         if inputs.virtual and not real:
                             time.sleep(0.03)
-                            inputs.vkey("enter", hwnd=h)
+                            self._enter(h, w, rec)
                         else:
                             self._front(w)
-                            inputs.press("enter")
+                            self._enter(h, w, rec, real=True)
                     return
             if inputs.virtual and not real:
                 self._reset_wake(h)
@@ -866,13 +866,13 @@ class TextMixin:
                                            "tries. Enter was not pressed: the browser is busy, try again")
                     if enter:
                         time.sleep(0.06)
-                        inputs.vkey("enter", hwnd=h)
+                        self._enter(h, w, rec)
                         if ctl_ab is not None:
                             time.sleep(0.12)
                             try:
                                 if (want and ctl_ab.HasKeyboardFocus
                                         and _bare_url(ctl_ab.GetValuePattern().Value or "") == _bare_url(want)):
-                                    inputs.vkey("enter", hwnd=h)
+                                    self._enter(h, w, rec)
                             except Exception:
                                 pass
                     return
@@ -890,7 +890,7 @@ class TextMixin:
                     else:
                         inputs.vtext(text, hwnd=h)
                 else:
-                    self._break_guard(text, w)
+                    self._break_guard(text, w, rec=rec)
                     inputs.vclick_at(cx, cy, hwnd=h)
                     time.sleep(0.04)
                     inputs.vtext(text, hwnd=h)
@@ -899,7 +899,7 @@ class TextMixin:
                     return "The page took the text by itself and emptied the field: Enter was not pressed"
                 if enter:
                     time.sleep(0.04)
-                    inputs.vkey("enter", hwnd=h)
+                    self._enter(h, w, rec)
                 return
             try:
                 self._ctl(rec).SetFocus()
@@ -913,18 +913,18 @@ class TextMixin:
                 self._break_guard(text, w)
                 inputs.vtext(text, hwnd=h)
             if enter:
-                inputs.vkey("enter", hwnd=h)
+                self._enter(h, w, rec)
             return
         self._break_guard(text, w, real=True)
         self._front(w)
         inputs.text(text)
         if enter:
-            inputs.press("enter")
+            self._enter((w or self.resolve()).NativeWindowHandle, w, rec, real=True)
 
     def key(self, spec, times=1, real=False):
         """Shortcut or key into the target window: key('ctrl+s'), key('enter', times=3). Works in background
         by default (real=True forces foreground + scan codes).
-        Enter / ctrl+enter in a chat app (CHAT_APPS) needs confirm=True: it sends the message."""
+        Enter / ctrl+enter in a chat (CHAT_APPS, or a box with a Send button) needs confirm=True: it sends the message."""
         self.acted = True
         if not real:
             self._target_there()

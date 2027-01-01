@@ -142,6 +142,7 @@ def _init():
 
     def _on_input_action():
         d.acted = True
+        _worked_here(d)
         if d.win and d._alive(d.win):
             h = d.win.NativeWindowHandle
             d.lock_window(h, show=False)  # the action may be on another window: that one was shown already
@@ -1007,6 +1008,7 @@ def _target_used(h):
     """Desk.on_target: a step of the running code is about to use window h."""
     if state.get("acting"):
         _show_on(h)
+        _worked_here(state.get("desk"))
 
 
 def _follow_target(d, was, lost):
@@ -1252,7 +1254,10 @@ def _exec(code, confirm):
         c = state.get("cdp")
         if c:
             c.confirmed = False
+        _worked_here(d)
         _overlay_end(_ov_raw(), state["killed"] or state["user"] or aborted, state["done"])
+        if state["done"]:
+            state["worked"] = set()
     state["run_end"] = time.monotonic()
     text = _clip_run_output(out.getvalue())
     tabs = ""
@@ -1426,6 +1431,23 @@ def _overlay_state(ov, s):
             pass
 
 
+LOOKED = 1.0  # s the border stays after a step that only looked at the window that the user has in front
+
+
+def _worked_here(d):
+    """An action is under way, and the border is on its window by now: that one is not just looked at."""
+    if getattr(d, "_act_pending", False):
+        d._act_pending = False
+        if state.get("cursor_hwnd"):
+            state.setdefault("worked", set()).add(state["cursor_hwnd"])
+
+
+def _only_looked():
+    """winhands did nothing in the window where the border is, and the user has it in front: it is theirs."""
+    h = state.get("cursor_hwnd") or 0
+    return bool(h and h not in state.get("worked", ()) and _u32.GetForegroundWindow() == h)
+
+
 def _overlay_end(ov, stopped, done, quiet=None):
     """A run ended: play stop sequence on abort, drop shortly after done(), else linger in 'thinking'."""
     if not ov:
@@ -1440,6 +1462,9 @@ def _overlay_end(ov, stopped, done, quiet=None):
             _overlay_state(ov, "stopped")
         elif done:
             ov.hide(0.5)
+        elif _only_looked():  # "is thinking" for LINGER on a window that is not being used looked like a mistake
+            state["target_old"] = True  # the next step waits for the first window it uses
+            ov.hide(LOOKED)
         else:
             _overlay_state(ov, "thinking")
             ov.hide(LINGER)

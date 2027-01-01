@@ -254,6 +254,7 @@ def _chat_desk(monkeypatch, exe, title, confirmed=False):
     monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: exe)
     d, sent = object.__new__(uia.Desk), []
     d.confirmed, d.win = confirmed, w
+    d._nodes_now = lambda h: []  # nothing in the window tells a chat: only its name
     d.resolve = lambda target=None: w
     d._front = lambda w=None: None
     d.foreground_info = lambda: {"title": title, "hwnd": 7, "exe": exe}
@@ -1123,7 +1124,7 @@ def test_type_into_chromium_address_bar_replaces_url_via_ctrl_a_paste(monkeypatc
     d._id = lambda i, name, role: 11
     d._checked = lambda i: (rec, {"rect": (100, 50, 900, 80)})
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
-    d._chat_guard = lambda w, real=False: None
+    d._chat_guard = lambda w, **k: None
     d.paste = lambda text, hwnd=None: pasted.append((text, hwnd))
     d.type("https://make.powerapps.com", id=11, enter=True)
     assert sent == [("click", 9), ("key", "ctrl+a", 9), ("key", "enter", 9)]
@@ -1812,6 +1813,7 @@ def test_chat_guard_ignores_foreground_discord_during_background_brave_enter(mon
     d.confirmed = False
     d.target_closed = lambda: False  # its window number is made up
     d.win = SimpleNamespace(NativeWindowHandle=9, Name="LinkedIn - Brave", ProcessId=1)
+    d._nodes_now = lambda h: []
     d.resolve = lambda target=None: d.win
     d._front = lambda w=None: None
     d._browser_key = lambda w, s, t=1: False
@@ -2742,7 +2744,7 @@ def test_type_on_chromium_uses_focus_edit_and_paste_for_emojis_and_long_captions
     d._id = lambda i, name, role: 469
     d._checked = lambda i: (rec, {"rect": (100, 300, 500, 360)})
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
-    d._chat_guard = lambda w, real=False: None
+    d._chat_guard = lambda w, **k: None
     d._reset_wake = lambda h=None: None
     d._focus_edit = lambda r, lv, h, click=False: events.append(("focus_edit", h)) or True
     d.paste = lambda text, hwnd=None: events.append(("paste", text, hwnd))

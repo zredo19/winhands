@@ -72,16 +72,27 @@ def test_paste_of_line_breaks_in_a_chat_page_sends_nothing(tmp_path):
 
 
 @browser
-@pytest.mark.xfail(strict=True, reason="chats are told by the names in tree.CHAT_APPS: Enter sends in any other without asking")
 def test_enter_in_a_chat_with_another_name_asks(tmp_path):
     got = host.run("enter", tmp_path, title="Soporte", box="textarea", chat=True, timeout=110)
     assert not [name for name, r in got.items() if not name.endswith(" yes") and r["sent"]]
 
 
-@pytest.mark.xfail(strict=True, reason="tree.is_chat also reads the title of apps that are no chat ('Signal processing notes')")
+@browser
+def test_enter_in_a_chat_box_without_a_role_asks(tmp_path):
+    got = host.run("enter_in_a_plain_box", tmp_path, title="Soporte", timeout=100)
+    for where in ("open", "own"):
+        assert not got[where]["typed"] and got[where]["error"].startswith(GUARDED) and got[where]["sent"] == [], got
+        assert not got[where + " yes"]["error"] and len(got[where + " yes"]["sent"]) == 1, got
+
+
 def test_a_document_with_the_name_of_a_chat_app_does_not_ask(tmp_path, app):
     got = host.run("enter_in_desktop_app", tmp_path, app, title="Signal processing notes")
     assert not [name for name, r in got.items() if r["error"]]
+
+
+def test_the_border_stays_on_the_window_in_use_and_leaves_one_only_looked_at(tmp_path, app):
+    got = host.run("border", tmp_path, app)
+    assert got == {"failed": "", "worked": ["user in front: app", "app in front: app"] * 2, "done": "none", "looked": "none"}
 
 
 # ---------- 2. text and a busy app ----------

@@ -17,28 +17,18 @@ Run: `WINHANDS_REAL_APPS=1 pytest tests/test_real_apps.py` (about 11 minutes in 
 `type()`, `paste()` and `set_value()` with line breaks in a Chrome chat do NOT ask: the text is pasted whole and nothing is
 sent (2 runs). That is right, but it is not what "line breaks must ask" says.
 
-Wrong, both in `is_chat`, which is in tree.py now (strict xfails in the tests):
-- **A chat with any other name sends without asking.** Page "Soporte" with a Send button: 7 kinds of call sent the message.
-  Cause: `is_chat` only knows the names in `CHAT_APPS` . Needs a decision, for example to ask too
-  when the last snapshot has a Send button beside the focused text field, which would also ask in contact forms.
-- **It nags in a plain editor whose title holds one of those words** ("Signal processing notes"): `is_chat` reads the title
-  of any program. This diff was tried on a copy: that test passes, the chat tests too, whole suite 964 passed.
+Two things were wrong here and are fixed (2027-01-01), each with its test:
+- **A chat with any other name sent without asking** (page "Soporte"). `tree.chat_boxes` now also tells a chat by its
+  message box: a Send button at its right, or right under it when the page has no other box. The page is read
+  when Enter is pressed, and again after a text, as some show the button only then. A plain `contenteditable` counts as a box
+  (scenario `enter_in_a_plain_box`, 2 runs, the user's Chrome and winhands' own). Known limits: a Send button that is an icon
+  without a name is not told; a form with a single box and a Send button asks too.
+- **It nagged in a plain editor whose title holds one of those words** ("Signal processing notes"). The title counts now
+  only in browsers and store apps.
 
-```diff
---- winhands/tree.py
-+++ winhands/tree.py
-@@ -205,7 +205,9 @@
- 
- 
- def is_chat(exe, title):
--    return bool(CHAT_APPS.search(f"{exe} {title}"))
-+    """By its program; by the title only where that names the site or the store app. A document can be called anything."""
-+    named_by_title = not exe or exe.lower() in BROWSERS | {"firefox.exe", "applicationframehost.exe"}
-+    return bool(CHAT_APPS.search(f"{exe} {title}" if named_by_title else exe))
- 
- 
- def route_line(target, fg):
-```
+The border (scenario `border`, 3 runs): right above the window in use with the user in it or in another one, gone after
+done(), and gone 1 s after a mere look at the window in front (it stayed 90 s). That desktop has no window in front, so the
+scenario says which one is.
 
 ## 2. Text and a busy app
 
@@ -75,7 +65,7 @@ Fixed:
   across retries with `_reply_wait=1.5` and both LF/CRLF in `ours`.
 
 Re-run after fixes (normal suite: 1003 passed, 3 skipped):
-- `enter or document`: 5 passed, 2 xfailed (expected `CHAT_APPS` xfails).
+- `enter or document`: 5 passed, 2 xfailed (the two `CHAT_APPS` cases, fixed later: see section 1).
 - `text_reaches`: 11 passed.
 - `drag`: 4 passed.
 - `paste`: 6 passed, plus 4/4 repeats of `paste_reaches_a_busy_page` (and 9/9 before the `_holds_all` fix).

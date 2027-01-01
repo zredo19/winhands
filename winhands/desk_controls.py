@@ -401,6 +401,7 @@ class ControlsMixin:
         if risky(clipboard._menu_text(label)) and not self.confirmed:
             raise common.GuardBlocked(f"menu {label!r} is risky: ask the user, then run(..., confirm=True)")
         self.acted = True
+        self.lock_window(h)
         if not winapi._mu.PostMessageW(h, 0x0111, item_id, 0):  # WM_COMMAND, as the menu itself would send
             raise RuntimeError(f"could not post the menu command to window {h}")
         return clipboard._menu_text(label)

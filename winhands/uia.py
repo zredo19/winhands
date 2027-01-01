@@ -19,7 +19,7 @@ from .desk_parking import ParkingMixin
 from .desk_text import TextMixin
 from .desk_tree import TreeMixin
 from .parking import recover_ghosts  # noqa: F401  (the watchdog of a session opened with 0.6.1 or older asks for it here)
-from .tree import Registry, _clip, _needs_wake, is_chat, is_gone, risky, route_line, same_element
+from .tree import Registry, _clip, _needs_wake, enter_sends, has_send, is_chat, is_gone, risky, route_line, same_element, _active_nodes, all_nodes
 
 logging.getLogger("comtypes").setLevel(logging.WARNING)
 
@@ -125,6 +125,7 @@ class Desk(ParkingMixin, TreeMixin, BrowserMixin, MouseMixin, TextMixin, Control
     @acted.setter
     def acted(self, val):
         self.__dict__["_acted"] = bool(val)
+        self.__dict__["_act_pending"] = bool(val)  # until it is known in which window (server._worked_here)
         self.__dict__["_fresh_obs"] = None
         if val:
             self.__dict__["_reading"] = False
@@ -376,22 +377,88 @@ class Desk(ParkingMixin, TreeMixin, BrowserMixin, MouseMixin, TextMixin, Control
             return ""
         return route_line(self.target_info(), self.foreground_info())
 
-    def _chat_guard(self, w=None, real=False):
+    def _chat_guard(self, w=None, real=False, rec=None):
         """Enter in a chat app sends the message: needs run(..., confirm=True) after asking the user.
         In background virtual mode (not real), Enter goes only to the target window `w` — never block it
         just because the user happens to have Discord/WhatsApp/Teams open in the foreground.
-        Never block Win32 file/open/save dialogs (#32770) whose title happens to include the site name."""
+        Never block Win32 file/open/save dialogs (#32770) whose title happens to include the site name.
+        rec: the field that gets the Enter, when the call names one."""
         if self.confirmed:
             return
         tgt = self._info(w or self.resolve())
-        infos = (tgt,) if (inputs.virtual and not real) else (self.foreground_info(), tgt)
-        for i in infos:
-            if i:
-                self._enter_asks(i["hwnd"], i["exe"], i["title"])
+        if not (inputs.virtual and not real) and (fg := self.foreground_info()):
+            self._enter_asks(fg["hwnd"], fg["exe"], fg["title"], look=False)  # the user's window: by its name, never read
+        if tgt:
+            self._enter_asks(tgt["hwnd"], tgt["exe"], tgt["title"], rec)
 
-    @staticmethod
-    def _enter_asks(h, exe, title):
-        if winapi._class_name(h) != "#32770" and is_chat(exe, title):
+    def _enter(self, h, w=None, rec=None, real=False):
+        """Enter after a text. A page can show its Send button only now that there is one: asked again."""
+        if winapi._class_name(h).startswith("Chrome_WidgetWin_"):
+            try:
+                self._chat_guard(w, real=real, rec=rec)
+            except common.GuardBlocked as e:
+                raise common.GuardBlocked(f"{e}. The text is already in the field: only key('enter') is missing") from None
+        if real:
+            inputs.press("enter")
+        else:
+            inputs.vkey("enter", hwnd=h)
+
+    def _nodes_now(self, h):
+        """What window h shows now, without touching the ids of the last snapshot: the page may have changed since."""
+        if self.__dict__.get("canvas", {}).get(h) or any(d in winapi._title(h).lower() for d in self.deny):
+            return []
+        w = self._window(h)
+        if w is None:
+            return []
+        try:
+            tree = self._tree(w, self._is_ghost(h))
+            if not _needs_wake(tree):
+                return _active_nodes(all_nodes(tree))
+            self._snap(w)  # a covered browser shows its page only once it is woken
+            return _active_nodes(self.flat[h])
+        except Exception as err:
+            if type(err).__name__ != "COMError":
+                raise
+            if h in self.flat:
+                return _active_nodes(self.flat[h])
+            if winapi._class_name(h).startswith("Chrome_WidgetWin_"):
+                raise common.GuardBlocked("Enter was not pressed: the page could not be read to tell whether it is a chat. "
+                                          "observe() and try again") from None
+            return []
+
+    def _plain_boxes(self, h):
+        """The editable boxes that a page declares no role for: Chromium calls them groups and only says multiline=true."""
+        from uiautomation.uiautomation import _AutomationClient
+        ia = _AutomationClient.instance().IUIAutomation
+        cr = ia.CreateCacheRequest()
+        for p in (common.P_RID, common.P_NAME, common.P_FOCUS, 30001, 30102):  # BoundingRectangle, AriaProperties
+            cr.AddProperty(p)
+        found = self._window(h).Element.FindAllBuildCache(4, ia.CreateAndCondition(  # descendants
+            ia.CreatePropertyCondition(common.P_TYPE, 50026), ia.CreatePropertyCondition(30009, True)), cr)  # focusable groups
+        out = []
+        for k in range(found.Length):
+            e = found.GetElement(k)
+            if "multiline=true" in (e.GetCachedPropertyValue(30102) or ""):
+                r = e.CachedBoundingRectangle
+                out.append({"rid": tuple(e.GetCachedPropertyValue(common.P_RID) or ()), "role": "edit", "name": e.CachedName or "",
+                            "rect": (r.left, r.top, r.right, r.bottom), "focused": bool(e.CachedHasKeyboardFocus)})
+        return out
+
+    def _in_chat_box(self, h, rec=None):
+        """Does Enter in window h go to a box that looks like a chat's?"""
+        nodes = self._nodes_now(h)
+        if not has_send(nodes):
+            return False
+        if winapi._class_name(h).startswith("Chrome_WidgetWin_"):
+            try:
+                nodes = nodes + self._plain_boxes(h)
+            except Exception as err:
+                if type(err).__name__ != "COMError":
+                    raise
+        return enter_sends(nodes, rec)
+
+    def _enter_asks(self, h, exe, title, rec=None, look=True):
+        if winapi._class_name(h) != "#32770" and (is_chat(exe, title) or look and self._in_chat_box(h, rec)):
             raise common.GuardBlocked(f"Enter would go to chat app {title!r} ({exe}): "
                                "ask the user, then run(..., confirm=True)")
 
@@ -401,10 +468,10 @@ class Desk(ParkingMixin, TreeMixin, BrowserMixin, MouseMixin, TextMixin, Control
             h = winapi._u32.GetAncestor(h, 2) or h  # GA_ROOT
             self._enter_asks(h, winapi._exe(winapi._pid(h)), winapi._title(h))
 
-    def _break_guard(self, text, w=None, real=False):
+    def _break_guard(self, text, w=None, real=False, rec=None):
         """A line break that is typed is an Enter: in a chat app it sends what came before it."""
         if "\n" in text or "\r" in text:
-            self._chat_guard(w, real=real)
+            self._chat_guard(w, real=real, **({"rec": rec} if rec is not None else {}))
 
     def _risky_guard(self, rec):
         if risky(rec["name"]) and rec.get("role") not in common.NON_RISKY_CLICK_ROLES and not self.confirmed:
