@@ -19,9 +19,10 @@ sent (2 runs). That is right, but it is not what "line breaks must ask" says.
 
 Two things were wrong here and are fixed (2027-01-01), each with its test:
 - **A chat with any other name sent without asking** (page "Soporte"). `tree.chat_boxes` now also tells a chat by its
-  message box: a Send button at its right, or right under it when the page has no other box. Known limits: a chat that
-  shows its Send button only once there is text, or that has an icon without a name, is not told; a form with a single box
-  and a Send button asks too.
+  message box: a Send button at its right, or right under it when the page has no other box. The page is read
+  when Enter is pressed, and again after a text, as some show the button only then. A plain `contenteditable` counts as a box
+  (scenario `enter_in_a_plain_box`, 2 runs, the user's Chrome and winhands' own). Known limits: a Send button that is an icon
+  without a name is not told; a form with a single box and a Send button asks too.
 - **It nagged in a plain editor whose title holds one of those words** ("Signal processing notes"). The title counts now
   only in browsers and store apps.
 

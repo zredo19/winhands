@@ -254,6 +254,7 @@ def _chat_desk(monkeypatch, exe, title, confirmed=False):
     monkeypatch.setattr(winhands.winapi, "_exe", lambda pid: exe)
     d, sent = object.__new__(uia.Desk), []
     d.confirmed, d.win = confirmed, w
+    d._nodes_now = lambda h: []  # nothing in the window tells a chat: only its name
     d.resolve = lambda target=None: w
     d._front = lambda w=None: None
     d.foreground_info = lambda: {"title": title, "hwnd": 7, "exe": exe}
@@ -1812,6 +1813,7 @@ def test_chat_guard_ignores_foreground_discord_during_background_brave_enter(mon
     d.confirmed = False
     d.target_closed = lambda: False  # its window number is made up
     d.win = SimpleNamespace(NativeWindowHandle=9, Name="LinkedIn - Brave", ProcessId=1)
+    d._nodes_now = lambda h: []
     d.resolve = lambda target=None: d.win
     d._front = lambda w=None: None
     d._browser_key = lambda w, s, t=1: False

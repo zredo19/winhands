@@ -19,7 +19,7 @@ from .desk_parking import ParkingMixin
 from .desk_text import TextMixin
 from .desk_tree import TreeMixin
 from .parking import recover_ghosts  # noqa: F401  (the watchdog of a session opened with 0.6.1 or older asks for it here)
-from .tree import Registry, _clip, _needs_wake, chat_boxes, is_chat, is_gone, risky, route_line, same_element
+from .tree import Registry, _clip, _needs_wake, enter_sends, has_send, is_chat, is_gone, risky, route_line, same_element, _active_nodes, all_nodes
 
 logging.getLogger("comtypes").setLevel(logging.WARNING)
 
@@ -125,6 +125,7 @@ class Desk(ParkingMixin, TreeMixin, BrowserMixin, MouseMixin, TextMixin, Control
     @acted.setter
     def acted(self, val):
         self.__dict__["_acted"] = bool(val)
+        self.__dict__["_act_pending"] = bool(val)  # until it is known in which window (server._worked_here)
         self.__dict__["_fresh_obs"] = None
         if val:
             self.__dict__["_reading"] = False
@@ -385,34 +386,79 @@ class Desk(ParkingMixin, TreeMixin, BrowserMixin, MouseMixin, TextMixin, Control
         if self.confirmed:
             return
         tgt = self._info(w or self.resolve())
-        infos = (tgt,) if (inputs.virtual and not real) else (self.foreground_info(), tgt)
-        for i in infos:
-            if i:
-                self._enter_asks(i["hwnd"], i["exe"], i["title"], rec if i is tgt else None)
+        if not (inputs.virtual and not real) and (fg := self.foreground_info()):
+            self._enter_asks(fg["hwnd"], fg["exe"], fg["title"], look=False)  # the user's window: by its name, never read
+        if tgt:
+            self._enter_asks(tgt["hwnd"], tgt["exe"], tgt["title"], rec)
+
+    def _enter(self, h, w=None, rec=None, real=False):
+        """Enter after a text. A page can show its Send button only now that there is one: asked again."""
+        if winapi._class_name(h).startswith("Chrome_WidgetWin_"):
+            try:
+                self._chat_guard(w, real=real, rec=rec)
+            except common.GuardBlocked as e:
+                raise common.GuardBlocked(f"{e}. The text is already in the field: only key('enter') is missing") from None
+        if real:
+            inputs.press("enter")
+        else:
+            inputs.vkey("enter", hwnd=h)
+
+    def _nodes_now(self, h):
+        """What window h shows now, without touching the ids of the last snapshot: the page may have changed since."""
+        if self.__dict__.get("canvas", {}).get(h) or any(d in winapi._title(h).lower() for d in self.deny):
+            return []
+        w = self._window(h)
+        if w is None:
+            return []
+        try:
+            tree = self._tree(w, self._is_ghost(h))
+            if not _needs_wake(tree):
+                return _active_nodes(all_nodes(tree))
+            self._snap(w)  # a covered browser shows its page only once it is woken
+            return _active_nodes(self.flat[h])
+        except Exception as err:
+            if type(err).__name__ != "COMError":
+                raise
+            if h in self.flat:
+                return _active_nodes(self.flat[h])
+            if winapi._class_name(h).startswith("Chrome_WidgetWin_"):
+                raise common.GuardBlocked("Enter was not pressed: the page could not be read to tell whether it is a chat. "
+                                          "observe() and try again") from None
+            return []
+
+    def _plain_boxes(self, h):
+        """The editable boxes that a page declares no role for: Chromium calls them groups and only says multiline=true."""
+        from uiautomation.uiautomation import _AutomationClient
+        ia = _AutomationClient.instance().IUIAutomation
+        cr = ia.CreateCacheRequest()
+        for p in (common.P_RID, common.P_NAME, common.P_FOCUS, 30001, 30102):  # BoundingRectangle, AriaProperties
+            cr.AddProperty(p)
+        found = self._window(h).Element.FindAllBuildCache(4, ia.CreateAndCondition(  # descendants
+            ia.CreatePropertyCondition(common.P_TYPE, 50026), ia.CreatePropertyCondition(30009, True)), cr)  # focusable groups
+        out = []
+        for k in range(found.Length):
+            e = found.GetElement(k)
+            if "multiline=true" in (e.GetCachedPropertyValue(30102) or ""):
+                r = e.CachedBoundingRectangle
+                out.append({"rid": tuple(e.GetCachedPropertyValue(common.P_RID) or ()), "role": "edit", "name": e.CachedName or "",
+                            "rect": (r.left, r.top, r.right, r.bottom), "focused": bool(e.CachedHasKeyboardFocus)})
+        return out
 
     def _in_chat_box(self, h, rec=None):
-        """Does Enter in window h go to a box that looks like a chat's? Told by its last snapshot."""
-        try:
-            if h not in self.reg.current:
-                w = self._window(h)
-                if w is None:
-                    return False
-                self._snap(w)
-            nodes = [self.reg.rec[i] for i in self.reg.current[h]]
-            boxes = chat_boxes(nodes)
-            if not boxes:
-                return False
-            rids = {n["rid"] for n in boxes}
-            if rec is not None:
-                return rec["rid"] in rids
-            # no field was named: not when the keyboard is in another one, such as the search box or the address bar
-            return not any(n["role"] in ("edit", "combo box") and n["rid"] not in rids
-                           and self._state_now(n, "CurrentHasKeyboardFocus", "focused") for n in nodes)
-        except Exception:
-            return False  # no tree to read
+        """Does Enter in window h go to a box that looks like a chat's?"""
+        nodes = self._nodes_now(h)
+        if not has_send(nodes):
+            return False
+        if winapi._class_name(h).startswith("Chrome_WidgetWin_"):
+            try:
+                nodes = nodes + self._plain_boxes(h)
+            except Exception as err:
+                if type(err).__name__ != "COMError":
+                    raise
+        return enter_sends(nodes, rec)
 
-    def _enter_asks(self, h, exe, title, rec=None):
-        if winapi._class_name(h) != "#32770" and (is_chat(exe, title) or self._in_chat_box(h, rec)):
+    def _enter_asks(self, h, exe, title, rec=None, look=True):
+        if winapi._class_name(h) != "#32770" and (is_chat(exe, title) or look and self._in_chat_box(h, rec)):
             raise common.GuardBlocked(f"Enter would go to chat app {title!r} ({exe}): "
                                "ask the user, then run(..., confirm=True)")
 

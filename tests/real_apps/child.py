@@ -159,6 +159,7 @@ if(c.busy){await fetch('/busy',{method:'POST'});block(c.busy)}
 if(c.clear){box.value!==undefined?box.value='':box.textContent='';sent.length=keys.length=0;box.blur()}
 await tell();await fetch('/done',{method:'POST'})}catch(e){}}})();tell()</script>"""
 BOXES = {"textarea": "<textarea id=box aria-label=Message></textarea>",
+         "plain": "<div id=box contenteditable aria-label=Message></div>",
          "editable": "<div id=box contenteditable role=textbox aria-multiline=true aria-label=Message></div>"}
 
 
@@ -282,6 +283,30 @@ def enter(title, box, chat):
             err = error(run(code, confirm=yes))
             after = p.settled()
             got[f"{name}{' yes' if yes else ''}"] = {"before": before["text"], "error": err, **after}
+    return got
+
+
+@scenario
+def enter_in_a_plain_box(title):
+    """A chat whose box is a contenteditable without a role, in the user's browser and in winhands' own."""
+    p = Page(title, "plain", True)
+    h = p.open(title)
+    in_front()
+    look(h)
+    got = {}
+    try:
+        for where in ("open", "own"):
+            if where == "own":
+                p = Page(title, "plain", True)                    # two pages on one server would mix their answers
+                run(f"browser({p.url!r}, kind='chrome')", confirm=True)
+                until(lambda: p.state, "the page")
+            for yes in (False, True):
+                p.clear()
+                typed = error(run("click(name='Message'); type('hola')"))
+                err = error(run("key('enter')", confirm=yes))
+                got[where + (" yes" if yes else "")] = {"typed": typed, "error": err, **p.settled()}
+    finally:
+        run("browser(close=True)", confirm=True)
     return got
 
 

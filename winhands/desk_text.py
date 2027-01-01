@@ -809,10 +809,10 @@ class TextMixin:
                     if enter:
                         if inputs.virtual and not real:
                             time.sleep(0.03)
-                            inputs.vkey("enter", hwnd=h)
+                            self._enter(h, w, rec)
                         else:
                             self._front(w)
-                            inputs.press("enter")
+                            self._enter(h, w, rec, real=True)
                     return
             if inputs.virtual and not real:
                 self._reset_wake(h)
@@ -866,13 +866,13 @@ class TextMixin:
                                            "tries. Enter was not pressed: the browser is busy, try again")
                     if enter:
                         time.sleep(0.06)
-                        inputs.vkey("enter", hwnd=h)
+                        self._enter(h, w, rec)
                         if ctl_ab is not None:
                             time.sleep(0.12)
                             try:
                                 if (want and ctl_ab.HasKeyboardFocus
                                         and _bare_url(ctl_ab.GetValuePattern().Value or "") == _bare_url(want)):
-                                    inputs.vkey("enter", hwnd=h)
+                                    self._enter(h, w, rec)
                             except Exception:
                                 pass
                     return
@@ -899,7 +899,7 @@ class TextMixin:
                     return "The page took the text by itself and emptied the field: Enter was not pressed"
                 if enter:
                     time.sleep(0.04)
-                    inputs.vkey("enter", hwnd=h)
+                    self._enter(h, w, rec)
                 return
             try:
                 self._ctl(rec).SetFocus()
@@ -913,13 +913,13 @@ class TextMixin:
                 self._break_guard(text, w)
                 inputs.vtext(text, hwnd=h)
             if enter:
-                inputs.vkey("enter", hwnd=h)
+                self._enter(h, w, rec)
             return
         self._break_guard(text, w, real=True)
         self._front(w)
         inputs.text(text)
         if enter:
-            inputs.press("enter")
+            self._enter((w or self.resolve()).NativeWindowHandle, w, rec, real=True)
 
     def key(self, spec, times=1, real=False):
         """Shortcut or key into the target window: key('ctrl+s'), key('enter', times=3). Works in background

@@ -142,6 +142,7 @@ def _init():
 
     def _on_input_action():
         d.acted = True
+        _worked_here(d)
         if d.win and d._alive(d.win):
             h = d.win.NativeWindowHandle
             d.lock_window(h, show=False)  # the action may be on another window: that one was shown already
@@ -1007,6 +1008,7 @@ def _target_used(h):
     """Desk.on_target: a step of the running code is about to use window h."""
     if state.get("acting"):
         _show_on(h)
+        _worked_here(state.get("desk"))
 
 
 def _follow_target(d, was, lost):
@@ -1252,8 +1254,7 @@ def _exec(code, confirm):
         c = state.get("cdp")
         if c:
             c.confirmed = False
-        if getattr(d, "acted", False) and state.get("cursor_hwnd"):
-            state.setdefault("worked", set()).add(state["cursor_hwnd"])
+        _worked_here(d)
         _overlay_end(_ov_raw(), state["killed"] or state["user"] or aborted, state["done"])
         if state["done"]:
             state["worked"] = set()
@@ -1431,6 +1432,14 @@ def _overlay_state(ov, s):
 
 
 LOOKED = 1.0  # s the border stays after a step that only looked at the window that the user has in front
+
+
+def _worked_here(d):
+    """An action is under way, and the border is on its window by now: that one is not just looked at."""
+    if getattr(d, "_act_pending", False):
+        d._act_pending = False
+        if state.get("cursor_hwnd"):
+            state.setdefault("worked", set()).add(state["cursor_hwnd"])
 
 
 def _only_looked():

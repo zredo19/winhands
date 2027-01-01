@@ -28,7 +28,10 @@ DISMISS = re.compile(r"\s*(cerrar|close|dismiss|descartar)\s+(la\s+|el\s+|the\s+
 # Enter in these sends a message: type(enter=True) / key('enter') need run(..., confirm=True).
 # Matched against the exe name and the window title (WhatsApp Web lives in a browser title).
 CHAT_APPS = re.compile(r"discord|whatsapp|telegram|slack|teams|signal|messenger", re.I)
-TITLED_BY_APP = BROWSERS | {"firefox.exe", "applicationframehost.exe"}  # their title names the site or the store app
+# their title names the site or the store app
+TITLED_BY_APP = BROWSERS | {f"{n}.exe" for n in (
+    "applicationframehost", "firefox", "librewolf", "waterfox", "zen", "floorp", "palemoon", "tor", "arc", "dia", "comet",
+    "browser", "whale", "iridium", "ungoogled-chromium", "sidekick", "wavebox", "ferdium", "ferdi", "franz", "rambox", "beeper")}
 # the button of a message box ("Send file" is another thing), and the text boxes that are never one
 SEND = re.compile(r"\s*(send|enviar|mandar)(\s+(a\s+|the\s+|un\s+|el\s+)?(message|mensaje|now|ahora))?\s*(\([^)]*\))?\s*", re.I)
 SEARCH = re.compile(r"\b(search|find|filter|buscar|b[uú]squeda|filtrar)\b", re.I)
@@ -121,13 +124,26 @@ def is_chat(exe, title):
     return bool(CHAT_APPS.search(f"{exe} {title}" if not exe or exe.lower() in TITLED_BY_APP else exe))
 
 
+def has_send(nodes):
+    return any(n["role"] == "button" and SEND.fullmatch(n["name"] or "") for n in nodes)
+
+
+def enter_sends(nodes, field=None):
+    """Would Enter send a message in the window that shows `nodes`? field: the one that gets it, when it is known; else
+    not when the keyboard is in another field, such as the search box or the address bar."""
+    boxes = {n["rid"] for n in chat_boxes(nodes)}
+    if field is not None:
+        return field["rid"] in boxes
+    return bool(boxes) and not any(n["focused"] and n["rid"] not in boxes and n["role"] in ("edit", "combo box") for n in nodes)
+
+
 def chat_boxes(nodes):
     """The text boxes of a window that look like the one of a chat, whatever it is called: a Send button at the right of
     the box, or right under it when the page has no other box (a contact form has more)."""
     sends = [n["rect"] for n in nodes if n["role"] == "button" and SEND.fullmatch(n["name"] or "")]
     if not sends:
         return []
-    boxes = [n for n in nodes if n["role"] == "edit" and not SEARCH.search(n["name"] or "")]
+    boxes = [n for n in nodes if (n["role"] == "edit" or n.get("editable")) and not SEARCH.search(n["name"] or "")]
     pages = [n["rect"] for n in nodes if n["role"] == "document" and n["rect"][3] > n["rect"][1]]
     if pages:  # the address bar is not in the page
         boxes = [n for n in boxes if any(y0 <= (n["rect"][1] + n["rect"][3]) / 2 <= y1 for _, y0, _, y1 in pages)]

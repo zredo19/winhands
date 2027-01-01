@@ -10,7 +10,7 @@ def _front(monkeypatch, h):
 
 def test_a_look_at_the_window_in_front_does_not_leave_the_border_there(monkeypatch, ov):
     _front(monkeypatch, 5)
-    d = _desk(acted=False)
+    d = _desk(_act_pending=False)
     d._win_hwnd = 5
     _run(monkeypatch, d, "use(5)")
     assert ov.calls[-1] == ("hide", server.LOOKED)
@@ -21,18 +21,18 @@ def test_a_look_at_the_window_in_front_does_not_leave_the_border_there(monkeypat
 
 def test_the_observe_tool_does_not_leave_it_either(monkeypatch, ov):
     _front(monkeypatch, 5)
-    server.state.update(desk=_desk(acted=True), cursor_hwnd=5)      # acted: of an older run, on another window
+    server.state.update(desk=_desk(_act_pending=False), cursor_hwnd=5)
     server._overlay_end(ov, False, False)
     assert ov.calls[-1] == ("hide", server.LOOKED)
 
 
 def test_a_window_where_it_acted_keeps_the_border_while_the_user_watches(monkeypatch, ov):
     _front(monkeypatch, 5)
-    d = _desk(acted=True)
+    d = _desk(_act_pending=True)
     d._win_hwnd = 5
     _run(monkeypatch, d, "use(5)")
     assert ov.calls[-1] == ("hide", server.LINGER)
-    d.acted = False
+    d._act_pending = False
     _run(monkeypatch, d, "use(5)")                  # a step that only reads, of the same task
     assert ov.calls[-1] == ("hide", server.LINGER)
     _run(monkeypatch, d, "use(5); done()")
@@ -42,7 +42,7 @@ def test_a_window_where_it_acted_keeps_the_border_while_the_user_watches(monkeyp
 
 def test_a_window_behind_keeps_it(monkeypatch, ov):
     _front(monkeypatch, 77)
-    d = _desk(acted=False)
+    d = _desk(_act_pending=False)
     d._win_hwnd = 5
     _run(monkeypatch, d, "use(5)")
     assert ov.calls[-1] == ("hide", server.LINGER)

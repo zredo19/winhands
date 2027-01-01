@@ -17,7 +17,7 @@ import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess,
 from . import vision
 from .common import (ACTED_LATELY, BLANK_WAIT, EXACT_WAIT, GuardBlocked, NON_RISKY_CLICK_ROLES, OPEN_WAIT, SHOW_UP,
                      StaleTarget, presses_enter)
-from .tree import (INTERACTIVE, Registry, _clip, all_nodes, chat_boxes, collapse_lists, diff, flatten, is_chat, is_exact, is_loose,
+from .tree import (INTERACTIVE, Registry, _clip, all_nodes, collapse_lists, diff, enter_sends, flatten, is_chat, is_exact, is_loose,
                    loose_hits, node_line, render, risky, same_element, similar_nodes)
 
 KINDS = ("brave", "chrome", "edge")
@@ -324,7 +324,10 @@ def build_ax_tree(raw_nodes, session_id="", frame_id="", max_nodes=MAX_NODES, ow
         if role_raw in _LEAF_DROP:
             return []
         child_ids = raw.get("childIds") or []
-        if raw.get("ignored") or role_raw in _UNWRAP_ROLES:
+        # a box to write in that the page declares no role for: only its outer element counts
+        box = (role_raw in _UNWRAP_ROLES and not raw.get("ignored") and bool(_ax_props(raw).get("editable"))
+               and not _ax_props(by_id.get(raw.get("parentId")) or {}).get("editable"))
+        if (raw.get("ignored") or role_raw in _UNWRAP_ROLES) and not box:
             out = []
             for cid in child_ids:
                 out.extend(convert(cid, depth + 1))
@@ -354,9 +357,9 @@ def build_ax_tree(raw_nodes, session_id="", frame_id="", max_nodes=MAX_NODES, ow
         if checked is None and role_raw in ("togglebutton", "switch") and props.get("pressed") is not None:
             checked = _TRI.get(props.get("pressed"))
         settable = role in ("edit", "combo box", "spinner") and not props.get("readonly") and not disabled
-        if role in ("pane", "group", "text") and not name and not val_s and not focused:
+        if role in ("pane", "group", "text") and not name and not val_s and not focused and not box:
             return kids
-        if not name and not val_s and not kids and role not in INTERACTIVE and not focused:
+        if not name and not val_s and not kids and role not in INTERACTIVE and not focused and not box:
             return []
         if role == "document" and depth:
             role = "pane"  # an inner document that is not a frame root (embedded objects)
@@ -365,7 +368,7 @@ def build_ax_tree(raw_nodes, session_id="", frame_id="", max_nodes=MAX_NODES, ow
         return [{"rid": rid, "role": role, "name": name, "value": val_s, "rect": (0, 0, 0, 0), "focused": focused,
                  "enabled": not disabled, "selected": selected, "checked": checked, "expanded": expanded,
                  "settable": settable, "scrollable": False, "invoke": False, "backend_id": bid,
-                 "session_id": session_id, "frame_id": frame_id, "children": kids}]
+                 "session_id": session_id, "frame_id": frame_id, "children": kids, **({"editable": True} if box else {})}]
 
     built = convert(root_raw["nodeId"])
     if len(built) == 1 and built[0]["role"] == "document":
@@ -1111,10 +1114,10 @@ class CDPDesk:
         a = self.active
         if self.confirmed or not a:
             return
-        nodes = [self.reg.rec[i] for i in self.reg.current.get(a.get("target_id"), ())]
         asks = is_chat("", f"{a['title']} {a['url']}")
-        if not asks and (boxes := chat_boxes(nodes)):
-            asks = field is None or self._rec(*field)["rid"] in {n["rid"] for n in boxes}
+        if not asks:
+            rec = self._rec(*field) if field else None
+            asks = enter_sends(self._read_page()[1], rec)  # read now: the page may have changed since the last look
         if asks:
             raise GuardBlocked(f"Enter would send a message in {a['title']!r}: ask the user, then run(..., confirm=True)")
 
@@ -1618,6 +1621,13 @@ class CDPDesk:
         return root
 
     def _snap(self):
+        tree, flat = self._read_page()
+        self.reg.assign(self.active["target_id"], flat)
+        self.flat[self.active["target_id"]] = flat
+        return tree, flat
+
+    def _read_page(self):
+        """What the tab shows now -> (tree, flat), without touching the ids of the last snapshot."""
         cli, sid = self._act()
         a = self.active
         self._refresh_meta()
@@ -1635,10 +1645,7 @@ class CDPDesk:
         if tree is None:
             tree = _doc_node(("cdp", sid, "root", "doc"), a["title"], [], sid, "")
         tree = collapse_lists(tree)
-        flat = all_nodes(tree)
-        self.reg.assign(a["target_id"], flat)
-        self.flat[a["target_id"]] = flat
-        return tree, flat
+        return tree, all_nodes(tree)
 
     def _dialog_line(self):
         d = self.dlg or {}
@@ -2398,8 +2405,9 @@ class CDPDesk:
         self.stop()
         self.acted = True
         text = str(text)
+        field = (id, name, role) if (id, name, role) != (None, None, None) else None
         if enter or keys and "\n" in text:  # typed key by key, a line break is an Enter
-            self._chat_guard((id, name, role) if (id, name, role) != (None, None, None) else None)
+            self._chat_guard(field)
         self._act()
         sid = None
         if id is not None or name is not None or role is not None:
@@ -2425,6 +2433,10 @@ class CDPDesk:
                 return self._answered()
         if enter:
             time.sleep(0.05)
+            try:
+                self._chat_guard(field)  # the page can show its Send button only now that there is a text
+            except GuardBlocked as e:
+                raise GuardBlocked(f"{e}. The text is already in the field: only key('enter') is missing") from None
             try:
                 self._keys("enter")
             except Interrupted as e:
