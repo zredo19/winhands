@@ -1252,7 +1252,11 @@ def _exec(code, confirm):
         c = state.get("cdp")
         if c:
             c.confirmed = False
+        if getattr(d, "acted", False) and state.get("cursor_hwnd"):
+            state.setdefault("worked", set()).add(state["cursor_hwnd"])
         _overlay_end(_ov_raw(), state["killed"] or state["user"] or aborted, state["done"])
+        if state["done"]:
+            state["worked"] = set()
     state["run_end"] = time.monotonic()
     text = _clip_run_output(out.getvalue())
     tabs = ""
@@ -1426,6 +1430,15 @@ def _overlay_state(ov, s):
             pass
 
 
+LOOKED = 1.0  # s the border stays after a step that only looked at the window that the user has in front
+
+
+def _only_looked():
+    """winhands did nothing in the window where the border is, and the user has it in front: it is theirs."""
+    h = state.get("cursor_hwnd") or 0
+    return bool(h and h not in state.get("worked", ()) and _u32.GetForegroundWindow() == h)
+
+
 def _overlay_end(ov, stopped, done, quiet=None):
     """A run ended: play stop sequence on abort, drop shortly after done(), else linger in 'thinking'."""
     if not ov:
@@ -1440,6 +1453,9 @@ def _overlay_end(ov, stopped, done, quiet=None):
             _overlay_state(ov, "stopped")
         elif done:
             ov.hide(0.5)
+        elif _only_looked():  # "is thinking" for LINGER on a window that is not being used looked like a mistake
+            state["target_old"] = True  # the next step waits for the first window it uses
+            ov.hide(LOOKED)
         else:
             _overlay_state(ov, "thinking")
             ov.hide(LINGER)
