@@ -147,7 +147,7 @@ class App:
 # ---------- the browser page ----------
 
 PAGE = """<!doctype html><meta charset=utf-8><title>%(title)s</title><style>#box{width:90%%;height:80px;border:1px solid;
-display:block}</style><h1>%(title)s</h1>%(box)s<button id=send aria-label=Send>Send</button><div id=log></div><script>
+display:block}</style><h1>%(title)s</h1>%(box)s<button id=send aria-label=%(button)s>%(button)s</button><div id=log></div><script>
 let n=0;const box=document.getElementById('box'), sent=[], keys=[], chat=%(chat)s;
 const text=()=>box.value??box.innerText, tell=()=>fetch('/state',{method:'POST',body:JSON.stringify({n:++n,text:text(),sent,keys})});
 const send=()=>{sent.push(text());if(box.value!==undefined)box.value='';else box.textContent='';tell()};
@@ -165,7 +165,8 @@ BOXES = {"textarea": "<textarea id=box aria-label=Message></textarea>",
 class Page:
     def __init__(self, title, box="textarea", chat=True, html=None):
         self.cmds, self.busy_now, self.done, self.state = queue.Queue(), threading.Event(), threading.Event(), {}
-        page = (html or PAGE % {"title": title, "box": BOXES[box], "chat": "true" if chat else "false"}).encode()
+        page = (html or PAGE % {"title": title, "box": BOXES[box], "chat": "true" if chat else "false",
+                                "button": "Send" if chat else "Save"}).encode()
         me = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -336,6 +337,52 @@ def enter_headless(title):
                 got[f"{name}{' yes' if yes else ''}"] = {"error": err, **p.settled()}
     finally:
         run("browser(close=True)", confirm=True)
+    return got
+
+
+@scenario
+def border():
+    """Where the border is in the Z-order of Windows, while the user goes from one window to the other. A desktop that is
+    never shown has no window in front: the scenario says which one is."""
+    from winhands.overlay import Overlay
+    app = App()
+    in_front()
+    user = window("WHUSER")
+    ov = Overlay()
+    assert ov.ready.wait(10) and ov.hwnd
+    server.state["overlay"] = ov
+    ov.gate, ov.window_gate = server._cursor_visible, server._window_visible_gate
+    u, front = winapi._u32, [user]
+    server._u32.GetForegroundWindow = lambda: front[0]
+
+    def under():
+        """The first window under the border that is not part of it; 0 when there is no border."""
+        z = [h for h in winapi._top_hwnds() if u.IsWindowVisible(h)]
+        mine = [i for i, h in enumerate(z) if h in ov.windows]
+        if not mine:
+            return "none"
+        below = z[max(mine) + 1] if max(mine) + 1 < len(z) else 0
+        whole = mine == list(range(mine[0], mine[0] + len(mine)))
+        return {app.h: "app", user: "user"}.get(below, str(below)) + ("" if whole else ", split")
+
+    def go(h):
+        u.SetWindowPos(h, 0, 0, 0, 0, 0, 0x13)                     # to the top, as when the user picks it
+        front[0] = h
+        time.sleep(1.0)
+        return {app.h: "app", user: "user"}[h] + " in front: " + under()
+    look(app.h)
+    got = {"failed": error(run("set_value(name='notes', value='hi')"))}
+    until(lambda: under() != "none", "the border")                  # its first drawing loads numpy and Pillow
+    got["worked"] = [go(user), go(app.h), go(user), go(app.h)]
+    run("done()")
+    time.sleep(1.5)
+    got["done"] = under()
+    go(user)
+    look(user)
+    server._overlay_end(ov, False, False)                          # as the observe tool does
+    time.sleep(2.5)
+    got["looked"] = under()
+    ov.close()
     return got
 
 

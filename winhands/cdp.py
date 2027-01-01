@@ -17,7 +17,7 @@ import base64, functools, io, json, os, pathlib, re, socket, struct, subprocess,
 from . import vision
 from .common import (ACTED_LATELY, BLANK_WAIT, EXACT_WAIT, GuardBlocked, NON_RISKY_CLICK_ROLES, OPEN_WAIT, SHOW_UP,
                      StaleTarget, presses_enter)
-from .tree import (INTERACTIVE, Registry, _clip, all_nodes, collapse_lists, diff, flatten, is_chat, is_exact, is_loose,
+from .tree import (INTERACTIVE, Registry, _clip, all_nodes, chat_boxes, collapse_lists, diff, flatten, is_chat, is_exact, is_loose,
                    loose_hits, node_line, render, risky, same_element, similar_nodes)
 
 KINDS = ("brave", "chrome", "edge")
@@ -1106,11 +1106,16 @@ class CDPDesk:
         if hit:
             raise PermissionError(f"tab {title!r} ({url}) matches the denylist ({hit!r})")
 
-    def _chat_guard(self):
+    def _chat_guard(self, field=None):
+        """field: (id, name, role) of the field that gets the Enter, when the call names one."""
         a = self.active
         if self.confirmed or not a:
             return
-        if is_chat("", f"{a['title']} {a['url']}"):
+        nodes = [self.reg.rec[i] for i in self.reg.current.get(a.get("target_id"), ())]
+        asks = is_chat("", f"{a['title']} {a['url']}")
+        if not asks and (boxes := chat_boxes(nodes)):
+            asks = field is None or self._rec(*field)["rid"] in {n["rid"] for n in boxes}
+        if asks:
             raise GuardBlocked(f"Enter would send a message in {a['title']!r}: ask the user, then run(..., confirm=True)")
 
     def running(self):
@@ -2394,7 +2399,7 @@ class CDPDesk:
         self.acted = True
         text = str(text)
         if enter or keys and "\n" in text:  # typed key by key, a line break is an Enter
-            self._chat_guard()
+            self._chat_guard((id, name, role) if (id, name, role) != (None, None, None) else None)
         self._act()
         sid = None
         if id is not None or name is not None or role is not None:

@@ -19,7 +19,7 @@ from .desk_parking import ParkingMixin
 from .desk_text import TextMixin
 from .desk_tree import TreeMixin
 from .parking import recover_ghosts  # noqa: F401  (the watchdog of a session opened with 0.6.1 or older asks for it here)
-from .tree import Registry, _clip, _needs_wake, is_chat, is_gone, risky, route_line, same_element
+from .tree import Registry, _clip, _needs_wake, chat_boxes, is_chat, is_gone, risky, route_line, same_element
 
 logging.getLogger("comtypes").setLevel(logging.WARNING)
 
@@ -376,22 +376,43 @@ class Desk(ParkingMixin, TreeMixin, BrowserMixin, MouseMixin, TextMixin, Control
             return ""
         return route_line(self.target_info(), self.foreground_info())
 
-    def _chat_guard(self, w=None, real=False):
+    def _chat_guard(self, w=None, real=False, rec=None):
         """Enter in a chat app sends the message: needs run(..., confirm=True) after asking the user.
         In background virtual mode (not real), Enter goes only to the target window `w` — never block it
         just because the user happens to have Discord/WhatsApp/Teams open in the foreground.
-        Never block Win32 file/open/save dialogs (#32770) whose title happens to include the site name."""
+        Never block Win32 file/open/save dialogs (#32770) whose title happens to include the site name.
+        rec: the field that gets the Enter, when the call names one."""
         if self.confirmed:
             return
         tgt = self._info(w or self.resolve())
         infos = (tgt,) if (inputs.virtual and not real) else (self.foreground_info(), tgt)
         for i in infos:
             if i:
-                self._enter_asks(i["hwnd"], i["exe"], i["title"])
+                self._enter_asks(i["hwnd"], i["exe"], i["title"], rec if i is tgt else None)
 
-    @staticmethod
-    def _enter_asks(h, exe, title):
-        if winapi._class_name(h) != "#32770" and is_chat(exe, title):
+    def _in_chat_box(self, h, rec=None):
+        """Does Enter in window h go to a box that looks like a chat's? Told by its last snapshot."""
+        try:
+            if h not in self.reg.current:
+                w = self._window(h)
+                if w is None:
+                    return False
+                self._snap(w)
+            nodes = [self.reg.rec[i] for i in self.reg.current[h]]
+            boxes = chat_boxes(nodes)
+            if not boxes:
+                return False
+            rids = {n["rid"] for n in boxes}
+            if rec is not None:
+                return rec["rid"] in rids
+            # no field was named: not when the keyboard is in another one, such as the search box or the address bar
+            return not any(n["role"] in ("edit", "combo box") and n["rid"] not in rids
+                           and self._state_now(n, "CurrentHasKeyboardFocus", "focused") for n in nodes)
+        except Exception:
+            return False  # no tree to read
+
+    def _enter_asks(self, h, exe, title, rec=None):
+        if winapi._class_name(h) != "#32770" and (is_chat(exe, title) or self._in_chat_box(h, rec)):
             raise common.GuardBlocked(f"Enter would go to chat app {title!r} ({exe}): "
                                "ask the user, then run(..., confirm=True)")
 
@@ -401,10 +422,10 @@ class Desk(ParkingMixin, TreeMixin, BrowserMixin, MouseMixin, TextMixin, Control
             h = winapi._u32.GetAncestor(h, 2) or h  # GA_ROOT
             self._enter_asks(h, winapi._exe(winapi._pid(h)), winapi._title(h))
 
-    def _break_guard(self, text, w=None, real=False):
+    def _break_guard(self, text, w=None, real=False, rec=None):
         """A line break that is typed is an Enter: in a chat app it sends what came before it."""
         if "\n" in text or "\r" in text:
-            self._chat_guard(w, real=real)
+            self._chat_guard(w, real=real, **({"rec": rec} if rec is not None else {}))
 
     def _risky_guard(self, rec):
         if risky(rec["name"]) and rec.get("role") not in common.NON_RISKY_CLICK_ROLES and not self.confirmed:

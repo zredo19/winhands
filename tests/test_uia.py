@@ -1123,7 +1123,7 @@ def test_type_into_chromium_address_bar_replaces_url_via_ctrl_a_paste(monkeypatc
     d._id = lambda i, name, role: 11
     d._checked = lambda i: (rec, {"rect": (100, 50, 900, 80)})
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
-    d._chat_guard = lambda w, real=False: None
+    d._chat_guard = lambda w, **k: None
     d.paste = lambda text, hwnd=None: pasted.append((text, hwnd))
     d.type("https://make.powerapps.com", id=11, enter=True)
     assert sent == [("click", 9), ("key", "ctrl+a", 9), ("key", "enter", 9)]
@@ -2742,7 +2742,7 @@ def test_type_on_chromium_uses_focus_edit_and_paste_for_emojis_and_long_captions
     d._id = lambda i, name, role: 469
     d._checked = lambda i: (rec, {"rect": (100, 300, 500, 360)})
     d._top_of = lambda r: SimpleNamespace(NativeWindowHandle=9)
-    d._chat_guard = lambda w, real=False: None
+    d._chat_guard = lambda w, **k: None
     d._reset_wake = lambda h=None: None
     d._focus_edit = lambda r, lv, h, click=False: events.append(("focus_edit", h)) or True
     d.paste = lambda text, hwnd=None: events.append(("paste", text, hwnd))
